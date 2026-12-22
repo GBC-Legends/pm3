@@ -1,0 +1,11 @@
+[package]
+name = "pm3-common"
+version.workspace = true
+edition.workspace = true
+description = "Shared protocol, crypto and path helpers for pm3 and pm3-daemon"
+publish = false
+
+[dependencies]
+base64.workspace = true
+chacha20poly1305.workspace = true
+rand_core.workspace = true

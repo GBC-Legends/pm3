@@ -24,29 +24,19 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: pm3 cargo check
-        working-directory: ./pm3
-        run: cargo check
-
-      - name: CLI configuration tests
-        run: cargo test --manifest-path pm3/Cargo.toml
+      - name: Cargo check
+        run: cargo check --workspace --all-targets
 
       - name: Per-user installer lifecycle
         run: |
           sh -n install.sh
           sudo sh tests/install-users.sh
 
-      - name: pm3-daemon cargo check
-        working-directory: ./pm3-daemon
-        run: cargo check
-
-      - name: pm3-daemon cargo test
-        working-directory: ./pm3-daemon
-        run: cargo test
+      - name: Cargo test
+        run: cargo test --workspace
 
       - name: Real systemd per-user isolation
         run: |
-          cargo build --manifest-path pm3/Cargo.toml
-          cargo build --manifest-path pm3-daemon/Cargo.toml
-          python3 tests/graceful-shutdown.py --cli "$PWD/pm3/target/debug/pm3" --daemon "$PWD/pm3-daemon/target/debug/pm3-daemon"
-          sudo env PM3_TEST_CLI="$PWD/pm3/target/debug/pm3" PM3_TEST_DAEMON="$PWD/pm3-daemon/target/debug/pm3-daemon" sh tests/linux-users.sh
+          cargo build -p pm3 -p pm3-daemon
+          python3 tests/graceful-shutdown.py --cli "$PWD/target/debug/pm3" --daemon "$PWD/target/debug/pm3-daemon"
+          sudo env PM3_TEST_CLI="$PWD/target/debug/pm3" PM3_TEST_DAEMON="$PWD/target/debug/pm3-daemon" sh tests/linux-users.sh
