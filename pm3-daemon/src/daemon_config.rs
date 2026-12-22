@@ -21,6 +21,7 @@ pub(crate) fn process_environment() -> &'static HashMap<String, String> {
 pub struct DaemonConfig {
     pub port: u16,
     pub key_b64: String,
+    key: [u8; 32],
     #[cfg(feature = "http-api")]
     pub metrics_api_port: u16,
     #[cfg(feature = "http-api")]
@@ -90,6 +91,7 @@ impl DaemonConfig {
         let cfg = Self {
             port: cli.local_addr()?.port(),
             key_b64: URL_SAFE_NO_PAD.encode(key),
+            key,
             #[cfg(feature = "http-api")]
             metrics_api_addr: ip.to_string(),
             #[cfg(feature = "http-api")]
@@ -140,11 +142,7 @@ impl DaemonConfig {
     }
 
     pub fn key(&self) -> [u8; 32] {
-        URL_SAFE_NO_PAD
-            .decode(&self.key_b64)
-            .expect("generated key")
-            .try_into()
-            .expect("32-byte key")
+        self.key
     }
 }
 

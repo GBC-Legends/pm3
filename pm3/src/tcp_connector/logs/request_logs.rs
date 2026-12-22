@@ -1,14 +1,11 @@
-use crate::tcp_connector::{AAD, init_stream, send_secure_command};
-use crate::utils::config::Config;
-use crate::utils::encryption::{decrypt_wire_line, encrypt_reply_to_token};
+use crate::tcp_connector::{decode_reply_line, open_command_stream, send_command};
+use pm3_common::protocol::Command;
 use std::collections::HashMap;
 
 use crossterm::style::{Color, Stylize};
-use std::io::{BufRead, BufReader, Error, ErrorKind, Result, Write};
+use std::io::{BufRead, ErrorKind, Result};
 
 pub fn request_logs(lines: Option<u64>, mut programs: Vec<String>) -> Result<()> {
-    let config = Config::load()?;
-    let key = config.key();
     let process_names = get_process_names()?;
 
     if programs.iter().any(|p| p == "all") {
@@ -24,31 +21,11 @@ pub fn request_logs(lines: Option<u64>, mut programs: Vec<String>) -> Result<()>
         programs.clear();
     }
 
-    if programs.is_empty() {
-        let all = send_secure_command("list-programs")?;
-        programs = all.split_whitespace().map(|s| s.to_string()).collect();
-    }
-
-    let mut cmd = String::from("logs");
-
-    if let Some(n) = lines {
-        cmd.push_str(&format!(" --lines={}", n));
-    }
-
-    if !programs.is_empty() {
-        cmd.push(' ');
-        cmd.push_str(&programs.join(" "));
-    }
-
-    let mut stream = init_stream()?;
-
-    let token = encrypt_reply_to_token(&key, cmd.as_bytes(), AAD);
-    let out_line = format!("ENC {}\n", token);
-
-    stream.write_all(out_line.as_bytes())?;
-    stream.flush()?;
-
-    let mut reader = BufReader::new(stream);
+    // The daemon resolves ids and names; no targets means every process.
+    let (mut reader, key) = open_command_stream(Command::Logs {
+        targets: programs,
+        lines: lines.unwrap_or(25),
+    })?;
 
     loop {
         let mut line = String::new();
@@ -57,10 +34,7 @@ pub fn request_logs(lines: Option<u64>, mut programs: Vec<String>) -> Result<()>
             Ok(0) => break,
 
             Ok(_) => {
-                let decrypted = decrypt_wire_line(&key, &line, AAD)
-                    .map_err(|_| Error::new(ErrorKind::InvalidData, "log decryption failed"))?;
-
-                let mut msg = String::from_utf8_lossy(&decrypted).trim().to_string();
+                let mut msg = decode_reply_line(&key, &line)?;
 
                 if let Some(rest) = msg.strip_prefix("OK ") {
                     msg = rest.to_string();
@@ -72,6 +46,10 @@ pub fn request_logs(lines: Option<u64>, mut programs: Vec<String>) -> Result<()>
 
                 if msg == "LOGS" {
                     continue;
+                }
+
+                if let Some(err) = msg.strip_prefix("ERR ") {
+                    return Err(std::io::Error::other(err.to_string()));
                 }
 
                 if let Some(rest) = msg.strip_prefix("LOG ") {
@@ -130,7 +108,7 @@ pub fn request_logs(lines: Option<u64>, mut programs: Vec<String>) -> Result<()>
 fn get_process_names() -> Result<HashMap<String, String>> {
     let mut names = HashMap::new();
 
-    let reply = send_secure_command("list-programs")?;
+    let reply = send_command(pm3_common::protocol::Command::ListPrograms)?;
 
     let clean = if let Some(rest) = reply.strip_prefix("OK ") {
         rest

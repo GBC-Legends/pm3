@@ -57,7 +57,8 @@ pub struct StartArgs {
     interpreter: Option<String>,
     #[arg(long)]
     name: Option<String>,
-    #[arg(long, short, value_name = "MB")]
+    /// Rotate each log file at this size (whole MiB, at least 1)
+    #[arg(long, short, value_name = "MB", value_parser = clap::value_parser!(u16).range(1..))]
     max_size: Option<u16>,
 }
 

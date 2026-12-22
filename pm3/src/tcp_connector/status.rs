@@ -4,7 +4,7 @@ use crate::utils::table::print_process_table;
 use std::io::Result;
 
 pub fn request_status() -> Result<()> {
-    let reply = crate::tcp_connector::send_secure_command("list")?;
+    let reply = crate::tcp_connector::send_command(pm3_common::protocol::Command::List)?;
 
     let mut lines = reply.lines();
 
@@ -38,6 +38,7 @@ fn parse_process(line: &[u8]) -> Option<PmProcessStatusInfo> {
     let mut mem = None;
     let mut user = None;
     let mut exit_code = None;
+    let mut restarts = 0;
 
     for field in line.split(|b| *b == b'&') {
         let eq = match memchr::memchr(b'=', field) {
@@ -58,6 +59,8 @@ fn parse_process(line: &[u8]) -> Option<PmProcessStatusInfo> {
                 status = match value {
                     b"running" => ProcessStatus::Running,
                     b"exited" => ProcessStatus::Exited,
+                    b"restarting" => ProcessStatus::Restarting,
+                    b"errored" => ProcessStatus::Errored,
                     _ => ProcessStatus::Stopped,
                 };
             }
@@ -77,7 +80,10 @@ fn parse_process(line: &[u8]) -> Option<PmProcessStatusInfo> {
                 user = Some(String::from_utf8_lossy(value).into_owned());
             }
             b"exit_code" => {
-                exit_code = Some(atoi(value) as i32);
+                exit_code = std::str::from_utf8(value).ok().and_then(|v| v.parse().ok());
+            }
+            b"restarts" => {
+                restarts = atoi(value) as u32;
             }
             _ => {}
         }
@@ -93,6 +99,7 @@ fn parse_process(line: &[u8]) -> Option<PmProcessStatusInfo> {
         mem,
         user,
         exit_code,
+        restarts,
     })
 }
 

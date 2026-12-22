@@ -1,0 +1,174 @@
+//! Process definition shared by the CLI (`pm3 start`, ecosystem files) and the
+//! daemon (`configs/<name>.json`).
+
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+pub const DEFAULT_KILL_TIMEOUT_MS: u64 = 5_000;
+pub const DEFAULT_MAX_RESTARTS: u32 = 15;
+pub const DEFAULT_MIN_UPTIME_MS: u64 = 1_000;
+pub const MAX_PROC_NAME_LEN: usize = 128;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessConfig {
+    pub proc_name: String,
+    /// Working directory the application is started in.
+    pub exec_dir: PathBuf,
+    /// Absolute path of the executable (or interpreter).
+    pub exec_name: PathBuf,
+    /// Arguments, passed verbatim: spaces and empty strings are preserved.
+    #[serde(default)]
+    pub exec_args: Vec<String>,
+    /// Desired state. Only `start`/`stop` change it; a crash does not.
+    #[serde(default = "default_true")]
+    pub active: bool,
+    /// Rotate each log file at this many MiB (at least 1). `None`: no rotation.
+    #[serde(default)]
+    pub max_log_size: Option<u64>,
+    #[serde(default)]
+    pub restart: RestartPolicy,
+    /// Grace period between SIGTERM and SIGKILL on stop/restart.
+    #[serde(default = "default_kill_timeout")]
+    pub kill_timeout_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestartPolicy {
+    /// Restart the application when it exits on its own.
+    #[serde(default = "default_true")]
+    pub autorestart: bool,
+    /// Give up after this many consecutive exits within `min_uptime_ms`.
+    #[serde(default = "default_max_restarts")]
+    pub max_restarts: u32,
+    /// A run shorter than this counts as a failed start.
+    #[serde(default = "default_min_uptime")]
+    pub min_uptime_ms: u64,
+}
+
+impl Default for RestartPolicy {
+    fn default() -> Self {
+        Self {
+            autorestart: true,
+            max_restarts: DEFAULT_MAX_RESTARTS,
+            min_uptime_ms: DEFAULT_MIN_UPTIME_MS,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_kill_timeout() -> u64 {
+    DEFAULT_KILL_TIMEOUT_MS
+}
+fn default_max_restarts() -> u32 {
+    DEFAULT_MAX_RESTARTS
+}
+fn default_min_uptime() -> u64 {
+    DEFAULT_MIN_UPTIME_MS
+}
+
+impl ProcessConfig {
+    pub fn new(proc_name: String, exec_dir: PathBuf, exec_name: PathBuf, exec_args: Vec<String>) -> Self {
+        Self {
+            proc_name,
+            exec_dir,
+            exec_name,
+            exec_args,
+            active: true,
+            max_log_size: None,
+            restart: RestartPolicy::default(),
+            kill_timeout_ms: DEFAULT_KILL_TIMEOUT_MS,
+        }
+    }
+
+    /// Checks everything the daemon relies on before starting or saving.
+    pub fn validate(&self) -> Result<(), String> {
+        validate_proc_name(&self.proc_name)?;
+        absolute("exec_dir", &self.exec_dir)?;
+        absolute("exec_name", &self.exec_name)?;
+        if self.max_log_size == Some(0) {
+            return Err("max_size must be at least 1 MiB".into());
+        }
+        Ok(())
+    }
+}
+
+/// Names become file and directory names: `[A-Za-z0-9._-]`, not `.`/`..`.
+pub fn validate_proc_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("process name is empty".into());
+    }
+    if name.len() > MAX_PROC_NAME_LEN {
+        return Err(format!("process name is longer than {MAX_PROC_NAME_LEN} characters"));
+    }
+    if name == "." || name == ".." {
+        return Err(format!("'{name}' is not a valid process name"));
+    }
+    if let Some(c) = name
+        .chars()
+        .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+    {
+        return Err(format!(
+            "process name '{name}' contains '{c}'; use letters, digits, '.', '_' or '-'"
+        ));
+    }
+    Ok(())
+}
+
+fn absolute(field: &str, p: &Path) -> Result<(), String> {
+    if p.is_absolute() {
+        Ok(())
+    } else {
+        Err(format!("{field} must be an absolute path: '{}'", p.display()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn abs(p: &str) -> PathBuf {
+        if cfg!(windows) { PathBuf::from(format!("C:\\{p}")) } else { PathBuf::from(format!("/{p}")) }
+    }
+
+    #[test]
+    fn args_with_spaces_and_empty_strings_survive_json() {
+        let cfg = ProcessConfig::new(
+            "api".into(),
+            abs("srv"),
+            abs("bin/node"),
+            vec!["--msg".into(), "hello world".into(), "".into()],
+        );
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: ProcessConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, cfg);
+        assert_eq!(back.exec_args[1], "hello world");
+        assert_eq!(back.exec_args[2], "");
+    }
+
+    #[test]
+    fn missing_optional_fields_take_defaults() {
+        let json = serde_json::json!({"proc_name":"a","exec_dir":abs("x"),"exec_name":abs("y")});
+        let cfg: ProcessConfig = serde_json::from_value(json).unwrap();
+        assert!(cfg.active && cfg.restart.autorestart);
+        assert_eq!(cfg.kill_timeout_ms, DEFAULT_KILL_TIMEOUT_MS);
+    }
+
+    #[test]
+    fn validation_rejects_bad_names_relative_paths_and_zero_log_size() {
+        for bad in ["", ".", "..", "a b", "a/b", "a\\b", "a\nb", "ä"] {
+            assert!(validate_proc_name(bad).is_err(), "{bad:?}");
+        }
+        assert!(validate_proc_name("api-1.v2_x").is_ok());
+        let mut cfg = ProcessConfig::new("a".into(), abs("x"), abs("y"), vec![]);
+        assert!(cfg.validate().is_ok());
+        cfg.max_log_size = Some(0);
+        assert!(cfg.validate().is_err());
+        cfg.max_log_size = Some(1);
+        cfg.exec_name = PathBuf::from("node");
+        assert!(cfg.validate().is_err());
+    }
+}

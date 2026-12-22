@@ -1,7 +1,6 @@
 use crate::models::process::ProcessStatus;
-use crate::tcp_connector::{AAD, init_stream, send_secure_command};
-use crate::utils::config::Config;
-use crate::utils::encryption::{decrypt_wire_line, encrypt_reply_to_token};
+use crate::tcp_connector::{decode_reply_line, open_command_stream, send_command};
+use pm3_common::protocol::Command;
 
 use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind},
@@ -21,7 +20,7 @@ use ratatui::{
 };
 
 use std::{
-    io::{BufRead, BufReader, ErrorKind, Result, Write, stdout},
+    io::{BufRead, ErrorKind, Result, stdout},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -403,13 +402,13 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>) -> Result
                     }
                     KeyCode::Char('s') => {
                         if let Some(id) = app.selected_process_id() {
-                            let _ = send_secure_command(&format!("stop {}", id));
+                            let _ = send_command(Command::Stop { targets: vec![id.to_string()] });
                             app.refresh_status();
                         }
                     }
                     KeyCode::Char('r') => {
                         if let Some(id) = app.selected_process_id() {
-                            let _ = send_secure_command(&format!("restart {}", id));
+                            let _ = send_command(Command::Restart { targets: vec![id.to_string()] });
                             app.refresh_status();
                         }
                     }
@@ -676,7 +675,7 @@ fn draw_details_panel(f: &mut ratatui::Frame<'_>, area: Rect, app: &App) {
 }
 
 fn fetch_status_snapshot() -> Result<Vec<ProcessInfo>> {
-    let reply = send_secure_command("list")?;
+    let reply = send_command(pm3_common::protocol::Command::List)?;
     let mut lines = reply.lines();
 
     let first = lines.next().unwrap_or("");
@@ -698,7 +697,7 @@ fn fetch_status_snapshot() -> Result<Vec<ProcessInfo>> {
 }
 
 fn fetch_metrics(process_id: u64, since: u64) -> (Vec<(f64, f64)>, Vec<(f64, f64)>) {
-    match send_secure_command(&format!("metrics {process_id} {since}")) {
+    match send_command(Command::Metrics { id: process_id, since: since as i64 }) {
         Ok(reply) => parse_metrics(&reply),
         Err(_) => (Vec::new(), Vec::new()),
     }
@@ -738,43 +737,14 @@ fn spawn_logs_stream(selected_id: Option<u64>, tx: Sender<String>) -> LogStreamH
     let stop_for_thread = Arc::clone(&stop);
 
     thread::spawn(move || {
-        let config = match Config::load() {
-            Ok(cfg) => cfg,
+        let targets = selected_id.map(|id| vec![id.to_string()]).unwrap_or_default();
+        let (mut reader, key) = match open_command_stream(Command::Logs { targets, lines: 40 }) {
+            Ok(pair) => pair,
             Err(e) => {
-                let _ = tx.send(format!("monitor: {e}"));
+                let _ = tx.send(format!("monitor: failed to open log stream: {e}"));
                 return;
             }
         };
-        let key = config.key();
-
-        let mut stream = match init_stream() {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = tx.send(format!("monitor: failed to connect for logs: {e}"));
-                return;
-            }
-        };
-
-        let cmd = if let Some(id) = selected_id {
-            format!("logs --lines=40 {}", id)
-        } else {
-            "logs --lines=40".to_string()
-        };
-
-        let token = encrypt_reply_to_token(&key, cmd.as_bytes(), AAD);
-        let out_line = format!("ENC {}\n", token);
-
-        if let Err(e) = stream.write_all(out_line.as_bytes()) {
-            let _ = tx.send(format!("monitor: failed to send logs command: {e}"));
-            return;
-        }
-
-        if let Err(e) = stream.flush() {
-            let _ = tx.send(format!("monitor: failed to flush logs command: {e}"));
-            return;
-        }
-
-        let mut reader = BufReader::new(stream);
         let _ = tx.send("logs: stream connected".to_string());
 
         while !stop_for_thread.load(Ordering::Relaxed) {
@@ -786,15 +756,13 @@ fn spawn_logs_stream(selected_id: Option<u64>, tx: Sender<String>) -> LogStreamH
                     break;
                 }
                 Ok(_) => {
-                    let decrypted = match decrypt_wire_line(&key, &wire_line, AAD) {
-                        Ok(bytes) => bytes,
+                    let mut msg = match decode_reply_line(&key, &wire_line) {
+                        Ok(text) => text,
                         Err(_) => {
                             let _ = tx.send("logs: decryption error".to_string());
                             continue;
                         }
                     };
-
-                    let mut msg = String::from_utf8_lossy(&decrypted).trim().to_string();
 
                     if let Some(rest) = msg.strip_prefix("OK ") {
                         msg = rest.to_string();
@@ -878,6 +846,8 @@ fn parse_process(line: &[u8]) -> Option<ProcessInfo> {
                 status = match value {
                     b"running" => ProcessStatus::Running,
                     b"exited" => ProcessStatus::Exited,
+                    b"restarting" => ProcessStatus::Restarting,
+                    b"errored" => ProcessStatus::Errored,
                     _ => ProcessStatus::Stopped,
                 };
             }
@@ -926,6 +896,8 @@ fn status_label(s: &ProcessStatus) -> &'static str {
         ProcessStatus::Running => "RUNNING",
         ProcessStatus::Stopped => "STOPPED",
         ProcessStatus::Exited => "EXITED",
+        ProcessStatus::Restarting => "RESTARTING",
+        ProcessStatus::Errored => "ERRORED",
     }
 }
 
@@ -934,6 +906,8 @@ fn status_color(s: &ProcessStatus) -> Color {
         ProcessStatus::Running => Color::Green,
         ProcessStatus::Stopped => Color::Yellow,
         ProcessStatus::Exited => Color::Red,
+        ProcessStatus::Restarting => Color::Magenta,
+        ProcessStatus::Errored => Color::LightRed,
     }
 }
 

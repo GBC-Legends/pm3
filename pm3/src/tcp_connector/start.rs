@@ -1,80 +1,19 @@
 use crate::utils::start_helpers;
-use std::io::{Error, Result};
+use pm3_common::config::{ProcessConfig, validate_proc_name};
+use pm3_common::protocol::Command;
+use std::io::{Error, ErrorKind, Result};
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone)]
-pub(crate) struct NewProcessConfig {
-    pub proc_name: String,
-    pub exec_dir: PathBuf,
-    pub exec_name: String,
-    pub exec_args: Vec<String>,
-    pub active: bool,
-    pub max_size: Option<u16>,
-}
-
-impl NewProcessConfig {
-    pub fn new(
-        process_name: String,
-        exec_dir: PathBuf,
-        exec_name: String,
-        exec_args: Vec<String>,
-        max_size: Option<u16>,
-    ) -> Self {
-        Self {
-            proc_name: process_name,
-            exec_dir,
-            exec_name,
-            exec_args,
-            active: true,
-            max_size,
-        }
-    }
-
-    pub fn to_url_encoded(&self) -> String {
-        fn enc(s: &str) -> String {
-            let mut out = String::with_capacity(s.len() + s.len() / 2);
-            for &b in s.as_bytes() {
-                let ok = matches!(b,
-                    b'A'..=b'Z' |
-                    b'a'..=b'z' |
-                    b'0'..=b'9' |
-                    b'-' | b'.' | b'_' | b'~'
-                );
-                if ok {
-                    out.push(b as char);
-                } else {
-                    out.push('%');
-                    out.push_str(&format!("{:02X}", b));
-                }
-            }
-            out
-        }
-
-        fn push_kv(dst: &mut String, key: &str, val: &str) {
-            if !dst.is_empty() {
-                dst.push('&');
-            }
-            dst.push_str(key);
-            dst.push('=');
-            dst.push_str(&enc(val));
-        }
-
-        let mut q = String::new();
-
-        push_kv(&mut q, "proc_name", &self.proc_name);
-        push_kv(&mut q, "exec_dir", &self.exec_dir.to_string_lossy());
-        push_kv(&mut q, "exec_name", &self.exec_name);
-        push_kv(&mut q, "active", if self.active { "1" } else { "0" });
-        if let Some(max_size) = self.max_size {
-            push_kv(&mut q, "max_size", &max_size.to_string());
-        }
-
-        if !self.exec_args.is_empty() {
-            let joined = self.exec_args.join(" ");
-            push_kv(&mut q, "args", &joined);
-        }
-
-        q
+/// Turns a file stem into a valid process name: characters outside
+/// `[A-Za-z0-9._-]` become `-`.
+fn default_proc_name(stem: &str) -> String {
+    let name: String = stem
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '-' })
+        .collect();
+    match name.trim_matches('-') {
+        "" | "." | ".." => "app".to_string(),
+        n => n.to_string(),
     }
 }
 
@@ -91,11 +30,14 @@ pub fn start_program(
 
     let proc_name = match name {
         Some(name) => name,
-        None => path
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| program.clone()),
+        None => default_proc_name(
+            &path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| program.clone()),
+        ),
     };
+    validate_proc_name(&proc_name).map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
 
     let exec_dir = match std::env::current_dir() {
         Ok(c) => c,
@@ -107,9 +49,22 @@ pub fn start_program(
         }
     };
 
-    let new_process = NewProcessConfig::new(proc_name, exec_dir, exec_name, exec_args, max_size);
+    let mut config = ProcessConfig::new(proc_name, exec_dir, PathBuf::from(exec_name), exec_args);
+    config.max_log_size = max_size.map(u64::from);
+    config.validate().map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
 
-    let plaintext = format!("start {}", new_process.to_url_encoded());
-    let reply = crate::tcp_connector::send_secure_command(&plaintext)?;
-    Ok(reply)
+    crate::tcp_connector::send_command(Command::Start { config })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_proc_name;
+
+    #[test]
+    fn default_names_are_sanitized() {
+        assert_eq!(default_proc_name("server"), "server");
+        assert_eq!(default_proc_name("my app v2"), "my-app-v2");
+        assert_eq!(default_proc_name("..."), "...");
+        assert_eq!(default_proc_name("привет"), "app");
+    }
 }

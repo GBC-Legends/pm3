@@ -1,4 +1,6 @@
 //! Code shared by the `pm3` CLI and `pm3-daemon`.
 
+pub mod config;
 pub mod crypto;
 pub mod paths;
+pub mod protocol;

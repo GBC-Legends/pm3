@@ -107,6 +107,44 @@ stopped. A service stop/restart terminates that user's managed process group.
 Manual daemon launches retain explicit `pm3 revive` behavior unless
 `PM3_RESTORE=1` is set.
 
+### Restarts and stopping
+
+An application that exits on its own is restarted automatically, after a delay
+that starts at 100 ms and doubles up to 15 s. The delay resets after a run lasts
+at least `min_uptime_ms` (1 s). After `max_restarts` (15) consecutive short runs
+PM3 stops trying and `pm3 list` shows `ERRORED`; `pm3 start NAME` or
+`pm3 restart NAME` tries again. The `↺` column counts automatic restarts.
+
+`pm3 stop` and `pm3 restart` send SIGTERM to the application's process group,
+wait up to `kill_timeout_ms` (5 s), then SIGKILL whatever remains. On Windows the
+process is terminated immediately.
+
+`pm3 save` writes one JSON file per process to `~/.pm3/configs/NAME.json` (the
+previous set is kept in `~/.pm3/configs.old`). It stores the state you asked for:
+a process that crashed is still saved as active. Arguments are stored as a list,
+so spaces inside one argument are preserved. Restart and stop settings can be
+edited there, followed by `pm3 revive`:
+
+```json
+{
+  "proc_name": "api",
+  "exec_dir": "/srv/api",
+  "exec_name": "/usr/bin/node",
+  "exec_args": ["server.js", "--motd", "hello world"],
+  "active": true,
+  "max_log_size": 10,
+  "restart": { "autorestart": true, "max_restarts": 15, "min_uptime_ms": 1000 },
+  "kill_timeout_ms": 5000
+}
+```
+
+Files saved by older versions (`NAME.proc`) are still read and are converted to
+JSON by the next `pm3 save`. A file that cannot be read is skipped with a message
+in the daemon log. Process names may contain letters, digits, `.`, `_` and `-`.
+
+The CLI and daemon must be the same version. An older `pm3` talking to a newer
+daemon is told to update.
+
 On Linux, SIGTERM/SIGINT and `systemctl stop`/`restart` stop the daemon's command
 loop, send SIGTERM to each application's process group, and allow up to 10 seconds
 for application shutdown before killing remaining group members. PM3 then drains

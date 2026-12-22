@@ -42,4 +42,5 @@ jobs:
         run: |
           cargo build -p pm3 -p pm3-daemon
           python3 tests/graceful-shutdown.py --cli "$PWD/target/debug/pm3" --daemon "$PWD/target/debug/pm3-daemon"
+          python3 tests/lifecycle.py --cli "$PWD/target/debug/pm3" --daemon "$PWD/target/debug/pm3-daemon"
           sudo env PM3_TEST_CLI="$PWD/target/debug/pm3" PM3_TEST_DAEMON="$PWD/target/debug/pm3-daemon" sh tests/linux-users.sh

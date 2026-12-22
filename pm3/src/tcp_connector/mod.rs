@@ -12,41 +12,16 @@ pub mod status;
 pub mod stop;
 
 use crate::utils::config::Config;
-use crate::utils::encryption::DecryptError;
-use crate::utils::encryption::{decrypt_wire_line, encrypt_reply_to_token};
+use pm3_common::crypto::DecryptError;
+use pm3_common::protocol::{Command, Request, decode_reply};
 use std::io::{BufRead, BufReader, Error, ErrorKind, Result, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
-pub const AAD: &[u8] = b"pm3:tcp:v1";
-
-pub fn send_secure_command(cmd: &str) -> Result<String> {
-    let config = Config::load()?;
-    let key = config.key();
-
-    let mut stream = init_stream()?;
-
-    let token = encrypt_reply_to_token(&key, cmd.as_bytes(), AAD);
-    let out_line = format!("ENC {}\n", token);
-
-    if let Err(e) = stream.write_all(out_line.as_bytes()) {
-        match e.kind() {
-            ErrorKind::BrokenPipe => {
-                eprintln!("pm3: daemon closed connection (broken pipe)");
-            }
-            ErrorKind::ConnectionReset => {
-                eprintln!("pm3: connection reset by daemon");
-            }
-            _ => {
-                eprintln!("pm3: failed to send command to daemon: {}", e);
-            }
-        }
-        return Err(e);
-    }
-
-    stream.flush()?;
-
-    let mut reader = BufReader::new(stream);
+/// Sends one request and returns the daemon's reply (`OK ...`); an `ERR ...`
+/// reply becomes an error carrying the daemon's message.
+pub fn send_command(cmd: Command) -> Result<String> {
+    let (mut reader, key) = open_command_stream(cmd)?;
     let mut response = String::new();
 
     match reader.read_line(&mut response) {
@@ -54,33 +29,11 @@ pub fn send_secure_command(cmd: &str) -> Result<String> {
             eprintln!("pm3: daemon closed connection without responding");
             Err(Error::new(
                 ErrorKind::UnexpectedEof,
-                "daemon closed connection",
+                "daemon closed connection (if the daemon was just updated, restart it)",
             ))
         }
         Ok(_) => {
-            let decrypted = match decrypt_wire_line(&key, &response, AAD) {
-                Ok(d) => d,
-                Err(e) => {
-                    match e {
-                        DecryptError::BadBase64(e) => {
-                            eprintln!("pm3: daemon response is not valid base64: {}", e);
-                        }
-                        DecryptError::TooShort => {
-                            eprintln!("pm3: daemon response is too short");
-                        }
-                        DecryptError::BadVersion(v) => {
-                            eprintln!("pm3: unsupported encryption version: {}", v);
-                        }
-                        DecryptError::Crypto => {
-                            eprintln!("pm3: failed to authenticate daemon response");
-                        }
-                    }
-
-                    return Err(Error::new(ErrorKind::InvalidData, "decryption failed"));
-                }
-            };
-
-            let response = String::from_utf8_lossy(&decrypted).trim().to_string();
+            let response = decode_reply_line(&key, &response)?;
             if let Some(error) = response.strip_prefix("ERR ") {
                 return Err(Error::other(error.to_owned()));
             }
@@ -88,7 +41,7 @@ pub fn send_secure_command(cmd: &str) -> Result<String> {
         }
         Err(e) => {
             match e.kind() {
-                ErrorKind::TimedOut => {
+                ErrorKind::TimedOut | ErrorKind::WouldBlock => {
                     eprintln!("pm3: daemon response timed out");
                 }
                 ErrorKind::ConnectionReset => {
@@ -99,6 +52,65 @@ pub fn send_secure_command(cmd: &str) -> Result<String> {
                 }
             }
             Err(e)
+        }
+    }
+}
+
+/// Sends one request and returns the reader for its reply lines, for
+/// streaming commands such as `logs`.
+pub fn open_command_stream(cmd: Command) -> Result<(BufReader<TcpStream>, [u8; 32])> {
+    let config = Config::load()?;
+    let key = config.key();
+    let mut stream = init_stream()?;
+    stream.set_read_timeout(reply_timeout(&cmd))?;
+
+    let line = Request::new(cmd).to_wire_line(&key);
+    if let Err(e) = stream.write_all(line.as_bytes()).and_then(|_| stream.flush()) {
+        match e.kind() {
+            ErrorKind::BrokenPipe => eprintln!("pm3: daemon closed connection (broken pipe)"),
+            ErrorKind::ConnectionReset => eprintln!("pm3: connection reset by daemon"),
+            _ => eprintln!("pm3: failed to send command to daemon: {}", e),
+        }
+        return Err(e);
+    }
+    Ok((BufReader::new(stream), key))
+}
+
+/// How long to wait for the first reply line. Commands that stop applications
+/// wait for SIGTERM grace periods (`kill_timeout_ms`, 5 s by default), so they
+/// get far more time than quick queries. Log streams use a short timeout so
+/// their readers can check for shutdown; they retry on `TimedOut`/`WouldBlock`.
+fn reply_timeout(cmd: &Command) -> Option<Duration> {
+    match cmd {
+        Command::Logs { .. } => Some(Duration::from_secs(1)),
+        Command::Stop { .. }
+        | Command::Restart { .. }
+        | Command::Delete { .. }
+        | Command::Revive => Some(Duration::from_secs(120)),
+        _ => Some(Duration::from_secs(10)),
+    }
+}
+
+/// Decrypts one reply line into its trimmed text.
+pub fn decode_reply_line(key: &[u8; 32], line: &str) -> Result<String> {
+    match decode_reply(key, line) {
+        Ok(text) => Ok(text.trim().to_string()),
+        Err(e) => {
+            match e {
+                DecryptError::BadBase64(e) => {
+                    eprintln!("pm3: daemon response is not valid base64: {}", e);
+                }
+                DecryptError::TooShort => eprintln!("pm3: daemon response is too short"),
+                DecryptError::BadVersion(v) => {
+                    eprintln!("pm3: unsupported encryption version: {}", v);
+                }
+                DecryptError::Crypto => {
+                    eprintln!(
+                        "pm3: failed to authenticate daemon response (is the daemon older than this pm3? restart it)"
+                    );
+                }
+            }
+            Err(Error::new(ErrorKind::InvalidData, "decryption failed"))
         }
     }
 }
