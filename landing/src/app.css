@@ -38,8 +38,8 @@
 	--color-accent-800: #065f46;
 	--color-accent-900: #064e3b;
 
-	--font-sans: 'Inter', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
-	--font-mono: 'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+	--font-sans: 'Inter Variable', 'Inter', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+	--font-mono: 'JetBrains Mono Variable', 'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
 @layer base {
@@ -114,6 +114,52 @@
 	color: #e2e8f0;
 	&:hover {
 		background-color: var(--color-navy-500);
+	}
+}
+
+/* Landing page */
+@utility bg-dot-grid {
+	background-image: radial-gradient(circle at 1px 1px, rgb(148 163 184 / 0.14) 1px, transparent 0);
+	background-size: 24px 24px;
+}
+
+@utility mask-fade-b {
+	mask-image: linear-gradient(to bottom, black 40%, transparent);
+}
+
+@utility mask-radial {
+	mask-image: radial-gradient(ellipse 70% 60% at 50% 30%, black 30%, transparent 75%);
+}
+
+@keyframes caret-blink {
+	0%,
+	50% {
+		opacity: 1;
+	}
+	50.01%,
+	100% {
+		opacity: 0;
+	}
+}
+
+.caret {
+	display: inline-block;
+	width: 0.55em;
+	height: 1.05em;
+	margin-left: 0.1em;
+	vertical-align: -0.15em;
+	background-color: currentColor;
+	animation: caret-blink 1.1s steps(1) infinite;
+}
+
+/* Hide the hero session until its script starts, so it doesn't flash fully drawn. */
+.js .term-play:not([data-started]) {
+	visibility: hidden;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.caret {
+		animation: none;
 	}
 }
 
