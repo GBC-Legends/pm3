@@ -1,0 +1,10 @@
+node_modules
+/build
+/.svelte-kit
+/package
+.env
+.env.*
+!.env.example
+vite.config.*.timestamp-*
+# Copied from the repository root by scripts/copy-install.mjs
+/static/install.sh
