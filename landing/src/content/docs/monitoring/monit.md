@@ -31,10 +31,10 @@ pm3 monit
 
 ## How it gets its data
 
-The monitor talks to **your** daemon: it reads the address of your daemon's local metrics endpoint from `~/.pm3`, so two accounts on the same host never see each other's metrics. To watch another account's processes, run it as that account:
+The monitor talks only to **your** daemon, over the same local, encrypted channel as every other `pm3` command, so two accounts on the same host never see each other's processes or metrics. It opens no extra network port. To watch another account's processes, run it as that account:
 
 ```sh
 sudo -H -u ubuntu pm3 monit
 ```
 
-The metrics endpoint listens on `127.0.0.1` by default. Its address is set in [`~/.pm3/pm3.env`](/docs/configuration/pm3-env/).
+The daemon keeps one CPU and memory sample per second for each process for 24 hours. To read that history without the full-screen view, use [`pm3 metrics`](/docs/reference/cli/#metrics).
