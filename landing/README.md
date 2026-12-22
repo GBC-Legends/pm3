@@ -2,7 +2,7 @@
 
 The landing page and documentation served at <https://pm3.stegailo.com>.
 
-Built with SvelteKit (Svelte 5), `@sveltejs/adapter-static`, Tailwind CSS v4, mdsvex and Shiki. Every page is prerendered to static HTML and deployed to Cloudflare Pages by `.github/workflows/landing.yml`.
+Built with SvelteKit (Svelte 5), `@sveltejs/adapter-static`, Tailwind CSS v4, mdsvex and Shiki. Every page is prerendered to static HTML. Cloudflare Pages builds and deploys the site from this repository through its Git integration; `.github/workflows/landing.yml` only runs the same checks and build in CI.
 
 ## Develop
 
@@ -16,6 +16,27 @@ npm run preview   # serves build/
 ```
 
 `npm run dev` and `npm run build` copy the repository's `install.sh` into `static/` so the site serves it at `/install.sh`. The copy is not committed.
+
+## Deploy (Cloudflare Pages, Git integration)
+
+Cloudflare clones the repository and builds the site itself. No Cloudflare secrets are needed in GitHub. One-time setup:
+
+1. In the Cloudflare dashboard: **Workers & Pages → Create → Pages → Connect to Git**, and pick `GBC-Legends/pm3`.
+   The project must be created this way: a Direct Upload project cannot be switched to Git later.
+2. Project name `pm3`, production branch `master`, and these build settings:
+
+   | Setting | Value |
+   | --- | --- |
+   | Framework preset | None (the SvelteKit preset works too if you keep the values below) |
+   | Root directory | `landing` |
+   | Build command | `npm run build` |
+   | Build output directory | `build` |
+
+   Node.js is pinned by `landing/.nvmrc` (22). The full repository is cloned, so the build can copy `../install.sh`.
+3. **Settings → Build → Build watch paths**: include `landing/*` and `install.sh`, so changes that only touch the Rust code do not trigger a build.
+4. **Custom domains → Set up a custom domain → `pm3.stegailo.com`**.
+
+Pushes to `master` deploy production. Every other branch, including pull request branches, gets its own preview URL.
 
 ## Writing docs
 

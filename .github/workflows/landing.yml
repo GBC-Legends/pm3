@@ -20,10 +20,11 @@ concurrency:
 
 permissions:
   contents: read
-  deployments: write
 
 jobs:
-  build-and-deploy:
+  # CI check only. Cloudflare Pages builds and deploys the site itself through its
+  # Git integration (root directory landing, npm run build, output build).
+  build:
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -36,7 +37,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version-file: landing/.nvmrc
           cache: npm
           cache-dependency-path: landing/package-lock.json
 
@@ -57,12 +58,3 @@ jobs:
           test -f build/install.sh
           cmp build/install.sh ../install.sh
 
-      # Pull requests from forks have no access to the secrets, so they only build.
-      - name: Deploy to Cloudflare Pages
-        if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
-        uses: cloudflare/wrangler-action@v3
-        with:
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: pages deploy landing/build --project-name=pm3 --branch=${{ github.head_ref || github.ref_name }}
-          gitHubToken: ${{ secrets.GITHUB_TOKEN }}
