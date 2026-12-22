@@ -2,7 +2,7 @@
 
 The landing page and documentation served at <https://pm3.stegailo.com>.
 
-Built with SvelteKit (Svelte 5), `@sveltejs/adapter-static`, Tailwind CSS v4, mdsvex and Shiki. Every page is prerendered to static HTML. Cloudflare Pages builds and deploys the site from this repository through its Git integration; `.github/workflows/landing.yml` only runs the same checks and build in CI.
+Built with SvelteKit (Svelte 5), `@sveltejs/adapter-static`, Tailwind CSS v4, mdsvex and Shiki. Every page is prerendered to static HTML. Cloudflare Pages builds and deploys the site from this repository through its Git integration. There is no GitHub Actions workflow for the site: run `npm run check` and `npm run build` locally before pushing.
 
 ## Develop
 
