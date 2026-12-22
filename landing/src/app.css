@@ -1,0 +1,236 @@
+@import 'tailwindcss';
+@plugin '@tailwindcss/typography';
+
+@theme {
+	/* Rust orange */
+	--color-rust-50: #f9e8e5;
+	--color-rust-100: #f4d1cc;
+	--color-rust-200: #e9a49a;
+	--color-rust-300: #de7668;
+	--color-rust-400: #d45946;
+	--color-rust-500: #ce412b;
+	--color-rust-600: #a43422;
+	--color-rust-700: #7b271a;
+	--color-rust-800: #521a11;
+	--color-rust-900: #290d09;
+
+	/* Navy */
+	--color-navy-50: #e2e8f0;
+	--color-navy-100: #cbd5e1;
+	--color-navy-200: #94a3b8;
+	--color-navy-300: #64748b;
+	--color-navy-400: #475569;
+	--color-navy-500: #334155;
+	--color-navy-600: #1e293b;
+	--color-navy-700: #0f172a;
+	--color-navy-800: #0b1120;
+	--color-navy-900: #060a14;
+
+	/* Accent green */
+	--color-accent-50: #ecfdf5;
+	--color-accent-100: #d1fae5;
+	--color-accent-200: #a7f3d0;
+	--color-accent-300: #6ee7b7;
+	--color-accent-400: #34d399;
+	--color-accent-500: #10b981;
+	--color-accent-600: #059669;
+	--color-accent-700: #047857;
+	--color-accent-800: #065f46;
+	--color-accent-900: #064e3b;
+
+	--font-sans: 'Inter', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+	--font-mono: 'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+@layer base {
+	:root {
+		color-scheme: dark;
+		font-synthesis: none;
+		text-rendering: optimizeLegibility;
+		-webkit-font-smoothing: antialiased;
+		-moz-osx-font-smoothing: grayscale;
+	}
+
+	html {
+		scroll-behavior: smooth;
+		scroll-padding-top: 5rem;
+	}
+
+	body {
+		background-color: var(--color-navy-700);
+		color: #f1f5f9;
+		min-height: 100vh;
+		overflow-x: clip;
+	}
+
+	::selection {
+		background-color: color-mix(in oklab, var(--color-rust-500) 45%, transparent);
+	}
+
+	:focus-visible {
+		outline: 2px solid var(--color-rust-400);
+		outline-offset: 2px;
+	}
+}
+
+@utility container-custom {
+	max-width: 80rem;
+	margin-inline: auto;
+	padding-inline: 1rem;
+	@media (width >= 40rem) {
+		padding-inline: 1.5rem;
+	}
+	@media (width >= 64rem) {
+		padding-inline: 2rem;
+	}
+}
+
+@utility btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 0.5rem;
+	padding: 0.75rem 1.5rem;
+	font-weight: 500;
+	border-radius: 0.5rem;
+	border: 1px solid transparent;
+	transition:
+		background-color 0.2s,
+		border-color 0.2s,
+		color 0.2s;
+}
+
+@utility btn-primary {
+	background-color: var(--color-rust-500);
+	color: white;
+	&:hover {
+		background-color: var(--color-rust-600);
+	}
+}
+
+@utility btn-secondary {
+	background-color: var(--color-navy-600);
+	border-color: var(--color-navy-500);
+	color: #e2e8f0;
+	&:hover {
+		background-color: var(--color-navy-500);
+	}
+}
+
+/* Docs prose */
+.docs-prose {
+	--tw-prose-body: #cbd5e1;
+	--tw-prose-headings: #ffffff;
+	--tw-prose-lead: #cbd5e1;
+	--tw-prose-links: var(--color-rust-300);
+	--tw-prose-bold: #ffffff;
+	--tw-prose-counters: #94a3b8;
+	--tw-prose-bullets: var(--color-navy-400);
+	--tw-prose-hr: var(--color-navy-600);
+	--tw-prose-quotes: #e2e8f0;
+	--tw-prose-quote-borders: var(--color-rust-500);
+	--tw-prose-captions: #94a3b8;
+	--tw-prose-code: #f1f5f9;
+	--tw-prose-pre-code: #e2e8f0;
+	--tw-prose-pre-bg: var(--color-navy-800);
+	--tw-prose-th-borders: var(--color-navy-500);
+	--tw-prose-td-borders: var(--color-navy-600);
+}
+
+.docs-prose :where(h2, h3, h4) {
+	scroll-margin-top: 5rem;
+}
+
+.docs-prose :where(a) {
+	text-underline-offset: 3px;
+}
+
+.docs-prose :where(code):not(:where(pre code)) {
+	background-color: var(--color-navy-600);
+	border: 1px solid var(--color-navy-500);
+	border-radius: 0.25rem;
+	padding: 0.1rem 0.35rem;
+	font-weight: 500;
+}
+
+.docs-prose :where(code):not(:where(pre code))::before,
+.docs-prose :where(code):not(:where(pre code))::after {
+	content: none;
+}
+
+.docs-prose :where(table) {
+	display: block;
+	overflow-x: auto;
+}
+
+.docs-prose :where(blockquote) {
+	font-style: normal;
+	font-weight: 400;
+	background-color: color-mix(in oklab, var(--color-rust-500) 8%, transparent);
+	border-radius: 0 0.5rem 0.5rem 0;
+	padding: 0.25rem 1rem;
+}
+
+.docs-prose :where(blockquote p)::before,
+.docs-prose :where(blockquote p)::after {
+	content: none;
+}
+
+/* Code blocks rendered by Shiki at build time */
+.code-block {
+	position: relative;
+	margin-block: 1.5rem;
+}
+
+.code-block pre.shiki {
+	margin: 0;
+	padding: 1rem 1.25rem;
+	border: 1px solid var(--color-navy-600);
+	border-radius: 0.5rem;
+	background-color: var(--color-navy-800) !important;
+	overflow-x: auto;
+	font-size: 0.875rem;
+	line-height: 1.7;
+}
+
+.copy-button {
+	position: absolute;
+	top: 0.5rem;
+	right: 0.5rem;
+	padding: 0.2rem 0.6rem;
+	font-size: 0.75rem;
+	font-family: var(--font-sans);
+	color: #cbd5e1;
+	background-color: var(--color-navy-600);
+	border: 1px solid var(--color-navy-500);
+	border-radius: 0.375rem;
+	opacity: 0;
+	transition: opacity 0.15s;
+	cursor: pointer;
+}
+
+.code-block:hover .copy-button,
+.copy-button:focus-visible,
+.copy-button[data-copied] {
+	opacity: 1;
+}
+
+@media (hover: none) {
+	.copy-button {
+		opacity: 1;
+	}
+}
+
+::-webkit-scrollbar {
+	width: 8px;
+	height: 8px;
+}
+
+::-webkit-scrollbar-track {
+	background-color: var(--color-navy-700);
+}
+
+::-webkit-scrollbar-thumb {
+	background-color: var(--color-navy-500);
+	border-radius: 9999px;
+}
