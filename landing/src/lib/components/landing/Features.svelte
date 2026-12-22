@@ -1,70 +1,162 @@
 <script lang="ts">
-	import { Cpu, Users, RotateCcw, ScrollText, Activity, ShieldCheck, Power, PackageCheck } from 'lucide-svelte';
+	import { Users, Cpu, RotateCcw, ScrollText, Activity, Power, ShieldCheck, PackageCheck } from 'lucide-svelte';
 
-	const features = [
-		{
-			icon: Cpu,
-			title: 'Native binaries',
-			description: 'The CLI and daemon are compiled Rust programs. Your servers do not need Node.js or any other runtime just to run the process manager.'
-		},
-		{
-			icon: Users,
-			title: 'One daemon per user',
-			description: 'Each Unix account gets its own pm3-USER.service under systemd, with private state in ~/.pm3. Accounts never see each other’s processes.'
-		},
-		{
-			icon: RotateCcw,
-			title: 'Survives reboots',
-			description: 'pm3 save records your process list. The systemd service restores it at boot, and processes you stopped stay stopped.'
-		},
-		{
-			icon: ScrollText,
-			title: 'Logs that stay manageable',
-			description: 'stdout and stderr are written per process, streamed live with pm3 logs, and rotated when they pass the size you set with --max-size.'
-		},
-		{
-			icon: Activity,
-			title: 'Terminal monitor',
-			description: 'pm3 monit shows every process with CPU and memory charts and live logs, and lets you stop or restart one without leaving the terminal.'
-		},
+	// Decorative CPU / memory bars for the monitor card.
+	const cpu = [22, 30, 26, 41, 38, 52, 47, 35, 44, 58, 49, 40, 36, 45, 61, 54, 42, 38, 47, 51];
+	const mem = [28, 29, 29, 30, 31, 31, 32, 33, 33, 34, 35, 35, 36, 37, 37, 38, 39, 40, 40, 41];
+
+	const small = [
 		{
 			icon: Power,
 			title: 'Graceful shutdown',
-			description: 'On stop, apps receive SIGTERM and get up to 10 seconds to exit. PM3 drains their remaining output to disk before it exits itself.'
+			text: 'On stop, apps get SIGTERM and up to 10 seconds to exit. Remaining output is drained to disk first.'
 		},
 		{
 			icon: ShieldCheck,
 			title: 'Private control channel',
-			description: 'The CLI talks to its daemon over loopback with encrypted, authenticated messages. The key lives in a file only that user can read.'
+			text: 'The CLI talks to its daemon over loopback with encrypted, authenticated messages, keyed by a file only that user can read.'
 		},
 		{
 			icon: PackageCheck,
 			title: 'Safe upgrades',
-			description: 'The installer stages and checks each release before switching, and rolls back to the previous binaries if the service fails to come up.'
+			text: 'The installer stages and checks each release, and rolls back to the previous binaries if the service fails to come up.'
 		}
 	];
 </script>
 
-<section class="bg-navy-700 py-20" id="features">
+{#snippet heading(Icon: typeof Users, title: string)}
+	<div class="mb-3 flex items-center gap-2.5">
+		<span class="flex h-8 w-8 items-center justify-center rounded-md border border-rust-500/30 bg-rust-500/10 text-rust-400">
+			<Icon size={17} />
+		</span>
+		<h3 class="text-lg font-semibold text-white">{title}</h3>
+	</div>
+{/snippet}
+
+<section class="bg-navy-700 py-24" id="features">
 	<div class="container-custom">
-		<div class="mb-14 text-center">
-			<h2 class="mb-4 text-3xl font-bold text-white md:text-4xl">What PM3 does</h2>
-			<p class="mx-auto max-w-2xl text-lg text-slate-300">
-				The everyday jobs of a process manager, built for servers that run systemd.
+		<div class="mb-14 max-w-2xl">
+			<p class="mb-3 font-mono text-sm text-rust-400">// what it does</p>
+			<h2 class="text-3xl font-bold tracking-tight text-balance text-white md:text-5xl">The everyday jobs, done natively.</h2>
+			<p class="mt-4 text-lg text-slate-400">
+				Everything you expect from a process manager, built for servers that already run systemd.
 			</p>
 		</div>
-		<div class="grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-4">
-			{#each features as feature (feature.title)}
-				<div class="group rounded-xl border border-navy-600 bg-navy-600/30 p-6 transition-colors hover:border-navy-500">
-					<div
-						class="mb-4 flex h-11 w-11 items-center justify-center rounded-lg bg-rust-500/10 text-rust-400 transition-colors group-hover:bg-rust-500/20"
-					>
-						<feature.icon size={22} />
-					</div>
-					<h3 class="mb-2 text-lg font-semibold text-white">{feature.title}</h3>
-					<p class="text-sm leading-relaxed text-slate-400">{feature.description}</p>
+
+		<div class="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-6">
+			<!-- One daemon per user -->
+			<article class="card md:col-span-2 lg:col-span-4">
+				{@render heading(Users, 'One daemon per user')}
+				<p class="max-w-lg text-sm leading-relaxed text-slate-400">
+					The installer sets up a <code class="inline-code">pm3-USER.service</code> for each Unix account, with private state in
+					<code class="inline-code">~/.pm3</code>. Accounts never see each other's processes.
+				</p>
+				<div class="mt-6 grid gap-2 font-mono text-[13px] sm:grid-cols-2">
+					{#each [{ unit: 'pm3-deploy.service', home: '/home/deploy/.pm3' }, { unit: 'pm3-alice.service', home: '/home/alice/.pm3' }] as svc (svc.unit)}
+						<div class="rounded-lg border border-navy-600 bg-navy-900/70 px-4 py-3">
+							<div class="flex items-center justify-between gap-3">
+								<span class="text-slate-100">{svc.unit}</span>
+								<span class="inline-flex items-center gap-1.5 text-xs text-accent-400">
+									<span class="h-1.5 w-1.5 rounded-full bg-accent-400"></span>active
+								</span>
+							</div>
+							<div class="mt-1 text-xs text-slate-500">{svc.home}</div>
+						</div>
+					{/each}
 				</div>
+			</article>
+
+			<!-- Native binaries -->
+			<article class="card lg:col-span-2">
+				{@render heading(Cpu, 'Native binaries')}
+				<p class="text-sm leading-relaxed text-slate-400">
+					The CLI and daemon are compiled Rust programs. No Node.js or other runtime just to run the process manager.
+				</p>
+				<div class="mt-6 flex flex-wrap gap-2 font-mono text-[13px]">
+					<span class="rounded-md border border-navy-600 bg-navy-900/70 px-3 py-1.5 text-slate-200">pm3</span>
+					<span class="rounded-md border border-navy-600 bg-navy-900/70 px-3 py-1.5 text-slate-200">pm3-daemon</span>
+				</div>
+			</article>
+
+			<!-- Survives reboots -->
+			<article class="card lg:col-span-2">
+				{@render heading(RotateCcw, 'Survives reboots')}
+				<p class="text-sm leading-relaxed text-slate-400">
+					<code class="inline-code">pm3 save</code> records your process list. The service restores it at boot, and processes you
+					stopped stay stopped.
+				</p>
+				<ol class="mt-6 space-y-1.5 font-mono text-[13px]">
+					<li class="text-slate-200"><span class="text-rust-400">$</span> pm3 save</li>
+					<li class="text-slate-500">↓ reboot</li>
+					<li class="text-accent-400">✓ api, worker restored</li>
+				</ol>
+			</article>
+
+			<!-- Logs -->
+			<article class="card lg:col-span-2">
+				{@render heading(ScrollText, 'Logs that stay small')}
+				<p class="text-sm leading-relaxed text-slate-400">
+					stdout and stderr are kept per process, followed live with <code class="inline-code">pm3 logs</code>, and rotated at the
+					size you set with <code class="inline-code">--max-size</code>.
+				</p>
+				<pre class="mt-6 font-mono text-[13px] leading-relaxed text-slate-400">~/.pm3/processes/api/
+├─ <span class="text-slate-200">stdout.log</span>
+├─ <span class="text-slate-200">stderr.log</span>
+└─ stdout.old.log</pre>
+			</article>
+
+			<!-- Monitor -->
+			<article class="card lg:col-span-2">
+				{@render heading(Activity, 'Terminal monitor')}
+				<p class="text-sm leading-relaxed text-slate-400">
+					<code class="inline-code">pm3 monit</code> charts CPU and memory per process, tails its logs, and stops or restarts it from
+					the keyboard.
+				</p>
+				<div class="mt-6 space-y-3" aria-hidden="true">
+					{#each [{ label: 'CPU', data: cpu, color: 'bg-rust-400/80' }, { label: 'MEM', data: mem, color: 'bg-accent-400/70' }] as chart (chart.label)}
+						<div class="flex items-end gap-3">
+							<span class="w-8 font-mono text-[11px] text-slate-500">{chart.label}</span>
+							<div class="flex h-8 flex-1 items-end gap-[3px]">
+								{#each chart.data as value, i (i)}
+									<span class="flex-1 rounded-sm {chart.color}" style="height: {value * 1.4}%"></span>
+								{/each}
+							</div>
+						</div>
+					{/each}
+				</div>
+			</article>
+
+			{#each small as item, i (item.title)}
+				<article class="card lg:col-span-2 {i === small.length - 1 ? 'md:col-span-2' : ''}">
+					{@render heading(item.icon, item.title)}
+					<p class="text-sm leading-relaxed text-slate-400">{item.text}</p>
+				</article>
 			{/each}
 		</div>
 	</div>
 </section>
+
+<style>
+	.card {
+		position: relative;
+		border-radius: 0.875rem;
+		border: 1px solid var(--color-navy-600);
+		background: linear-gradient(180deg, rgb(30 41 59 / 0.55), rgb(15 23 42 / 0.4));
+		padding: 1.5rem;
+		transition: border-color 0.2s;
+	}
+
+	.card:hover {
+		border-color: var(--color-navy-500);
+	}
+
+	.inline-code {
+		font-family: var(--font-mono);
+		font-size: 0.85em;
+		color: #e2e8f0;
+		background-color: var(--color-navy-800);
+		border: 1px solid var(--color-navy-600);
+		border-radius: 0.25rem;
+		padding: 0.05rem 0.3rem;
+	}
+</style>
