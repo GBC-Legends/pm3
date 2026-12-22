@@ -35,28 +35,29 @@
 	{/if}
 {/snippet}
 
-<section class="bg-navy-700 py-20" id="comparison">
+<section class="bg-navy-700 py-24" id="comparison">
 	<div class="container-custom">
-		<div class="mb-14 text-center">
-			<h2 class="mb-4 text-3xl font-bold text-white md:text-4xl">Coming from PM2?</h2>
-			<p class="mx-auto max-w-2xl text-lg text-slate-300">
+		<div class="mx-auto mb-14 max-w-3xl text-center">
+			<p class="mb-3 font-mono text-sm text-rust-400">// coming from pm2?</p>
+			<h2 class="text-3xl font-bold tracking-tight text-balance text-white md:text-5xl">Familiar verbs, different engine.</h2>
+			<p class="mt-4 text-lg text-slate-400">
 				The core commands will feel familiar. Here is an honest look at where the two differ today.
 			</p>
 		</div>
-		<div class="relative mx-auto max-w-4xl overflow-x-auto rounded-xl border border-navy-600">
+		<div class="relative mx-auto max-w-4xl overflow-x-auto rounded-xl border border-navy-600 bg-navy-800/50">
 			<table class="w-full min-w-[36rem] text-left">
-				<thead class="bg-navy-600/40">
+				<thead>
 					<tr class="border-b border-navy-600">
-						<th scope="col" class="px-6 py-4 text-sm font-semibold text-slate-400">Feature</th>
-						<th scope="col" class="px-6 py-4 text-center text-sm font-semibold text-rust-400">PM3</th>
-						<th scope="col" class="px-6 py-4 text-center text-sm font-semibold text-slate-400">PM2</th>
+						<th scope="col" class="px-6 py-4 font-mono text-xs font-normal tracking-wide text-slate-500 uppercase">Feature</th>
+						<th scope="col" class="w-44 border-x border-rust-500/25 bg-rust-500/[0.06] px-6 py-4 text-center font-mono text-sm font-semibold text-rust-300">pm3</th>
+						<th scope="col" class="w-44 px-6 py-4 text-center font-mono text-sm font-normal text-slate-400">pm2</th>
 					</tr>
 				</thead>
 				<tbody>
 					{#each rows as row (row.feature)}
 						<tr class="border-b border-navy-600 last:border-0">
-							<th scope="row" class="px-6 py-4 text-sm font-medium text-white">{row.feature}</th>
-							<td class="px-6 py-4 text-center">{@render cell(row.pm3, true)}</td>
+							<th scope="row" class="px-6 py-4 text-sm font-normal text-slate-200">{row.feature}</th>
+							<td class="border-x border-rust-500/25 bg-rust-500/[0.06] px-6 py-4 text-center">{@render cell(row.pm3, true)}</td>
 							<td class="px-6 py-4 text-center">{@render cell(row.pm2, false)}</td>
 						</tr>
 					{/each}
