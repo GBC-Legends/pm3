@@ -25,11 +25,10 @@ DAEMON="$WORK/pm3-daemon"
 # Application starts inherit the CLI's working directory, which must also be
 # accessible to the account running them (the caller may be inside /root).
 cd "$WORK"
-mkdir -p "$WORK/root/.pm3" "$WORK/app/.pm3" "$WORK/dashboard"
+mkdir -p "$WORK/root/.pm3" "$WORK/app/.pm3"
 chmod 0700 "$WORK/root/.pm3" "$WORK/app/.pm3"
 printf 'APP_SETTING=per-user-test\n' > "$WORK/app/.pm3/pm3.env"
 chown -R "nobody:$(id -gn nobody)" "$WORK/app"
-echo '<html>per-user dashboard</html>' > "$WORK/dashboard/index.html"
 systemd-run --unit="$ROOT_UNIT" --property=User=root --property=KillMode=mixed \
     --property="WorkingDirectory=$WORK" --setenv="HOME=$WORK/root" --setenv=PM3_RESTORE=1 "$DAEMON"
 systemd-run --unit="$USER_UNIT" --property=User=nobody --property=KillMode=mixed \
@@ -48,11 +47,13 @@ ready
 root_port=$(sed -n 's/^port=//p' "$WORK/root/.pm3/config.proc")
 app_port=$(sed -n 's/^port=//p' "$WORK/app/.pm3/config.proc")
 test "$root_port" != "$app_port"
-root_api=$(sed -n 's/^api_addr=//p' "$WORK/root/.pm3/config.proc")
-app_api=$(sed -n 's/^api_addr=//p' "$WORK/app/.pm3/config.proc")
-test "$root_api" != "$app_api"
-curl -fsS "http://$root_api/" | grep -q 'per-user dashboard'
-curl -fsS "http://$app_api/" | grep -q 'per-user dashboard'
+# The HTTP API is compiled out by default: nothing is published or listening.
+if grep -q '^api_addr=' "$WORK/root/.pm3/config.proc" "$WORK/app/.pm3/config.proc"; then
+    echo 'HTTP API address published without the http-api feature' >&2; exit 1
+fi
+if grep -q '^PM3_API_PORT=' "$WORK/root/.pm3/pm3.env" 2>/dev/null; then
+    echo 'PM3_API_PORT written without the http-api feature' >&2; exit 1
+fi
 test "$(stat -c %u "$WORK/app/.pm3/config.proc")" = "$(id -u nobody)"
 test "$(stat -c %a "$WORK/root/.pm3/config.proc")" = 600
 test "$(stat -c %a "$WORK/app/.pm3")" = 700
@@ -95,9 +96,9 @@ if HOME="$WORK/missing" "$CLI" ping > "$WORK/error" 2>&1; then exit 1; fi
 test ! -e "$WORK/missing"
 if "$CLI" --instance default list >/dev/null 2>&1; then exit 1; fi
 mkdir -p "$WORK/bad/.pm3"
-echo 'PM3_API_PORT=invalid' > "$WORK/bad/.pm3/pm3.env"
+echo 'PM3_PORT=invalid' > "$WORK/bad/.pm3/pm3.env"
 if HOME="$WORK/bad" "$DAEMON" > "$WORK/bad.log" 2>&1; then exit 1; fi
-grep -q 'invalid PM3_API_PORT' "$WORK/bad.log"
+grep -q 'invalid PM3_PORT' "$WORK/bad.log"
 systemctl stop "$ROOT_UNIT" "$USER_UNIT"
 ! kill -0 "$app_child" 2>/dev/null
 echo 'Real per-user systemd isolation, restore, environment and cleanup tests passed'

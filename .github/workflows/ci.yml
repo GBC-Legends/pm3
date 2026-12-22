@@ -27,6 +27,9 @@ jobs:
       - name: Cargo check
         run: cargo check --workspace --all-targets
 
+      - name: Cargo check (optional HTTP API)
+        run: cargo check -p pm3-daemon --features http-api
+
       - name: Per-user installer lifecycle
         run: |
           sh -n install.sh

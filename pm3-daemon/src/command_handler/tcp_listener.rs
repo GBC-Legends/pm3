@@ -1,5 +1,6 @@
 use crate::command_handler::commands::{CmdReply, RunnerCommand};
 use crate::daemon_config::DaemonConfig;
+use crate::metrics::metrics_service::MetricsService;
 use crate::utils::config_validator::verify_start_config;
 use crate::utils::encryption::DecryptError;
 use crate::utils::encryption::decrypt_wire_line;
@@ -203,6 +204,21 @@ impl TcpCommandHandler {
                 let (reply_tx, reply_rx) = oneshot::channel();
                 tx.send(RunnerCommand::List { reply: reply_tx }).await?;
                 Ok(CmdReply::One(reply_rx.await??))
+            }
+            // metrics <id> [since_unix_secs] -> "<n>\n<ts> <cpu_x10> <mem_kib>\n..."
+            "metrics" => {
+                let id = args
+                    .first()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .ok_or_else(|| anyhow::anyhow!("usage: metrics <id> [since]"))?;
+                let since = args.get(1).and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+                let points = MetricsService::history(id, since).await?;
+                let mut out = String::with_capacity(16 + points.len() * 24);
+                out.push_str(&points.len().to_string());
+                for p in points {
+                    out.push_str(&format!("\n{} {} {}", p.ts, p.cpu_x10, p.mem_kib));
+                }
+                Ok(CmdReply::One(out))
             }
             "list-programs" => {
                 let (reply_tx, reply_rx) = oneshot::channel();

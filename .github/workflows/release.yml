@@ -13,36 +13,6 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build_dashboard:
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: pm3-dashboard/package-lock.json
-
-      - name: Install dashboard dependencies
-        working-directory: ./pm3-dashboard
-        run: npm ci
-
-      - name: Build dashboard
-        working-directory: ./pm3-dashboard
-        env:
-          VITE_API_URL: /api/v1/
-        run: npm run build
-
-      - name: Upload dashboard artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: dashboard-dist
-          path: pm3-dashboard/dist
-
   build_binaries:
     runs-on: ${{ matrix.os }}
     strategy:
@@ -108,7 +78,7 @@ jobs:
           path: artifact-bin/*
 
   package:
-    needs: [build_dashboard, build_binaries]
+    needs: [build_binaries]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -142,12 +112,6 @@ jobs:
       - name: Checkout installer
         uses: actions/checkout@v4
 
-      - name: Download dashboard
-        uses: actions/download-artifact@v4
-        with:
-          name: dashboard-dist
-          path: dashboard-dist
-
       - name: Download binaries
         uses: actions/download-artifact@v4
         with:
@@ -159,15 +123,13 @@ jobs:
         run: |
           pwd
           find binaries -maxdepth 3 -type f
-          find dashboard-dist -maxdepth 3 -type f
 
       - name: Prepare bundle (Linux/macOS)
         if: runner.os != 'Windows'
         run: |
-          mkdir -p bundle/dashboard
+          mkdir -p bundle
           cp binaries/${{ matrix.pm3_bin }} bundle/
           cp binaries/${{ matrix.daemon_bin }} bundle/
-          cp -r dashboard-dist/. bundle/dashboard/
           cp install.sh bundle/
           cd bundle
           tar -czf ../${{ matrix.bundle_name }}.${{ matrix.archive_ext }} .
@@ -177,10 +139,8 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force bundle | Out-Null
-          New-Item -ItemType Directory -Force bundle\dashboard | Out-Null
           Copy-Item "binaries\${{ matrix.pm3_bin }}" bundle\
           Copy-Item "binaries\${{ matrix.daemon_bin }}" bundle\
-          Copy-Item "dashboard-dist\*" bundle\dashboard\ -Recurse -Force
           Compress-Archive -Path bundle\* -DestinationPath "${{ matrix.bundle_name }}.${{ matrix.archive_ext }}"
 
       - name: Upload final archive

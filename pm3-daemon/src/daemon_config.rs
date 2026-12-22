@@ -21,12 +21,16 @@ pub(crate) fn process_environment() -> &'static HashMap<String, String> {
 pub struct DaemonConfig {
     pub port: u16,
     pub key_b64: String,
+    #[cfg(feature = "http-api")]
     pub metrics_api_port: u16,
+    #[cfg(feature = "http-api")]
     pub metrics_api_addr: String,
 }
 
 impl DaemonConfig {
-    pub fn new() -> anyhow::Result<(Self, TcpListener, TcpListener)> {
+    /// Returns the config, the CLI listener and, with the `http-api` feature,
+    /// the HTTP API listener.
+    pub fn new() -> anyhow::Result<(Self, TcpListener, Option<TcpListener>)> {
         let home = pm3_home_dir_safe();
         fs::create_dir_all(home.join("configs"))?;
         let env_path = home.join("pm3.env");
@@ -44,10 +48,6 @@ impl DaemonConfig {
                 .ok()
                 .or_else(|| settings.get(name).cloned())
         };
-        let ip: IpAddr = value("PM3_IP")
-            .unwrap_or_else(|| "127.0.0.1".into())
-            .parse()
-            .context("invalid PM3_IP")?;
         let port = |name: &str| -> anyhow::Result<Option<u16>> {
             value(name)
                 .map(|v| v.parse().with_context(|| format!("invalid {name}")))
@@ -55,9 +55,18 @@ impl DaemonConfig {
         };
         // Reserve listeners instead of probing then dropping them. Different
         // users starting simultaneously cannot accidentally select the same port.
-        let cli = bind("127.0.0.1".parse().unwrap(), port("PM3_PORT")?, 8046)?;
-        let api = bind(ip, port("PM3_API_PORT")?, 8096)?;
+        let cli = bind(IpAddr::from([127, 0, 0, 1]), port("PM3_PORT")?, 8046)?;
+        #[cfg(feature = "http-api")]
+        let (ip, api) = {
+            let ip: IpAddr = value("PM3_IP")
+                .unwrap_or_else(|| "127.0.0.1".into())
+                .parse()
+                .context("invalid PM3_IP")?;
+            (ip, bind(ip, port("PM3_API_PORT")?, 8096)?)
+        };
+        #[cfg(feature = "http-api")]
         let api_port = api.local_addr()?.port();
+        #[cfg(feature = "http-api")]
         if !env_path.exists() {
             let mut options = OpenOptions::new();
             options.write(true).create_new(true);
@@ -81,12 +90,19 @@ impl DaemonConfig {
         let cfg = Self {
             port: cli.local_addr()?.port(),
             key_b64: URL_SAFE_NO_PAD.encode(key),
+            #[cfg(feature = "http-api")]
             metrics_api_addr: ip.to_string(),
+            #[cfg(feature = "http-api")]
             metrics_api_port: api_port,
         };
         cli.set_nonblocking(true)?;
-        api.set_nonblocking(true)?;
-        Ok((cfg, cli, api))
+        #[cfg(feature = "http-api")]
+        {
+            api.set_nonblocking(true)?;
+            Ok((cfg, cli, Some(api)))
+        }
+        #[cfg(not(feature = "http-api"))]
+        Ok((cfg, cli, None))
     }
 
     pub fn publish(&self) -> anyhow::Result<()> {
@@ -106,17 +122,17 @@ impl DaemonConfig {
             options.mode(0o600);
         }
         let mut file = options.open(&temp)?;
-        let ip = match self.metrics_api_addr.as_str() {
-            "0.0.0.0" => "127.0.0.1",
-            "::" => "::1",
-            ip => ip,
-        };
-        let api = SocketAddr::new(ip.parse()?, self.metrics_api_port);
-        writeln!(
-            file,
-            "port={}\ntoken={}\napi_addr={api}",
-            self.port, self.key_b64
-        )?;
+        writeln!(file, "port={}\ntoken={}", self.port, self.key_b64)?;
+        #[cfg(feature = "http-api")]
+        {
+            let ip = match self.metrics_api_addr.as_str() {
+                "0.0.0.0" => "127.0.0.1",
+                "::" => "::1",
+                ip => ip,
+            };
+            let api = SocketAddr::new(ip.parse()?, self.metrics_api_port);
+            writeln!(file, "api_addr={api}")?;
+        }
         file.sync_all()?;
         drop(file);
         fs::rename(temp, path)?;

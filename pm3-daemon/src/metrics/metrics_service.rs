@@ -16,6 +16,14 @@ pub struct MetricsLog {
     pub memory_usage: u64,
 }
 
+/// One stored sample, as served to the CLI over the encrypted TCP channel.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MetricsPoint {
+    pub ts: i64,
+    pub cpu_x10: u16,
+    pub mem_kib: u32,
+}
+
 #[derive(Debug, Clone)]
 struct ProcessSeed {
     external_id: u64,
@@ -106,6 +114,16 @@ impl MetricsService {
             .send(DbMsg::SyncProcesses(seeded))
             .await
             .map_err(|e| anyhow::anyhow!("failed to send SyncProcesses to db worker: {}", e))
+    }
+
+    /// Samples for one process (by runner id) with `ts >= since`, oldest first.
+    /// Reads through a separate read-only connection so the writer is not blocked.
+    pub async fn history(external_id: u64, since: i64) -> anyhow::Result<Vec<MetricsPoint>> {
+        let db_path = GLOBAL_DB_PATH
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("metrics service not initialized"))?
+            .clone();
+        tokio::task::spawn_blocking(move || read_history(&db_path, external_id, since)).await?
     }
 
     pub async fn dispatch(mut rx: mpsc::Receiver<MetricsLog>) {
@@ -471,6 +489,45 @@ fn spawn_db_worker(db_path: &PathBuf, initial_processes: Vec<ProcessSeed>) -> mp
         .expect("failed to spawn pm3-metrics-sqlite thread");
 
     tx
+}
+
+fn read_history(
+    db_path: &std::path::Path,
+    external_id: u64,
+    since: i64,
+) -> anyhow::Result<Vec<MetricsPoint>> {
+    use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(Duration::from_secs(2))?;
+    let process_id: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM processes WHERE external_id = ?1",
+            params![external_id as i64],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(process_id) = process_id else {
+        anyhow::bail!("no metrics for process {external_id}");
+    };
+    // Retention is 24h, so never scan further back than that.
+    let since = since.max(now_unix_secs() - 86_400);
+    let mut stmt = conn.prepare_cached(
+        "SELECT ts, cpu_x10, mem_kib FROM metrics WHERE process_id = ?1 AND ts >= ?2 ORDER BY ts ASC",
+    )?;
+    let rows = stmt.query_map(params![process_id, since], |row| {
+        let cpu: i64 = row.get(1)?;
+        let mem: i64 = row.get(2)?;
+        Ok(MetricsPoint {
+            ts: row.get(0)?,
+            cpu_x10: cpu.clamp(0, u16::MAX as i64) as u16,
+            mem_kib: mem.clamp(0, u32::MAX as i64) as u32,
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 fn now_unix_secs() -> i64 {

@@ -1,13 +1,12 @@
 # PM3
 
-PM3 is a process manager consisting of a command-line interface (CLI), a daemon for background monitoring, and a web dashboard for visualization.
+PM3 is a process manager consisting of a command-line interface (CLI), a daemon for background monitoring, and a terminal monitor (`pm3 monit`) for live CPU/RAM charts and logs.
 
 ## Project Structure
 
 - `pm3-common/` - Shared Rust crate: wire encryption and PM3 state paths used by the CLI and daemon.
 - `pm3/` - Main CLI application built with Rust. Provides a terminal user interface for managing processes.
-- `pm3-daemon/` - Background daemon service built with Rust. Runs as a server to monitor and control processes, using SQLite for storage and Axum for HTTP API.
-- `pm3-dashboard/` - Web dashboard built with React and Vite. Offers a graphical interface to view process statistics and manage tasks.
+- `pm3-daemon/` - Background daemon service built with Rust. Runs as a server to monitor and control processes, using SQLite for 24h metrics history. An optional loopback HTTP API is compiled out by default (`--features http-api`).
 - `.github/workflows/` - CI/CD pipelines for building and releasing the project.
 - `install.sh` - Installation script for deploying PM3 on Linux systems.
 
@@ -15,10 +14,6 @@ PM3 is a process manager consisting of a command-line interface (CLI), a daemon 
 
 ### For pm3 and pm3-daemon
 - Rust (latest stable version) and Cargo (Rust's package manager).
-
-### For pm3-dashboard
-- Node.js (version 22 or later) and npm.
-- Vite (included as a dev dependency).
 
 ## Setup and Running
 
@@ -33,15 +28,6 @@ PM3 is a process manager consisting of a command-line interface (CLI), a daemon 
 2. Ensure Rust and Cargo are installed.
 3. Run `cargo build --release` to build the daemon.
 4. Run `cargo run` to start the daemon service.
-
-### Building and Running pm3-dashboard
-1. Navigate to the `pm3-dashboard/` directory.
-2. Ensure Node.js and npm are installed.
-3. Run `npm install` to install dependencies.
-4. Run `npm run dev` to start the development server (uses Vite).
-5. Open your browser to the provided local URL to access the dashboard.
-
-For production builds of the dashboard, run `npm run build` to generate static files in the `dist/` directory.
 
 ### Installation
 
@@ -82,7 +68,7 @@ names beginning with a digit, dot or hyphen are rejected.
 | ubuntu | `pm3-ubuntu.service` | ubuntu | `/home/ubuntu/.pm3/` |
 
 The actual home comes from the system account database, not the installer's
-`HOME`. Binaries and dashboard are shared under `/opt/pm3/current`, with the CLI
+`HOME`. Binaries are shared under `/opt/pm3/current`, with the CLI
 available as `/usr/local/bin/pm3`. No shell-profile edits or linger configuration
 are needed. Service files are written to `/etc/systemd/system/pm3-USER.service`.
 
@@ -102,16 +88,15 @@ The daemon refuses a second launch against the same directory.
 
 #### Configuration and boot
 
-Edit `~/.pm3/pm3.env` as the service's user and restart `pm3-USER`. It contains
-`PM3_IP` and `PM3_API_PORT`. A new user's daemon reserves an available port and
-writes it to this file. Existing settings are retained. An explicitly configured
-port conflict fails startup with a journal error, rather than silently disabling
-the dashboard. Optional `PM3_PORT` pins the encrypted CLI port; normally the CLI
-discovers it automatically. The terminal monitor also discovers the selected
-user's API address, so different users' metrics do not get mixed together.
+Edit `~/.pm3/pm3.env` as the service's user and restart `pm3-USER`. Optional
+`PM3_PORT` pins the encrypted CLI port; normally each daemon reserves a free
+loopback port and the CLI discovers it from `~/.pm3/config.proc`. An explicitly
+configured port conflict fails startup with a journal error. `pm3 monit` reads
+metrics and logs over the same encrypted, per-user channel, so different users'
+data never mix and no extra port is opened.
 
-The dashboard binds to loopback by default and currently has no authentication;
-use an SSH tunnel for remote access. App environment defaults in `pm3.env` are
+Daemons built with `--features http-api` additionally serve an unauthenticated
+HTTP API on `PM3_IP`/`PM3_API_PORT`; release builds do not include it. App environment defaults in `pm3.env` are
 preserved, with the service environment taking precedence. systemd does not source
 login shell files such as `.bashrc` or nvm setup. Use absolute interpreter paths
 and `sudo systemctl edit pm3-USER` for service environment/PATH overrides.
@@ -185,10 +170,8 @@ Before publishing a release, build and install this branch from a local bundle:
 
 ```sh
 cargo build --release -p pm3 -p pm3-daemon
-(cd pm3-dashboard && npm ci && VITE_API_URL=/api/v1/ npm run build)
-mkdir -p bundle/dashboard
+mkdir -p bundle
 cp target/release/pm3 target/release/pm3-daemon bundle/
-cp -R pm3-dashboard/dist/. bundle/dashboard/
 cp install.sh bundle/
 sudo sh install.sh --yes --from-dir "$PWD/bundle" --user ubuntu
 ```
