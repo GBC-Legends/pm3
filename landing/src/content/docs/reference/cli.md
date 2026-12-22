@@ -36,6 +36,24 @@ In the commands below, `TARGET` is a process name, a process ID, or `all`.
 | `pm3 logs [TARGET...] [--lines N]` | | Print the last N lines (default 25) and follow new output. |
 | `pm3 flush [TARGET...]` | `clear` | Empty log files. All processes when no target is given. |
 | `pm3 monit` | `monitor` | Open the [terminal monitor](/docs/monitoring/monit/). |
+| `pm3 metrics NAME [--since SECS]` | | Print recent CPU and memory samples for one process. |
+
+### Metrics
+
+```sh
+pm3 metrics api
+pm3 metrics 2 --since 3600
+```
+
+`pm3 metrics` takes one process name or ID and prints the samples from the last `--since` seconds (default 60), oldest first. The daemon records one sample per second and keeps 24 hours of history.
+
+```text
+TIME(unix)  CPU%    MEM(MiB)
+1766400000     0.7       38.4
+1766400001     1.2       38.5
+```
+
+`TIME(unix)` is a Unix timestamp in seconds, `CPU%` is CPU usage and `MEM(MiB)` is memory in mebibytes.
 
 ## Persistence
 
