@@ -12,9 +12,9 @@
 </svelte:head>
 
 <div class="container-custom flex flex-col items-center py-28 text-center">
-	<p class="font-mono text-6xl font-bold text-rust-400">{page.status}</p>
+	<p class="font-mono text-6xl font-bold text-brand-400">{page.status}</p>
 	<h1 class="mt-4 text-3xl font-bold text-white">{notFound ? 'Page not found' : 'Something went wrong'}</h1>
-	<p class="mt-4 max-w-md text-slate-400">
+	<p class="mt-4 max-w-md text-ink-200">
 		{notFound
 			? 'The page you are looking for does not exist or has moved.'
 			: (page.error?.message ?? 'An unexpected error occurred.')}
