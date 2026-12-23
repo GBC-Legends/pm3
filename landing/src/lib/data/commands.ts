@@ -224,7 +224,6 @@ export const COMMANDS: CommandSpec[] = [
 		],
 		examples: [{ command: 'pm3 metrics api --since 3600', note: 'The last hour' }],
 		docs: '/docs/reference/cli/#metrics',
-		upcoming: 'Merged into master; ships with the next release.'
 	},
 	{
 		name: 'save',

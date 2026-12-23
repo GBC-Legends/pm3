@@ -4,19 +4,21 @@
 	import { reveal } from '#lib/actions/reveal.ts';
 	import { ROADMAP, ROADMAP_STATUS, type RoadmapStatus } from '#lib/data/roadmap.ts';
 
-	const cols: { status: RoadmapStatus; icon: typeof CircleCheck; tone: string }[] = [
+	const all: { status: RoadmapStatus; icon: typeof CircleCheck; tone: string }[] = [
 		{ status: 'shipped', icon: CircleCheck, tone: 'text-accent-400' },
 		{ status: 'next', icon: GitMerge, tone: 'text-brand-300' },
 		{ status: 'planned', icon: CircleDashed, tone: 'text-ink-200' }
 	];
+	// A column with nothing in it (no merged but unreleased work, say) is left out.
+	const cols = all.filter((c) => ROADMAP.some((r) => r.status === c.status));
 </script>
 
 <section class="border-y border-ink-600 bg-ink-800/40 py-24">
 	<div class="container-custom">
-		<SectionHeading eyebrow="roadmap" title="Shipped, merged, planned.">
-			Automatic restarts, protocol v2 and pm3 metrics are merged and ship with the next release.
+		<SectionHeading eyebrow="roadmap" title="Shipped and planned.">
+			0.2.0 brought automatic restarts, protocol v2, pm3 metrics and a readable pm3 monit. Here is what comes next.
 		</SectionHeading>
-		<div class="grid grid-cols-1 gap-4 md:grid-cols-3">
+		<div class="grid grid-cols-1 gap-4 {cols.length === 3 ? 'md:grid-cols-3' : 'md:grid-cols-2'}">
 			{#each cols as col, i (col.status)}
 				{const items = $derived(ROADMAP.filter((r) => r.status === col.status))}
 				<div {@attach reveal} data-reveal style="--reveal-delay: {i * 90}ms" class="rounded-2xl border border-ink-600 bg-ink-800/70 p-6">

@@ -90,4 +90,8 @@ Processes inherit the daemon's environment. To give every process of an account 
 
 Starting a process does not save it. Run [`pm3 save`](/docs/process-management/save-and-revive/) when your list looks the way you want it after a reboot.
 
-> PM3 does not yet restart a process automatically when it crashes; an exited process shows as `EXITED` with its exit code in `pm3 list`. Restart policies are [coming soon](/docs/reference/roadmap/).
+## Automatic restarts
+
+When a process exits on its own, PM3 starts it again. The first restart waits 100 ms and the wait doubles after each quick exit, up to 15 seconds. A run that lasts longer than a second resets the count. After 15 quick exits in a row the process is marked `ERRORED` and left alone until you run `pm3 restart`. `pm3 list` shows the number of restarts in the `↺` column.
+
+The limits live in the process's saved definition, `~/.pm3/configs/NAME.json`, under `restart` (`autorestart`, `max_restarts`, `min_uptime_ms`) and `kill_timeout_ms`. Edit the file after `pm3 save` and run `pm3 revive` to apply it.

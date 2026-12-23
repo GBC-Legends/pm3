@@ -20,7 +20,7 @@
 		url: SITE_URL,
 		applicationCategory: 'DeveloperApplication',
 		operatingSystem: 'Linux',
-		softwareVersion: '0.1.5',
+		softwareVersion: '0.2.0',
 		codeRepository: GITHUB_URL,
 		offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' }
 	};

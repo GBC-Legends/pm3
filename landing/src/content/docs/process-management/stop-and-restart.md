@@ -14,11 +14,11 @@ pm3 stop api worker 3
 pm3 stop all
 ```
 
-`pm3 stop` takes one or more names or IDs, or `all`. A stopped process stays in `pm3 list` with status `STOPPED` and can be started again with `pm3 restart`.
+`pm3 stop` takes one or more names or IDs, or `all`. A stopped process stays in `pm3 list` with status `STOPPED`, is not restarted automatically, and can be started again with `pm3 restart`.
 
 ### How a process is stopped
 
-On Linux, PM3 sends `SIGTERM` to the process's whole **process group**, so child processes are signalled too. It waits up to **10 seconds** for them to exit, then kills whatever is left. Remaining output is drained into the log files.
+On Linux, PM3 sends `SIGTERM` to the process's whole **process group**, so child processes are signalled too. It waits up to **5 seconds** (`kill_timeout_ms` in the [saved definition](/docs/process-management/start/#automatic-restarts)) for them to exit, then kills whatever is left. Other commands keep working while it waits. Remaining output is drained into the log files.
 
 Handle `SIGTERM` in your app to close connections and flush buffers cleanly.
 
