@@ -1,8 +1,9 @@
+use pm3_common::protocol::Command;
 use std::io::{Error, ErrorKind, Result};
 
 use crossterm::style::{Color, Stylize};
 
-use crate::tcp_connector::send_secure_command;
+use crate::tcp_connector::send_command;
 
 pub fn restart_program(mut programs: Vec<String>) -> Result<String> {
     if programs.is_empty() {
@@ -18,7 +19,7 @@ pub fn restart_program(mut programs: Vec<String>) -> Result<String> {
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
 
-    let reply = send_secure_command("list-programs")?;
+    let reply = send_command(pm3_common::protocol::Command::ListPrograms)?;
     let clean = reply.strip_prefix("OK ").unwrap_or(&reply);
 
     let mut resolved = Vec::new();
@@ -40,8 +41,7 @@ pub fn restart_program(mut programs: Vec<String>) -> Result<String> {
         return Err(Error::new(ErrorKind::InvalidInput, "no programs found"));
     }
 
-    let plaintext = format!("restart {}", programs.join(" "));
-    let reply = send_secure_command(&plaintext)?;
+    let reply = send_command(Command::Restart { targets: programs })?;
 
     Ok(reply)
 }

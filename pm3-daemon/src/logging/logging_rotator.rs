@@ -27,6 +27,8 @@ impl LoggingService {
 
         map.get(&idx)
             .and_then(|meta| meta.max_log_size)
+            // 0 would make every write rotate forever; treat it as "no rotation".
+            .filter(|mb| *mb > 0)
             .map(|mb| mb.saturating_mul(1024 * 1024))
     }
 

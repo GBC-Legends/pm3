@@ -14,6 +14,7 @@ libsqlite3-sys = { version = "*", features = ["bundled"] }
 pm3-common.workspace = true
 base64.workspace = true
 rand_core.workspace = true
+serde_json.workspace = true
 # HTTP metrics/logs API: kept in the tree but compiled out unless `--features http-api`.
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"], optional = true }
 tower-http = { version = "0.6", default-features = false, features = ["cors"], optional = true }

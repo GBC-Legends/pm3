@@ -10,6 +10,8 @@ pub struct PmProcessStatusInfo {
     pub mem: Option<u64>,
     pub user: Option<String>,
     pub exit_code: Option<i32>,
+    /// Automatic restarts since the process was started by hand.
+    pub restarts: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -17,4 +19,8 @@ pub enum ProcessStatus {
     Running,
     Stopped,
     Exited,
+    /// Exited; the daemon restarts it after a back-off delay.
+    Restarting,
+    /// Kept crashing; the daemon gave up restarting it.
+    Errored,
 }

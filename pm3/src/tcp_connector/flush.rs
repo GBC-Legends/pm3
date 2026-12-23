@@ -1,9 +1,10 @@
+use pm3_common::protocol::Command;
 use std::io::{Error, ErrorKind, Result};
 
-use crate::tcp_connector::send_secure_command;
+use crate::tcp_connector::send_command;
 
 pub fn flush_program(mut programs: Vec<String>) -> Result<String> {
-    let reply = send_secure_command("list-programs")?;
+    let reply = send_command(pm3_common::protocol::Command::ListPrograms)?;
     let clean = reply.strip_prefix("OK ").unwrap_or(&reply);
 
     let mut resolved = Vec::new();
@@ -25,8 +26,7 @@ pub fn flush_program(mut programs: Vec<String>) -> Result<String> {
         return Err(Error::new(ErrorKind::InvalidInput, "no programs found"));
     }
 
-    let plaintext = format!("flush {}", programs.join(" "));
-    let reply = send_secure_command(&plaintext)?;
+    let reply = send_command(Command::Flush { targets: programs })?;
 
     Ok(reply)
 }

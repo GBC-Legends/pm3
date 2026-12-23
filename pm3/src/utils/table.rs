@@ -19,6 +19,9 @@ struct ProcessRow {
     #[tabled(rename = "STATUS")]
     status: String,
 
+    #[tabled(rename = "↺")]
+    restarts: u32,
+
     #[tabled(rename = "CPU%")]
     cpu: String,
 
@@ -131,7 +134,13 @@ pub fn print_process_table(processes: &[PmProcessStatusInfo]) {
                     Some(code) => format!("EXITED ({})", code),
                     None => "EXITED".into(),
                 },
+                ProcessStatus::Restarting => "RESTARTING".into(),
+                ProcessStatus::Errored => match p.exit_code {
+                    Some(code) => format!("ERRORED ({})", code),
+                    None => "ERRORED".into(),
+                },
             },
+            restarts: p.restarts,
             cpu: fmt_cpu(p.cpu),
             mem: fmt_mem(p.mem),
             user: p.user.clone().unwrap_or_else(|| "-".into()),
@@ -150,8 +159,7 @@ pub fn print_process_table(processes: &[PmProcessStatusInfo]) {
     table
         .with(Modify::new(Columns::new(0..=0)).with(Alignment::right()))
         .with(Modify::new(Columns::new(2..=2)).with(Alignment::right()))
-        .with(Modify::new(Columns::new(4..=4)).with(Alignment::right()))
-        .with(Modify::new(Columns::new(5..=5)).with(Alignment::right()));
+        .with(Modify::new(Columns::new(4..=6)).with(Alignment::right()));
 
     for (i, proc) in processes.iter().enumerate() {
         let row = i + 1;
@@ -160,7 +168,8 @@ pub fn print_process_table(processes: &[PmProcessStatusInfo]) {
         let color = match proc.status {
             ProcessStatus::Running => Color::FG_GREEN,
             ProcessStatus::Stopped => Color::FG_YELLOW,
-            ProcessStatus::Exited => Color::FG_RED,
+            ProcessStatus::Exited | ProcessStatus::Errored => Color::FG_RED,
+            ProcessStatus::Restarting => Color::FG_MAGENTA,
         };
 
         table.with(

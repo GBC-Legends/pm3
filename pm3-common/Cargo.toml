@@ -9,3 +9,5 @@ publish = false
 base64.workspace = true
 chacha20poly1305.workspace = true
 rand_core.workspace = true
+serde.workspace = true
+serde_json.workspace = true

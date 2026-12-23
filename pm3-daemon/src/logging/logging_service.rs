@@ -181,8 +181,10 @@ impl LoggingService {
             return Ok(());
         }
 
-        let (stdout_path, stderr_path) =
-            Self::ensure_paths(idx).expect("Failed because logging_service had impossible state!");
+        let Some((stdout_path, stderr_path)) = Self::ensure_paths(idx) else {
+            buf_cache.remove(&idx);
+            anyhow::bail!("no log paths registered for process {idx}; dropped its buffered output");
+        };
 
         Self::ensure_exists_or_reopen(idx, &stdout_path, &stderr_path, file_cache).await;
 
@@ -538,27 +540,27 @@ impl LoggingService {
         idx: u64,
         proc_name: &str,
         max_log_size: Option<u64>,
-    ) -> (Stdio, Stdio) {
+    ) -> std::io::Result<(Stdio, Stdio)> {
         let tx = GLOBAL_TX
             .get()
-            .expect("LoggingService::init() must be called before get_logging_pair()")
-            .lock()
-            .unwrap()
-            .as_ref()
-            .expect("log service is shutting down")
-            .clone();
+            .and_then(|tx| tx.lock().ok().and_then(|tx| tx.clone()))
+            .ok_or_else(|| std::io::Error::other("log service is not running"))?;
 
         let _ = Self::init_paths(idx, proc_name, max_log_size);
 
-        let mut readers = READERS.get().unwrap().lock().unwrap();
+        let mut readers = READERS
+            .get()
+            .ok_or_else(|| std::io::Error::other("log service is not initialized"))?
+            .lock()
+            .map_err(|_| std::io::Error::other("log reader registry poisoned"))?;
         while let Some(result) = readers.try_join_next() {
             if !matches!(result, Ok(Ok(()))) {
                 eprintln!("[pm3] log pipe reader failed: {result:?}");
             }
         }
-        let out = LoggingInstance::new(idx, StreamKind::Stdout, tx.clone(), &mut readers);
-        let err = LoggingInstance::new(idx, StreamKind::Stderr, tx, &mut readers);
+        let out = LoggingInstance::new(idx, StreamKind::Stdout, tx.clone(), &mut readers)?;
+        let err = LoggingInstance::new(idx, StreamKind::Stderr, tx, &mut readers)?;
 
-        (out.into(), err.into())
+        Ok((out.into_stdio()?, err.into_stdio()?))
     }
 }

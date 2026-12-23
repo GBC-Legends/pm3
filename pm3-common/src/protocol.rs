@@ -1,0 +1,166 @@
+//! Wire protocol v2 between `pm3` and `pm3-daemon`.
+//!
+//! Each request is one line `ENC <token>\n`, where the token is a JSON
+//! [`Request`] encrypted with [`AAD_REQUEST`]. Replies are lines encrypted with
+//! [`AAD_REPLY`] (plain-text bodies: `OK ...`, `ERR ...`, `LOG ...`). Separate
+//! AADs mean a captured reply can never be replayed as a request.
+
+use crate::config::ProcessConfig;
+use crate::crypto::{DecryptError, decrypt_wire_line, encrypt_reply_to_token};
+use rand_core::{OsRng, RngCore};
+use serde::{Deserialize, Serialize};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const PROTOCOL_VERSION: u8 = 2;
+pub const AAD_REQUEST: &[u8] = b"pm3:v2:c2s";
+pub const AAD_REPLY: &[u8] = b"pm3:v2:s2c";
+/// Requests older (or further in the future) than this are rejected.
+pub const MAX_CLOCK_SKEW_SECS: u64 = 30;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Request {
+    pub v: u8,
+    /// Random per-request id, used for replay detection.
+    pub id: String,
+    /// Unix seconds when the request was made.
+    pub ts: u64,
+    pub cmd: Command,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum Command {
+    Ping,
+    Start { config: ProcessConfig },
+    Stop { targets: Vec<String> },
+    Restart { targets: Vec<String> },
+    Delete { targets: Vec<String> },
+    Flush { targets: Vec<String> },
+    List,
+    ListPrograms,
+    Logs { targets: Vec<String>, lines: u64 },
+    Metrics { id: u64, since: i64 },
+    Dump,
+    Revive,
+}
+
+pub fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+impl Request {
+    pub fn new(cmd: Command) -> Self {
+        let mut id = [0u8; 12];
+        OsRng.fill_bytes(&mut id);
+        Self {
+            v: PROTOCOL_VERSION,
+            id: id.iter().map(|b| format!("{b:02x}")).collect(),
+            ts: now_unix_secs(),
+            cmd,
+        }
+    }
+
+    /// The full wire line, including the trailing newline.
+    pub fn to_wire_line(&self, key: &[u8; 32]) -> String {
+        let json = serde_json::to_vec(self).unwrap_or_default();
+        format!("ENC {}\n", encrypt_reply_to_token(key, &json, AAD_REQUEST))
+    }
+}
+
+#[derive(Debug)]
+pub enum RequestError {
+    Decrypt(DecryptError),
+    Malformed(String),
+    Version(u8),
+    Stale,
+}
+
+impl std::fmt::Display for RequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Decrypt(_) => write!(f, "request could not be authenticated"),
+            Self::Malformed(e) => write!(f, "malformed request: {e}"),
+            Self::Version(v) => write!(
+                f,
+                "protocol version {v} is not supported (daemon speaks {PROTOCOL_VERSION}); update pm3 and restart the daemon"
+            ),
+            Self::Stale => write!(f, "request timestamp is outside the allowed window"),
+        }
+    }
+}
+
+/// Decrypts and parses a request line, checking version and freshness.
+/// Replay detection by `id` is the caller's job (it needs shared state).
+pub fn decode_request(key: &[u8; 32], line: &str, now: u64) -> Result<Request, RequestError> {
+    let plain = decrypt_wire_line(key, line, AAD_REQUEST).map_err(RequestError::Decrypt)?;
+    #[derive(Deserialize)]
+    struct Version {
+        v: u8,
+    }
+    let version: Version =
+        serde_json::from_slice(&plain).map_err(|e| RequestError::Malformed(e.to_string()))?;
+    if version.v != PROTOCOL_VERSION {
+        return Err(RequestError::Version(version.v));
+    }
+    let req: Request =
+        serde_json::from_slice(&plain).map_err(|e| RequestError::Malformed(e.to_string()))?;
+    if req.ts.abs_diff(now) > MAX_CLOCK_SKEW_SECS {
+        return Err(RequestError::Stale);
+    }
+    Ok(req)
+}
+
+/// Encrypts one reply line body (e.g. `OK pong`) into a wire line.
+pub fn encode_reply(key: &[u8; 32], body: &str) -> String {
+    format!("ENC {}\n", encrypt_reply_to_token(key, body.as_bytes(), AAD_REPLY))
+}
+
+/// Decrypts one reply wire line into its body.
+pub fn decode_reply(key: &[u8; 32], line: &str) -> Result<String, DecryptError> {
+    decrypt_wire_line(key, line, AAD_REPLY).map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: [u8; 32] = [3; 32];
+
+    #[test]
+    fn request_roundtrip() {
+        let req = Request::new(Command::Stop { targets: vec!["api".into(), "2".into()] });
+        let line = req.to_wire_line(&KEY);
+        let back = decode_request(&KEY, &line, req.ts).unwrap();
+        assert_eq!(back, req);
+        assert_eq!(back.id.len(), 24);
+    }
+
+    #[test]
+    fn stale_and_future_requests_are_rejected() {
+        let req = Request::new(Command::Ping);
+        let line = req.to_wire_line(&KEY);
+        assert!(matches!(decode_request(&KEY, &line, req.ts + 31), Err(RequestError::Stale)));
+        assert!(matches!(decode_request(&KEY, &line, req.ts - 31), Err(RequestError::Stale)));
+        assert!(decode_request(&KEY, &line, req.ts + 30).is_ok());
+    }
+
+    #[test]
+    fn a_reply_cannot_be_replayed_as_a_request() {
+        let reply = encode_reply(&KEY, r#"{"v":2,"id":"x","ts":0,"cmd":{"type":"ping"}}"#);
+        assert!(matches!(decode_request(&KEY, &reply, 0), Err(RequestError::Decrypt(_))));
+    }
+
+    #[test]
+    fn other_versions_get_a_clear_error() {
+        let token = encrypt_reply_to_token(&KEY, br#"{"v":1}"#, AAD_REQUEST);
+        assert!(matches!(
+            decode_request(&KEY, &format!("ENC {token}"), 0),
+            Err(RequestError::Version(1))
+        ));
+        let plain_v1 = "ping";
+        assert!(decode_request(&KEY, plain_v1, 0).is_err());
+    }
+}

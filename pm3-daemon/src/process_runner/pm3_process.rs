@@ -1,16 +1,22 @@
 use crate::logging::logging_service::LoggingService;
 use crate::metrics::metrics_service::MetricsLog;
 use crate::metrics::metrics_service::MetricsService;
-use crate::utils::bytes_safe_formatting::format_bytes;
+use crate::models::pm3_config::PmProcessConfig;
 use crate::utils::get_process_users::username_for_pid;
-use crate::utils::pm3_safe_dir;
-use crate::{models::pm3_config::PmProcessConfig, utils::pm3_safe_cfg_handler};
-use std::path::PathBuf;
+use crate::utils::pm3_safe_cfg_handler;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use sysinfo::{Pid, System};
 use tokio::sync::Mutex;
+use tokio::time::Instant;
 
 use tokio::process::{Child, Command};
+
+/// Grace period for applications when the daemon itself shuts down.
+pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+const BACKOFF_BASE: Duration = Duration::from_millis(100);
+const BACKOFF_MAX: Duration = Duration::from_secs(15);
 
 #[derive(Debug)]
 pub struct PmProcess {
@@ -26,9 +32,15 @@ struct PmProcessInner {
     process_status: PmProcessStatus,
     #[cfg(unix)]
     process_group: Option<u32>,
+    started_at: Option<Instant>,
+    /// Automatic restarts since the process was added or last started by hand.
+    restarts: u32,
+    /// Consecutive exits that happened before `min_uptime`.
+    fast_exits: u32,
+    restart_at: Option<Instant>,
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub enum PmProcessStatus {
     Disabled,
     #[default]
@@ -36,9 +48,16 @@ pub enum PmProcessStatus {
     Initializing,
     InitializingFailed,
     Running,
+    Stopping,
     Stopped,
+    /// Exited on its own; an automatic restart is scheduled.
+    Restarting,
+    /// Exited with a non-zero code and is not restarted.
     Exited(i32),
+    /// Exited with code 0 and is not restarted.
     Finished(i32),
+    /// Kept crashing; gave up after `max_restarts`.
+    Errored(i32),
 }
 
 #[derive(Debug, Default)]
@@ -51,6 +70,7 @@ pub struct PmProcessStatusInfo {
     cpu_usage: Option<f32>,
     memory_usage: Option<u64>,
     user: Option<String>,
+    restarts: u32,
 }
 
 impl PmProcessStatusInfo {
@@ -100,15 +120,21 @@ impl PmProcessStatusInfo {
 
         let mut exit_code: Option<i32> = None;
         let status = match self.status {
-            PmProcessStatus::Running => "running",
+            PmProcessStatus::Running | PmProcessStatus::Initializing => "running",
+            PmProcessStatus::Restarting => "restarting",
             PmProcessStatus::Exited(code) | PmProcessStatus::Finished(code) => {
                 exit_code = Some(code);
                 "exited"
+            }
+            PmProcessStatus::Errored(code) => {
+                exit_code = Some(code);
+                "errored"
             }
             _ => "stopped",
         };
         push_kv(&mut s, "status", status);
         push_opt(&mut s, "exit_code", exit_code);
+        push_kv(&mut s, "restarts", &self.restarts.to_string());
 
         push_opt(&mut s, "pid", self.pid);
         push_opt(&mut s, "uptime", self.uptime);
@@ -128,13 +154,55 @@ impl PmProcessStatusInfo {
 }
 
 impl PmProcessStatus {
+    /// Whether the process is (or should shortly be) running.
     pub fn is_active(&self) -> bool {
-        match self {
-            PmProcessStatus::NotStarted => true,
-            PmProcessStatus::Initializing => true,
-            PmProcessStatus::Running => true,
-            _ => false,
+        matches!(
+            self,
+            PmProcessStatus::NotStarted
+                | PmProcessStatus::Initializing
+                | PmProcessStatus::Running
+                | PmProcessStatus::Restarting
+        )
+    }
+}
+
+/// Delay before automatic restart number `fast_exits` (0 after a healthy run).
+pub fn restart_backoff(fast_exits: u32) -> Duration {
+    BACKOFF_BASE
+        .saturating_mul(1u32 << fast_exits.min(16))
+        .min(BACKOFF_MAX)
+}
+
+impl PmProcessInner {
+    /// Records an exit (or a failed automatic start) and decides what happens next.
+    fn on_exit(&mut self, code: i32, uptime: Option<Duration>, name: &str) {
+        self.handle = None;
+        self.started_at = None;
+        let policy = &self.config.restart;
+        if !(self.config.active && policy.autorestart) {
+            self.process_status = if code == 0 {
+                PmProcessStatus::Finished(code)
+            } else {
+                PmProcessStatus::Exited(code)
+            };
+            println!("Process {name} exited with code {code}");
+            return;
         }
+        let healthy = uptime.is_some_and(|u| u >= Duration::from_millis(policy.min_uptime_ms));
+        self.fast_exits = if healthy { 0 } else { self.fast_exits + 1 };
+        if self.fast_exits > policy.max_restarts {
+            self.process_status = PmProcessStatus::Errored(code);
+            self.restart_at = None;
+            eprintln!(
+                "[pm3] {name} exited with code {code} {} times in a row within {} ms; not restarting",
+                self.fast_exits, policy.min_uptime_ms
+            );
+            return;
+        }
+        let delay = restart_backoff(self.fast_exits);
+        self.process_status = PmProcessStatus::Restarting;
+        self.restart_at = Some(Instant::now() + delay);
+        println!("Process {name} exited with code {code}; restarting in {delay:?}");
     }
 }
 
@@ -156,26 +224,37 @@ impl PmProcess {
                 process_status: starting_status,
                 #[cfg(unix)]
                 process_group: None,
+                started_at: None,
+                restarts: 0,
+                fast_exits: 0,
+                restart_at: None,
             }),
         }
     }
 
     pub async fn awake(&self) -> anyhow::Result<()> {
-        self.set_status(PmProcessStatus::Initializing).await;
-        let cfg = self.inner.lock().await.config.clone();
+        let cfg = {
+            let mut guard = self.inner.lock().await;
+            guard.process_status = PmProcessStatus::Initializing;
+            guard.config.clone()
+        };
 
+        let result = self.spawn(&cfg).await;
+        if result.is_err() {
+            self.set_status(PmProcessStatus::InitializingFailed).await;
+        }
+        result
+    }
+
+    async fn spawn(&self, cfg: &PmProcessConfig) -> anyhow::Result<()> {
         let filename_abs = PathBuf::from(&cfg.exec_name);
 
         if !filename_abs.exists() {
-            self.set_status(PmProcessStatus::InitializingFailed).await;
-            return Err(anyhow::Error::msg(format!(
-                "Executable not found: {}",
-                filename_abs.display()
-            )));
+            anyhow::bail!("Executable not found: {}", filename_abs.display());
         }
 
         let (stdout, stderr) =
-            LoggingService::get_logging_pair(self.idx, &cfg.proc_name, cfg.max_log_size);
+            LoggingService::get_logging_pair(self.idx, &cfg.proc_name, cfg.max_log_size)?;
 
         let mut command = Command::new(&filename_abs);
         command
@@ -192,92 +271,80 @@ impl PmProcess {
         // so EOF depends only on the application and its descendants.
         drop(command);
 
-        {
-            let mut guard = self.inner.lock().await;
-            #[cfg(unix)]
-            {
-                guard.process_group = child.id();
-            }
-            guard.handle = Some(child);
-        }
-
-        self.set_status(PmProcessStatus::Running).await;
-
-        Ok(())
-    }
-
-    pub async fn stop(&self) -> anyhow::Result<()> {
-        let mut child = {
-            let mut guard = self.inner.lock().await;
-            guard.handle.take()
-        };
-
-        let Some(child_ref) = child.as_mut() else {
-            return Err(anyhow::Error::msg(format!(
-                "Error stopping program: {}({})",
-                self.proc_name.as_ref(),
-                self.idx
-            )));
-        };
-
-        #[cfg(unix)]
-        let group = self.inner.lock().await.process_group;
-        #[cfg(unix)]
-        if let Some(group) = group {
-            if let Err(error) = signal_group(group, libc::SIGKILL) {
-                self.inner.lock().await.handle = child;
-                return Err(error.into());
-            }
-        }
-        if let Err(e) = child_ref.kill().await {
-            let mut guard = self.inner.lock().await;
-            guard.handle = child;
-            return Err(anyhow::Error::new(e));
-        }
-
-        self.set_status(PmProcessStatus::Stopped).await;
-        #[cfg(unix)]
-        {
-            self.inner.lock().await.process_group = None;
-        }
-        Ok(())
-    }
-
-    /// Graceful daemon shutdown. All applications receive TERM concurrently;
-    /// remaining descendants are killed after the grace period expires.
-    pub async fn shutdown(&self) -> anyhow::Result<()> {
         let mut guard = self.inner.lock().await;
         #[cfg(unix)]
-        if let Some(group) = guard.process_group {
-            signal_group(group, libc::SIGTERM)?;
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-            if let Some(child) = guard.handle.as_mut() {
-                if let Ok(result) = tokio::time::timeout_at(deadline, child.wait()).await {
-                    result?;
-                }
-            }
-            while group_exists(group)? && tokio::time::Instant::now() < deadline {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-            if group_exists(group)? {
-                eprintln!(
-                    "[pm3] {} did not stop in 10s; killing its process group",
-                    self.proc_name
-                );
-            }
-            signal_group(group, libc::SIGKILL)?;
-            if let Some(child) = guard.handle.as_mut() {
-                child.wait().await?;
-            }
-            guard.process_group = None;
+        {
+            guard.process_group = child.id();
         }
-        #[cfg(not(unix))]
-        if let Some(child) = guard.handle.as_mut() {
-            child.kill().await?;
-        }
-        guard.handle = None;
-        guard.process_status = PmProcessStatus::Stopped;
+        guard.handle = Some(child);
+        guard.started_at = Some(Instant::now());
+        guard.restart_at = None;
+        guard.process_status = PmProcessStatus::Running;
         Ok(())
+    }
+
+    /// Marks the process as wanted (or not) by the user. Starting by hand also
+    /// clears the crash-loop counters.
+    pub async fn set_desired_active(&self, active: bool) {
+        let mut guard = self.inner.lock().await;
+        guard.config.active = active;
+        if active {
+            guard.fast_exits = 0;
+            guard.restarts = 0;
+        } else {
+            guard.restart_at = None;
+        }
+    }
+
+    /// Stops the application: SIGTERM to its process group, up to
+    /// `kill_timeout_ms` for it to exit, then SIGKILL for whatever remains.
+    /// The process lock is not held while waiting. Returns whether anything was running.
+    pub async fn terminate(&self, grace: Option<Duration>) -> anyhow::Result<bool> {
+        let (child, group, grace) = {
+            let mut guard = self.inner.lock().await;
+            guard.restart_at = None;
+            let child = guard.handle.take();
+            #[cfg(unix)]
+            let group = guard.process_group.take();
+            #[cfg(not(unix))]
+            let group: Option<u32> = None;
+            let grace =
+                grace.unwrap_or_else(|| Duration::from_millis(guard.config.kill_timeout_ms));
+            guard.process_status = if child.is_some() {
+                PmProcessStatus::Stopping
+            } else {
+                PmProcessStatus::Stopped
+            };
+            (child, group, grace)
+        };
+        let Some(mut child) = child else {
+            return Ok(false);
+        };
+
+        let result = terminate_child(&mut child, group, grace, &self.proc_name).await;
+        let mut guard = self.inner.lock().await;
+        match result {
+            Ok(()) => {
+                guard.started_at = None;
+                guard.process_status = PmProcessStatus::Stopped;
+                Ok(true)
+            }
+            Err(error) => {
+                // Keep tracking whatever we failed to stop.
+                #[cfg(unix)]
+                {
+                    guard.process_group = group;
+                }
+                guard.handle = Some(child);
+                guard.process_status = PmProcessStatus::Running;
+                Err(error.into())
+            }
+        }
+    }
+
+    /// Graceful daemon shutdown: same as `terminate`, with the daemon's grace period.
+    pub async fn shutdown(&self) -> anyhow::Result<()> {
+        self.terminate(Some(SHUTDOWN_GRACE)).await.map(|_| ())
     }
 
     pub async fn get_current_status(
@@ -285,26 +352,16 @@ impl PmProcess {
         sys: &mut System,
     ) -> anyhow::Result<PmProcessStatusInfo> {
         let process_guard = self.inner.lock().await;
-
-        let Some(child) = process_guard.handle.as_ref() else {
-            return Ok(PmProcessStatusInfo {
-                id: self.idx,
-                name: self.proc_name.to_string(),
-                status: PmProcessStatus::Stopped,
-                pid: None,
-                uptime: None,
-                cpu_usage: None,
-                memory_usage: None,
-                user: None,
-            });
+        let base = PmProcessStatusInfo {
+            id: self.idx,
+            name: self.proc_name.to_string(),
+            status: process_guard.process_status.clone(),
+            restarts: process_guard.restarts,
+            ..Default::default()
         };
 
-        let Some(pid_u32) = child.id() else {
-            return Ok(PmProcessStatusInfo {
-                id: self.idx,
-                name: self.proc_name.to_string(),
-                ..Default::default()
-            });
+        let Some(pid_u32) = process_guard.handle.as_ref().and_then(|c| c.id()) else {
+            return Ok(base);
         };
 
         let pid = Pid::from_u32(pid_u32);
@@ -313,57 +370,55 @@ impl PmProcess {
 
         let Some(p) = sys.process(pid) else {
             return Ok(PmProcessStatusInfo {
-                id: self.idx,
-                name: self.proc_name.to_string(),
-                status: process_guard.process_status.clone(),
                 pid: Some(pid_u32),
-                uptime: None,
-                cpu_usage: None,
-                memory_usage: None,
-                user: None,
+                ..base
             });
         };
 
-        let uptime = p.run_time();
-
-        let cpu = p.cpu_usage();
-
-        let mem = p.memory();
-
-        let user = username_for_pid(&pid);
-
         Ok(PmProcessStatusInfo {
-            id: self.idx,
-            name: self.proc_name.to_string(),
-            status: process_guard.process_status.clone(),
             pid: Some(pid_u32),
-            uptime: Some(uptime),
-            cpu_usage: Some(cpu),
-            memory_usage: Some(mem),
-            user,
+            uptime: Some(p.run_time()),
+            cpu_usage: Some(p.cpu_usage()),
+            memory_usage: Some(p.memory()),
+            user: username_for_pid(&pid),
+            ..base
         })
     }
 
+    /// Stops (if needed) and starts the application again, by hand.
     pub async fn restart(&self) -> anyhow::Result<()> {
-        if self.is_active().await {
-            self.stop().await?;
-        }
-
-        self.awake().await?;
-
-        Ok(())
+        self.set_desired_active(true).await;
+        self.terminate(None).await?;
+        self.awake().await
     }
 
-    pub async fn monitor(&self, sys: &mut System) {
+    /// One runner tick: performs a due automatic restart, or checks whether the
+    /// application has exited and reports its metrics.
+    pub async fn tick(&self, sys: &mut System) {
+        let due = {
+            let guard = self.inner.lock().await;
+            guard.process_status == PmProcessStatus::Restarting
+                && guard.restart_at.is_some_and(|at| at <= Instant::now())
+        };
+        if due {
+            match self.awake().await {
+                Ok(()) => self.inner.lock().await.restarts += 1,
+                Err(e) => {
+                    eprintln!("[pm3] {} automatic restart failed: {e}", self.proc_name);
+                    self.inner.lock().await.on_exit(-1, None, &self.proc_name);
+                }
+            }
+            return;
+        }
+        self.monitor(sys).await;
+    }
+
+    async fn monitor(&self, sys: &mut System) {
         let name = self.proc_name.clone();
-        let prefix = format!("{name} [process]");
 
         let mut guard = self.inner.lock().await;
 
         let Some(child) = guard.handle.as_mut() else {
-            if guard.process_status.is_active() {
-                eprintln!("[pm3] {prefix} no handle");
-            }
             return;
         };
 
@@ -380,25 +435,13 @@ impl PmProcess {
                     }
                 }
 
-                guard.handle = None;
-
-                if code == 0 {
-                    guard.process_status = PmProcessStatus::Finished(code);
-                } else {
-                    guard.process_status = PmProcessStatus::Exited(code);
-                }
-
-                let printed_code = match guard.process_status {
-                    PmProcessStatus::Finished(c) | PmProcessStatus::Exited(c) => c,
-                    _ => -1,
-                };
-
-                println!("Process {name} exited with code {printed_code}");
+                let uptime = guard.started_at.map(|t| t.elapsed());
+                guard.on_exit(code, uptime, &name);
                 return;
             }
             Ok(None) => {}
             Err(e) => {
-                eprintln!("[pm3] {prefix} try_wait error: {e}");
+                eprintln!("[pm3] {name} [process] try_wait error: {e}");
                 return;
             }
         }
@@ -409,38 +452,22 @@ impl PmProcess {
         sys.refresh_process(pid);
 
         if let Some(proc_) = sys.process(pid) {
-            let mem_mb = proc_.memory() as f64;
-            let cpu = proc_.cpu_usage();
-
             let metrics_log = MetricsLog {
                 external_id: self.idx,
-                cpu_usage: cpu,
-                memory_usage: mem_mb as u64,
+                cpu_usage: proc_.cpu_usage(),
+                memory_usage: proc_.memory(),
             };
 
-            match MetricsService::get_metrics_handle().send(metrics_log).await {
-                Ok(_) => (),
-                Err(e) => eprintln!("Failed to send metrics log: {e}"),
-            };
-            format_bytes(mem_mb);
-        } else {
-            eprintln!("{prefix} process not found (pid={})", pid.as_u32());
+            if let Err(e) = MetricsService::get_metrics_handle().send(metrics_log).await {
+                eprintln!("Failed to send metrics log: {e}");
+            }
         }
     }
 
-    pub async fn dump_config(&self) -> anyhow::Result<PathBuf> {
-        let pm3_home_dir = pm3_safe_dir::pm3_home_dir_safe();
-
-        let config_file_path = pm3_home_dir
-            .join("configs")
-            .join(format!("{}.proc", self.proc_name));
-
-        let inner = self.inner.lock().await;
-        let mut config = inner.config.clone();
-        config.active = inner.process_status.is_active();
-        pm3_safe_cfg_handler::save_config(&config, &config_file_path)?;
-
-        Ok(config_file_path)
+    /// Writes the definition (with the desired state) into `dir`.
+    pub async fn dump_config(&self, dir: &Path) -> anyhow::Result<PathBuf> {
+        let config = self.inner.lock().await.config.clone();
+        pm3_safe_cfg_handler::save_config(&config, dir)
     }
 
     pub async fn is_active(&self) -> bool {
@@ -454,6 +481,37 @@ impl PmProcess {
     pub async fn not_initialized(&self) {
         self.set_status(PmProcessStatus::InitializingFailed).await;
     }
+}
+
+async fn terminate_child(
+    child: &mut Child,
+    group: Option<u32>,
+    grace: Duration,
+    name: &str,
+) -> std::io::Result<()> {
+    #[cfg(unix)]
+    if let Some(group) = group {
+        signal_group(group, libc::SIGTERM)?;
+        let deadline = Instant::now() + grace;
+        if let Ok(result) = tokio::time::timeout_at(deadline, child.wait()).await {
+            result?;
+        }
+        while group_exists(group)? && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if group_exists(group)? {
+            eprintln!(
+                "[pm3] {name} did not stop within {} ms; killing its process group",
+                grace.as_millis()
+            );
+        }
+        signal_group(group, libc::SIGKILL)?;
+        child.wait().await?;
+        return Ok(());
+    }
+    // No process group (Windows): there is no SIGTERM equivalent.
+    let _ = (group, grace, name);
+    child.kill().await
 }
 
 #[cfg(unix)]
@@ -482,5 +540,70 @@ fn group_exists(pid: u32) -> std::io::Result<bool> {
         Ok(false)
     } else {
         Err(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inner(min_uptime_ms: u64, max_restarts: u32) -> PmProcessInner {
+        let root = if cfg!(windows) { "C:\\x" } else { "/x" };
+        let mut config = PmProcessConfig::new("t".into(), root.into(), root.into(), vec![]);
+        config.restart.min_uptime_ms = min_uptime_ms;
+        config.restart.max_restarts = max_restarts;
+        PmProcessInner {
+            config,
+            handle: None,
+            process_status: PmProcessStatus::Running,
+            #[cfg(unix)]
+            process_group: None,
+            started_at: None,
+            restarts: 0,
+            fast_exits: 0,
+            restart_at: None,
+        }
+    }
+
+    #[test]
+    fn backoff_doubles_and_is_capped() {
+        assert_eq!(restart_backoff(0), Duration::from_millis(100));
+        assert_eq!(restart_backoff(1), Duration::from_millis(200));
+        assert_eq!(restart_backoff(3), Duration::from_millis(800));
+        assert_eq!(restart_backoff(10), BACKOFF_MAX);
+        assert_eq!(restart_backoff(u32::MAX), BACKOFF_MAX);
+    }
+
+    #[tokio::test]
+    async fn crash_loop_gives_up_after_max_restarts() {
+        let mut p = inner(1_000, 2);
+        for _ in 0..2 {
+            p.on_exit(1, Some(Duration::from_millis(10)), "t");
+            assert_eq!(p.process_status, PmProcessStatus::Restarting);
+        }
+        p.on_exit(1, Some(Duration::from_millis(10)), "t");
+        assert_eq!(p.process_status, PmProcessStatus::Errored(1));
+        assert!(p.config.active, "a crash must not change the saved desired state");
+    }
+
+    #[tokio::test]
+    async fn healthy_runs_reset_the_crash_counter() {
+        let mut p = inner(1_000, 1);
+        p.on_exit(1, Some(Duration::from_millis(10)), "t");
+        p.on_exit(1, Some(Duration::from_secs(5)), "t");
+        assert_eq!(p.fast_exits, 0);
+        assert_eq!(p.process_status, PmProcessStatus::Restarting);
+    }
+
+    #[tokio::test]
+    async fn stopped_or_non_autorestart_processes_just_exit() {
+        let mut p = inner(1_000, 5);
+        p.config.restart.autorestart = false;
+        p.on_exit(0, None, "t");
+        assert_eq!(p.process_status, PmProcessStatus::Finished(0));
+        let mut p = inner(1_000, 5);
+        p.config.active = false;
+        p.on_exit(3, None, "t");
+        assert_eq!(p.process_status, PmProcessStatus::Exited(3));
     }
 }

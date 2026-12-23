@@ -23,13 +23,15 @@ impl LoggingInstance {
         stream: StreamKind,
         tx: mpsc::UnboundedSender<LogMsg>,
         readers: &mut JoinSet<std::io::Result<()>>,
-    ) -> Self {
-        let (reader, writer) = pipe().expect("pipe failed");
+    ) -> std::io::Result<Self> {
+        // Fails e.g. when the daemon runs out of file descriptors; that must be
+        // an error for this one start, not a panic that aborts the daemon.
+        let (reader, writer) = pipe()?;
         Self::spawn_reader(reader, idx, stream, tx, readers);
 
-        Self {
+        Ok(Self {
             writer: Some(writer),
-        }
+        })
     }
 
     fn spawn_reader(
@@ -69,9 +71,11 @@ impl LoggingInstance {
     }
 }
 
-impl From<LoggingInstance> for std::process::Stdio {
-    fn from(mut instance: LoggingInstance) -> std::process::Stdio {
-        let writer = instance.writer.take().expect("already taken");
-        std::process::Stdio::from(writer)
+impl LoggingInstance {
+    pub fn into_stdio(mut self) -> std::io::Result<std::process::Stdio> {
+        self.writer
+            .take()
+            .map(std::process::Stdio::from)
+            .ok_or_else(|| std::io::Error::other("log pipe already handed out"))
     }
 }
