@@ -1,20 +1,20 @@
 <script lang="ts">
-	import { ArrowRight, CircleCheck, GitPullRequest, CircleDashed } from 'lucide-svelte';
+	import { ArrowRight, CircleCheck, GitMerge, CircleDashed } from 'lucide-svelte';
 	import SectionHeading from './SectionHeading.svelte';
 	import { reveal } from '#lib/actions/reveal.ts';
 	import { ROADMAP, ROADMAP_STATUS, type RoadmapStatus } from '#lib/data/roadmap.ts';
 
 	const cols: { status: RoadmapStatus; icon: typeof CircleCheck; tone: string }[] = [
 		{ status: 'shipped', icon: CircleCheck, tone: 'text-accent-400' },
-		{ status: 'review', icon: GitPullRequest, tone: 'text-brand-300' },
+		{ status: 'next', icon: GitMerge, tone: 'text-brand-300' },
 		{ status: 'planned', icon: CircleDashed, tone: 'text-ink-200' }
 	];
 </script>
 
 <section class="border-y border-ink-600 bg-ink-800/40 py-24">
 	<div class="container-custom">
-		<SectionHeading eyebrow="roadmap" title="Shipped, in review, next.">
-			Automatic restarts and protocol v2 are written and in review. Here is the rest.
+		<SectionHeading eyebrow="roadmap" title="Shipped, merged, planned.">
+			Automatic restarts, protocol v2 and pm3 metrics are merged and ship with the next release.
 		</SectionHeading>
 		<div class="grid grid-cols-1 gap-4 md:grid-cols-3">
 			{#each cols as col, i (col.status)}
@@ -30,7 +30,7 @@
 							<li class="flex gap-2.5 text-ink-100">
 								<span class="mt-[7px] h-1.5 w-1.5 shrink-0 rounded-full {col.status === 'shipped'
 									? 'bg-accent-400'
-									: col.status === 'review'
+									: col.status === 'next'
 										? 'bg-brand-400'
 										: 'bg-ink-400'}"></span>
 								{item.title}
