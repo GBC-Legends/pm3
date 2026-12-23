@@ -75,29 +75,29 @@
 
 <div
 	bind:this={root}
-	class="term-play overflow-hidden rounded-xl border border-navy-500/80 bg-navy-900/90 shadow-[0_30px_80px_-20px_rgb(0_0_0/0.7)] ring-1 ring-white/5 backdrop-blur"
+	class="term-play overflow-hidden rounded-xl border border-ink-500/80 bg-ink-900/90 shadow-[0_30px_80px_-20px_rgb(0_0_0/0.7)] ring-1 ring-white/5 backdrop-blur"
 	data-started={started || undefined}
 	aria-label="Example pm3 terminal session"
 	role="img"
 >
-	<div class="flex items-center gap-2 border-b border-navy-600 bg-navy-800/80 px-4 py-2.5">
-		<span class="h-3 w-3 rounded-full bg-navy-500"></span>
-		<span class="h-3 w-3 rounded-full bg-navy-500"></span>
-		<span class="h-3 w-3 rounded-full bg-navy-500"></span>
-		<span class="ml-3 font-mono text-xs text-slate-500">deploy@server: ~</span>
+	<div class="flex items-center gap-2 border-b border-ink-600 bg-ink-800/80 px-4 py-2.5">
+		<span class="h-3 w-3 rounded-full bg-ink-500"></span>
+		<span class="h-3 w-3 rounded-full bg-ink-500"></span>
+		<span class="h-3 w-3 rounded-full bg-ink-500"></span>
+		<span class="ml-3 font-mono text-xs text-ink-300">deploy@server: ~</span>
 	</div>
 	<div bind:this={body} class="overflow-x-auto p-5 font-mono text-[12.5px] leading-relaxed sm:text-[13px]" aria-hidden="true">
 		{#each steps as s, i (s.cmd)}
 			{#if i <= step && i < steps.length}
-				<p class="whitespace-pre text-slate-200">
-					<span class="text-rust-400 select-none">{'$ '}</span>{i < step ? s.cmd : s.cmd.slice(0, chars)}{#if i === step}<span
-							class="caret text-slate-300"
+				<p class="whitespace-pre text-ink-50">
+					<span class="text-brand-400 select-none">{'$ '}</span>{i < step ? s.cmd : s.cmd.slice(0, chars)}{#if i === step}<span
+							class="caret text-ink-100"
 						></span>{/if}
 				</p>
 				{#if s.list && i < step}
-					<table class="my-2 border border-navy-600 text-left whitespace-nowrap text-slate-300">
+					<table class="my-2 border border-ink-600 text-left whitespace-nowrap text-ink-100">
 						<thead>
-							<tr class="border-b border-navy-600 text-slate-500">
+							<tr class="border-b border-ink-600 text-ink-300">
 								{#each ['ID', 'NAME', 'PID', 'STATUS', 'CPU%', 'MEM', 'USER', 'UPTIME'] as column (column)}
 									<th class="px-2 py-1 font-normal">{column}</th>
 								{/each}
@@ -105,7 +105,7 @@
 						</thead>
 						<tbody>
 							{#each rows as row (row.id)}
-								<tr class="border-b border-navy-700 last:border-0">
+								<tr class="border-b border-ink-700 last:border-0">
 									<td class="px-2 py-1 text-right">{row.id}</td>
 									<td class="px-2 py-1 text-white">{row.name}</td>
 									<td class="px-2 py-1 text-right">{row.pid}</td>
@@ -122,7 +122,7 @@
 			{/if}
 		{/each}
 		{#if step >= steps.length}
-			<p class="text-slate-200"><span class="text-rust-400 select-none">{'$ '}</span><span class="caret text-slate-300"></span></p>
+			<p class="text-ink-50"><span class="text-brand-400 select-none">{'$ '}</span><span class="caret text-ink-100"></span></p>
 		{/if}
 	</div>
 </div>

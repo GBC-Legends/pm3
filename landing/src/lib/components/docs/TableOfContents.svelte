@@ -34,16 +34,16 @@
 
 {#if headings.length > 0}
 	<nav aria-label="On this page" class="text-sm">
-		<p class="mb-3 text-xs font-semibold tracking-wider text-slate-400 uppercase">On this page</p>
-		<ul class="space-y-1 border-l border-navy-600">
+		<p class="mb-3 text-xs font-semibold tracking-wider text-ink-200 uppercase">On this page</p>
+		<ul class="space-y-1 border-l border-ink-600">
 			{#each headings as heading (heading.id)}
 				<li>
 					<a
 						href="#{heading.id}"
 						class="-ml-px block border-l py-1 transition-colors {heading.depth === 3 ? 'pl-7' : 'pl-4'} {active ===
 						heading.id
-							? 'border-rust-400 text-rust-300'
-							: 'border-transparent text-slate-400 hover:text-slate-200'}"
+							? 'border-brand-400 text-brand-300'
+							: 'border-transparent text-ink-200 hover:text-ink-50'}"
 						aria-current={active === heading.id ? 'location' : undefined}
 					>
 						{heading.text}

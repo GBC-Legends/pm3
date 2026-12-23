@@ -27,6 +27,7 @@
 	title={data.page.slug ? `${data.page.title} · PM3 docs` : 'PM3 documentation'}
 	description={data.page.description || undefined}
 	path={data.page.href}
+	markdown={`/docs/${data.page.slug || 'index'}.md`}
 />
 
 <div class="flex gap-10">
@@ -36,6 +37,10 @@
 		<div class="docs-prose prose prose-slate max-w-none prose-headings:font-semibold prose-h1:text-3xl prose-h1:md:text-4xl" {onclick}>
 			<Content />
 		</div>
+		<p class="mt-10 flex flex-wrap gap-x-5 gap-y-2 font-mono text-xs text-ink-300">
+			<a class="hover:text-white" href={`/docs/${data.page.slug || 'index'}.md`}>View as Markdown</a>
+			<a class="hover:text-white" href="/terminal/">Try the commands in the interactive terminal →</a>
+		</p>
 		<DocsNavigation prev={data.prev} next={data.next} />
 	</article>
 
