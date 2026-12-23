@@ -96,6 +96,8 @@ jobs:
           cp binaries/${{ matrix.pm3_bin }} bundle/
           cp binaries/${{ matrix.daemon_bin }} bundle/
           cp install.sh bundle/
+          # upload-artifact drops the executable bit, so restore it before packing
+          chmod 0755 bundle/${{ matrix.pm3_bin }} bundle/${{ matrix.daemon_bin }} bundle/install.sh
           cd bundle
           tar -czf ../${{ matrix.bundle_name }}.${{ matrix.archive_ext }} .
 
