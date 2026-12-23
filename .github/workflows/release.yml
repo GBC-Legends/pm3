@@ -31,18 +31,6 @@ jobs:
             daemon_bin: pm3-daemon
             archive_ext: tar.gz
 
-          - os: windows-latest
-            bundle_name: pm3-windows-x86_64
-            pm3_bin: pm3.exe
-            daemon_bin: pm3-daemon.exe
-            archive_ext: zip
-
-          - os: macos-latest
-            bundle_name: pm3-macos-x86_64
-            pm3_bin: pm3
-            daemon_bin: pm3-daemon
-            archive_ext: tar.gz
-
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -56,20 +44,11 @@ jobs:
       - name: Build pm3 and pm3-daemon
         run: cargo build --release -p pm3 -p pm3-daemon
 
-      - name: Prepare binary artifact (Linux/macOS)
-        if: runner.os != 'Windows'
+      - name: Prepare binary artifact
         run: |
           mkdir -p artifact-bin
           cp target/release/${{ matrix.pm3_bin }} artifact-bin/
           cp target/release/${{ matrix.daemon_bin }} artifact-bin/
-
-      - name: Prepare binary artifact (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force artifact-bin | Out-Null
-          Copy-Item "target\release\${{ matrix.pm3_bin }}" artifact-bin\
-          Copy-Item "target\release\${{ matrix.daemon_bin }}" artifact-bin\
 
       - name: Upload binary artifact
         uses: actions/upload-artifact@v4
@@ -96,18 +75,6 @@ jobs:
             daemon_bin: pm3-daemon
             archive_ext: tar.gz
 
-          - os: windows-latest
-            bundle_name: pm3-windows-x86_64
-            pm3_bin: pm3.exe
-            daemon_bin: pm3-daemon.exe
-            archive_ext: zip
-
-          - os: macos-latest
-            bundle_name: pm3-macos-x86_64
-            pm3_bin: pm3
-            daemon_bin: pm3-daemon
-            archive_ext: tar.gz
-
     steps:
       - name: Checkout installer
         uses: actions/checkout@v4
@@ -119,13 +86,11 @@ jobs:
           path: binaries
 
       - name: Show downloaded files (debug)
-        if: runner.os != 'Windows'
         run: |
           pwd
           find binaries -maxdepth 3 -type f
 
-      - name: Prepare bundle (Linux/macOS)
-        if: runner.os != 'Windows'
+      - name: Prepare bundle
         run: |
           mkdir -p bundle
           cp binaries/${{ matrix.pm3_bin }} bundle/
@@ -133,15 +98,6 @@ jobs:
           cp install.sh bundle/
           cd bundle
           tar -czf ../${{ matrix.bundle_name }}.${{ matrix.archive_ext }} .
-
-      - name: Prepare bundle (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force bundle | Out-Null
-          Copy-Item "binaries\${{ matrix.pm3_bin }}" bundle\
-          Copy-Item "binaries\${{ matrix.daemon_bin }}" bundle\
-          Compress-Archive -Path bundle\* -DestinationPath "${{ matrix.bundle_name }}.${{ matrix.archive_ext }}"
 
       - name: Upload final archive
         uses: actions/upload-artifact@v4
