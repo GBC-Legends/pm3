@@ -18,8 +18,8 @@
     "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json"
   },
   "devDependencies": {
-    "@fontsource-variable/inter": "^5.3.2",
-    "@fontsource-variable/jetbrains-mono": "^5.3.1",
+    "@fontsource-variable/geist": "^5.3.1",
+    "@fontsource-variable/geist-mono": "^5.3.1",
     "@sveltejs/adapter-static": "^4.0.2",
     "@sveltejs/kit": "^3.6.0",
     "@sveltejs/ts-content-mapper": "^0.2.2",

@@ -55,3 +55,25 @@ order: 1
 Sections are listed in `src/lib/server/docs.ts`. Headings get ids automatically; `##` and `###` headings appear in the table of contents and in search. The search index is generated at build time as `/search.json`.
 
 Only document behaviour that exists in the released CLI. Planned features belong on `reference/roadmap.md`.
+
+Every docs page is also built as plain Markdown at `/docs/<slug>.md`, and `/llms.txt` and `/llms-full.txt` are generated from the same sources, plus `/sitemap.xml`.
+
+## Data shared across pages
+
+| File | Used by |
+| --- | --- |
+| `src/lib/data/commands.ts` | the command builder, the interactive terminal at `/terminal/` and `llms-full.txt`. Keep it in step with `reference/cli.md`. |
+| `src/lib/data/roadmap.ts` | `/roadmap/`, the landing page and `llms-full.txt`. |
+| `src/lib/data/benchmark-results.json` | `/benchmarks/`, the landing page and `/benchmarks.json`. |
+
+## Benchmarks
+
+`bench/pm2-vs-pm3.sh` measures PM3 and PM2 supervising the same Node.js apps and prints JSON. Run it on a test machine (it kills both managers' daemons for the current user), take the median of a few runs and replace `src/lib/data/benchmark-results.json`. Update `BENCH_PM3_COMMIT` in `src/lib/data/benchmarks.ts` to the commit the binaries were built from.
+
+```sh
+PM3_BIN_DIR=/path/to/release sh bench/pm2-vs-pm3.sh > results.json
+```
+
+## Images
+
+`static/og.png`, `apple-touch-icon.png` and `icon-*.png` are rendered from `static/logo.svg` with the Geist fonts; they are committed, not built.

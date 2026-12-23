@@ -17,7 +17,7 @@
 		<div>
 			<button
 				type="button"
-				class="flex w-full items-center justify-between rounded-md py-1 text-left text-xs font-semibold tracking-wider text-slate-400 uppercase hover:text-white"
+				class="flex w-full items-center justify-between rounded-md py-1 text-left text-xs font-semibold tracking-wider text-ink-200 uppercase hover:text-white"
 				aria-expanded={open}
 				onclick={() => (collapsed[section.id] = open)}
 			>
@@ -25,14 +25,14 @@
 				<ChevronRight size={14} class="transition-transform {open ? 'rotate-90' : ''}" />
 			</button>
 			{#if open}
-				<ul class="mt-2 space-y-0.5 border-l border-navy-600">
+				<ul class="mt-2 space-y-0.5 border-l border-ink-600">
 					{#each section.pages as link (link.href)}
 						<li>
 							<a
 								href={link.href}
 								class="-ml-px block border-l py-1.5 pl-4 transition-colors {isActive(link.href)
-									? 'border-rust-400 font-medium text-rust-300'
-									: 'border-transparent text-slate-400 hover:border-navy-400 hover:text-slate-200'}"
+									? 'border-brand-400 font-medium text-brand-300'
+									: 'border-transparent text-ink-200 hover:border-ink-400 hover:text-ink-50'}"
 								aria-current={isActive(link.href) ? 'page' : undefined}
 							>
 								{link.title}

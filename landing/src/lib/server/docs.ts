@@ -118,3 +118,23 @@ export function buildSearchIndex(): SearchEntry[] {
 	}
 	return entries;
 }
+
+const raws = import.meta.glob<string>('/src/content/docs/**/*.md', {
+	query: '?raw',
+	import: 'default',
+	eager: true
+});
+
+/** The page as plain Markdown, front matter replaced by a title and summary. */
+export function getMarkdown(slug: string): string | undefined {
+	const page = pages.find((p) => p.slug === slug);
+	if (!page) return undefined;
+	const raw = raws[pathBySlug.get(slug)!].replace(/^---[\s\S]*?---\s*/, '');
+	const body = raw.replace(/^# .*\n+/, '');
+	return `# ${page.title}\n\n> ${page.description}\n\nSource: https://pm3.stegailo.com${page.href}\n\n${body.trim()}\n`;
+}
+
+/** URL of a page's Markdown version. */
+export function markdownHref(slug: string): string {
+	return `/docs/${slug || 'index'}.md`;
+}
