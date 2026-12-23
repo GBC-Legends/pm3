@@ -136,7 +136,7 @@
 			<span class="h-3 w-3 rounded-full bg-ink-500"></span>
 			<span class="h-3 w-3 rounded-full bg-ink-500"></span>
 			<span class="ml-3 truncate font-mono text-xs text-ink-300">deploy@prod — simulated pm3</span>
-			<span class="ml-auto hidden font-mono text-[11px] text-ink-400 sm:inline">Tab · ↑↓ · Ctrl+L</span>
+			<span class="ml-auto hidden font-mono text-[11px] text-ink-300 sm:inline">Tab · ↑↓ · Ctrl+L</span>
 		</div>
 		<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
 		<div
