@@ -21,7 +21,7 @@
 		{ feature: `Daemon memory with ${BENCH.apps} apps`, pm3: text(loaded.format(loaded.pm3)), pm2: text(loaded.format(loaded.pm2)) },
 		{ feature: 'CLI round trip (ping)', pm3: text(ping.format(ping.pm3)), pm2: text(ping.format(ping.pm2)) },
 		{ feature: 'Daemon cold start', pm3: text(cold.format(cold.pm3)), pm2: text(cold.format(cold.pm2)) },
-		{ feature: 'Automatic restarts on crash, with back-off', pm3: soon('In review'), pm2: yes() },
+		{ feature: 'Automatic restarts on crash, with back-off', pm3: soon('Next release'), pm2: yes() },
 		{ feature: 'Ecosystem / config file', pm3: soon('Planned (pm3.toml)'), pm2: yes() },
 		{ feature: 'JSON output for scripts', pm3: soon('Planned'), pm2: yes('pm2 jlist') },
 		{ feature: 'Cluster mode for Node.js', pm3: no(), pm2: yes() }

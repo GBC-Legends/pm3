@@ -19,7 +19,7 @@ Key facts:
 - Processes run in the directory pm3 start was run from. Known script extensions pick an interpreter (.js node, .py python3, .sh bash); anything else runs directly.
 - pm3 save writes the list to ~/.pm3/configs; the pm3-USER systemd service restores it at boot.
 - Logs are plain files in ~/.pm3/processes/NAME/{stdout,stderr}.log, rotated with --max-size MB.
-- Automatic restarts on crash are not in the current release (in review). An exited process shows as EXITED until pm3 restart.
+- Automatic restarts on crash (exponential back-off, ERRORED after max_restarts) are merged into master and ship with the next release; in the current release an exited process stays EXITED until pm3 restart.
 - Every docs page is also available as Markdown: append .md to the page path without the trailing slash, e.g. ${SITE_URL}/docs/process-management/start.md
 `;
 
@@ -42,7 +42,7 @@ ${sections}
 ## More
 
 - [Benchmarks](${SITE_URL}/benchmarks/): PM3 and PM2 measured on one machine; raw data at ${SITE_URL}/benchmarks.json
-- [Roadmap](${SITE_URL}/roadmap/): shipped, in review and planned features
+- [Roadmap](${SITE_URL}/roadmap/): shipped, next-release and planned features
 - [Interactive terminal](${SITE_URL}/terminal/): simulated shell and command builder
 - [Full docs in one file](${SITE_URL}/llms-full.txt)
 - [Installer script](${SITE_URL}/install.sh)
@@ -58,7 +58,7 @@ export function llmsFullTxt(): string {
 
 	const bench = METRICS.map((m) => `- ${m.title}: pm3 ${m.format(m.pm3)}, pm2 ${m.format(m.pm2)} (${ratioLabel(m)}). ${m.what}`).join('\n');
 
-	const roadmap = (['shipped', 'review', 'planned'] as const)
+	const roadmap = (['shipped', 'next', 'planned'] as const)
 		.map((s) => `### ${ROADMAP_STATUS[s].label}\n\n${ROADMAP.filter((r) => r.status === s).map((r) => `- ${r.title}: ${r.body}`).join('\n')}`)
 		.join('\n\n');
 

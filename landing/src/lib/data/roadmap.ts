@@ -1,4 +1,4 @@
-export type RoadmapStatus = 'shipped' | 'review' | 'planned';
+export type RoadmapStatus = 'shipped' | 'next' | 'planned';
 
 export type RoadmapItem = {
 	title: string;
@@ -9,7 +9,7 @@ export type RoadmapItem = {
 
 export const ROADMAP_STATUS: Record<RoadmapStatus, { label: string; note: string }> = {
 	shipped: { label: 'Shipped', note: 'In the current release.' },
-	review: { label: 'In review', note: 'Written and open as a pull request.' },
+	next: { label: 'Next release', note: 'Merged into master, ships with the next release.' },
 	planned: { label: 'Planned', note: 'Agreed on, not started.' }
 };
 
@@ -51,31 +51,31 @@ export const ROADMAP: RoadmapItem[] = [
 		tags: ['security']
 	},
 	{
-		status: 'review',
+		status: 'next',
 		title: 'Automatic restarts',
 		body: 'Exited processes restart with exponential back-off and give up as ERRORED after max_restarts short runs. A restart counter appears in pm3 list.',
 		tags: ['reliability', 'protocol v2']
 	},
 	{
-		status: 'review',
+		status: 'next',
 		title: 'Protocol v2',
 		body: 'JSON requests inside the encrypted line, a 30 second timestamp window and replay rejection. Older CLIs are told to update.',
 		tags: ['security', 'protocol v2']
 	},
 	{
-		status: 'review',
+		status: 'next',
 		title: 'Configurable kill timeout',
 		body: 'stop and restart send SIGTERM, then SIGKILL after kill_timeout, without blocking other commands.',
 		tags: ['signals', 'protocol v2']
 	},
 	{
-		status: 'review',
+		status: 'next',
 		title: 'TUI-only daemon and pm3 metrics',
 		body: 'The web dashboard and HTTP API are compiled out by default, so the daemon opens no extra port. pm3 metrics reads 24 hours of samples over the CLI channel.',
 		tags: ['daemon', 'metrics']
 	},
 	{
-		status: 'review',
+		status: 'next',
 		title: 'Cargo workspace',
 		body: 'One workspace with a shared pm3-common crate for the wire encryption and paths, plus round-trip and tamper tests.',
 		tags: ['internals']

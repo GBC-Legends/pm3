@@ -1,15 +1,15 @@
 <script lang="ts">
-	import { CircleCheck, GitPullRequest, CircleDashed } from 'lucide-svelte';
+	import { CircleCheck, GitMerge, CircleDashed } from 'lucide-svelte';
 	import Seo from '#lib/components/layout/Seo.svelte';
 	import { reveal } from '#lib/actions/reveal.ts';
 	import { ROADMAP, ROADMAP_STATUS, type RoadmapStatus } from '#lib/data/roadmap.ts';
 	import { GITHUB_URL, ISSUES_URL } from '#lib/constants.ts';
 
-	const order: RoadmapStatus[] = ['shipped', 'review', 'planned'];
-	const icons = { shipped: CircleCheck, review: GitPullRequest, planned: CircleDashed };
+	const order: RoadmapStatus[] = ['shipped', 'next', 'planned'];
+	const icons = { shipped: CircleCheck, next: GitMerge, planned: CircleDashed };
 	const tone = {
 		shipped: 'text-accent-400 border-accent-400/30 bg-accent-400/10',
-		review: 'text-brand-300 border-brand-400/30 bg-brand-400/10',
+		next: 'text-brand-300 border-brand-400/30 bg-brand-400/10',
 		planned: 'text-ink-200 border-ink-500 bg-ink-700'
 	};
 	const total = ROADMAP.length;
@@ -18,7 +18,7 @@
 
 <Seo
 	title="Roadmap — PM3"
-	description="What PM3 does today, what is in review and what is planned next: automatic restarts, protocol v2, pm3.toml, JSON output."
+	description="What PM3 does today, what is merged for the next release and what is planned: automatic restarts, protocol v2, pm3.toml, JSON output."
 	path="/roadmap/"
 />
 
@@ -30,13 +30,13 @@
 			Where PM3 is, and where it is going.
 		</h1>
 		<p class="mt-4 max-w-2xl text-lg text-ink-200">
-			No dates, just state. Shipped is in the current release, in review is written and open as a pull request, planned
-			is agreed on.
+			No dates, just state. Shipped is in the current release, next release is merged into master and waiting for a tag,
+			planned is agreed on.
 		</p>
 		<div class="mt-8 max-w-2xl">
 			<div class="flex h-2 overflow-hidden rounded-full bg-ink-700">
 				<span class="bg-accent-400" style="width: {(count('shipped') / total) * 100}%"></span>
-				<span class="bg-brand-400" style="width: {(count('review') / total) * 100}%"></span>
+				<span class="bg-brand-400" style="width: {(count('next') / total) * 100}%"></span>
 			</div>
 			<div class="mt-3 flex flex-wrap gap-x-6 gap-y-1 font-mono text-xs text-ink-200">
 				{#each order as s (s)}
@@ -64,7 +64,7 @@
 						<span
 							class="absolute top-5 left-0 h-[15px] w-[15px] rounded-full border-2 border-ink-800 {status === 'shipped'
 								? 'bg-accent-400'
-								: status === 'review'
+								: status === 'next'
 									? 'bg-brand-400'
 									: 'bg-ink-500'}"
 						></span>

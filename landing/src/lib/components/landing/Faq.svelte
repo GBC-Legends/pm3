@@ -5,7 +5,7 @@
 	const faqs = [
 		{
 			q: 'Is PM3 a drop-in replacement for PM2?',
-			a: 'The everyday verbs are the same — start, stop, restart, delete, list, logs, save, monit — so muscle memory carries over. It is not a clone: there is no cluster mode, and automatic restarts are still in review. Check the comparison table above before you migrate.'
+			a: 'The everyday verbs are the same — start, stop, restart, delete, list, logs, save, monit — so muscle memory carries over. It is not a clone: there is no cluster mode, and automatic restarts arrive with the next release. Check the comparison table above before you migrate.'
 		},
 		{
 			q: 'Does it only run Node.js apps?',
@@ -29,7 +29,7 @@
 		},
 		{
 			q: 'Is there a web dashboard?',
-			a: 'PM3 is terminal-first: pm3 monit gives you a live view over SSH. The upcoming TUI-only daemon compiles the HTTP API out by default, so the daemon opens no extra port.'
+			a: 'PM3 is terminal-first: pm3 monit gives you a live view over SSH. From the next release, the daemon compiles the HTTP API out by default, so the daemon opens no extra port.'
 		}
 	];
 </script>

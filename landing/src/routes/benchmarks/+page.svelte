@@ -78,7 +78,7 @@
 			</li>
 			<li class="note">
 				<strong class="text-white">Features.</strong> PM2 has cluster mode and automatic restarts today. Restarts are
-				<a href="/roadmap/" class="link">in review for PM3</a>.
+				<a href="/roadmap/" class="link">merged for the next PM3 release</a>.
 			</li>
 			<li class="note">
 				<strong class="text-white">Environment.</strong> WSL2 is a virtual machine. Absolute numbers on a bare-metal server
