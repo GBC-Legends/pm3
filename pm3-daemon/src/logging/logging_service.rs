@@ -18,13 +18,15 @@ use crate::utils::pm3_safe_dir;
 
 pub struct LoggingService;
 
-static GLOBAL_TX: OnceLock<Mutex<Option<mpsc::UnboundedSender<LogMsg>>>> = OnceLock::new();
+static GLOBAL_TX: OnceLock<Mutex<Option<mpsc::Sender<LogMsg>>>> = OnceLock::new();
 static READERS: OnceLock<Mutex<JoinSet<std::io::Result<()>>>> = OnceLock::new();
 pub static IDX_TO_META: OnceLock<Mutex<HashMap<u64, ProcLogMeta>>> = OnceLock::new();
 static LOGS_SUBSCRIPTIONS: OnceLock<TokioMutex<Vec<LoggingSubscription>>> = OnceLock::new();
 
-const MAX_BUF_PER_PROC: usize = 8 * 1024 * 1024; // 8MB
-const RESET_BUF_THRESHOLD: usize = 8 * MAX_BUF_PER_PROC; // 64MB
+/// Chunks of at most 8 KiB read from application pipes and not yet buffered.
+const LOG_QUEUE_LEN: usize = 64;
+/// A process's buffered output is written out once it reaches this size.
+const MAX_BUF_PER_PROC: usize = 64 * 1024;
 const FLUSH_SECS: u64 = 15;
 const BASE_BUF_CAP: usize = 4096;
 const CHUNK_SIZE: usize = 8192;
@@ -35,7 +37,7 @@ type Activity15s = HashMap<u64, (u64, u64)>;
 
 impl LoggingService {
     pub fn init() -> (
-        mpsc::UnboundedReceiver<LogMsg>,
+        mpsc::Receiver<LogMsg>,
         mpsc::Sender<LoggingSubscriptionAction>,
         mpsc::Receiver<LoggingSubscriptionAction>,
     ) {
@@ -43,7 +45,7 @@ impl LoggingService {
             panic!("LoggingService::init() called more than once");
         }
 
-        let (tx, rx) = mpsc::unbounded_channel::<LogMsg>();
+        let (tx, rx) = mpsc::channel::<LogMsg>(LOG_QUEUE_LEN);
         let (logs_tx, logs_rx) = mpsc::channel::<LoggingSubscriptionAction>(2);
         let _ = GLOBAL_TX.set(Mutex::new(Some(tx)));
         let _ = READERS.set(Mutex::new(JoinSet::new()));
@@ -54,13 +56,9 @@ impl LoggingService {
     }
 
     fn reset_or_shrink(buf: &mut Vec<u8>) {
-        if buf.capacity() > RESET_BUF_THRESHOLD {
-            *buf = Vec::with_capacity(BASE_BUF_CAP);
-        } else if buf.capacity() > MAX_BUF_PER_PROC {
-            buf.clear();
+        buf.clear();
+        if buf.capacity() > 2 * MAX_BUF_PER_PROC {
             buf.shrink_to(BASE_BUF_CAP);
-        } else {
-            buf.clear();
         }
     }
 
@@ -239,6 +237,12 @@ impl LoggingService {
         for proc_idx in procs {
             let (out_b, err_b) = activity_15s.get(&proc_idx).copied().unwrap_or((0, 0));
 
+            if out_b == 0 && err_b == 0 {
+                file_cache.remove(&proc_idx);
+                activity_15s.remove(&proc_idx);
+                continue;
+            }
+
             if let Some((out_f, err_f)) = file_cache.get_mut(&proc_idx) {
                 if out_b == 0 {
                     *out_f = None;
@@ -322,7 +326,7 @@ impl LoggingService {
     }
 
     pub async fn dispatch(
-        mut rx: mpsc::UnboundedReceiver<LogMsg>,
+        mut rx: mpsc::Receiver<LogMsg>,
         logs_rx: mpsc::Receiver<LoggingSubscriptionAction>,
         mut shutdown: tokio::sync::oneshot::Receiver<()>,
     ) -> anyhow::Result<()> {
@@ -358,9 +362,7 @@ impl LoggingService {
                                 StreamKind::Stderr => act.1 += n,
                             }
 
-                            let entry = buf_cache
-                                .entry(msg.idx)
-                                .or_insert_with(|| (Vec::with_capacity(4096), Vec::with_capacity(4096)));
+                            let entry = buf_cache.entry(msg.idx).or_default();
 
                             match msg.stream {
                                 StreamKind::Stdout => entry.0.extend_from_slice(&msg.bytes),
@@ -374,22 +376,18 @@ impl LoggingService {
                                 }
                             }
 
-                            let chunk = match msg.stream {
-                                StreamKind::Stdout => {
-                                    LogChunk::Line(format!("{} stdout {}", msg.idx, String::from_utf8_lossy(&msg.bytes)))
-                                }
-                                StreamKind::Stderr => {
-                                    LogChunk::Line(format!("{} stderr {}", msg.idx, String::from_utf8_lossy(&msg.bytes)))
-                                }
-                            };
-
                             let subs = LOGS_SUBSCRIPTIONS.get().expect("LoggingService::init() must be called before subscribing to logs").lock()
                                 .await;
 
-                            for sub in subs.iter() {
-                                if sub.programs.contains(&msg.idx) {
-
-                                    let _ = sub.tx.send(chunk.clone()).ok();
+                            // Format the line only when someone is following this process.
+                            if subs.iter().any(|sub| sub.programs.contains(&msg.idx)) {
+                                let stream = match msg.stream {
+                                    StreamKind::Stdout => "stdout",
+                                    StreamKind::Stderr => "stderr",
+                                };
+                                let chunk = LogChunk::Line(format!("{} {} {}", msg.idx, stream, String::from_utf8_lossy(&msg.bytes)));
+                                for sub in subs.iter().filter(|sub| sub.programs.contains(&msg.idx)) {
+                                    let _ = sub.tx.send(chunk.clone());
                                 }
                             }
                         }
@@ -504,6 +502,10 @@ impl LoggingService {
 
 
                     let _ = Self::flush_all(&mut buf_cache, &mut file_cache).await;
+                    // Free the buffers of processes that wrote nothing this period.
+                    buf_cache.retain(|idx, (out, err)| {
+                        !out.is_empty() || !err.is_empty() || activity_15s.get(idx).is_some_and(|&(o, e)| o + e > 0)
+                    });
                     Self::close_idle_fds(&mut file_cache, &mut activity_15s);
 
 
