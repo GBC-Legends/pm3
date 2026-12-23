@@ -3,7 +3,7 @@ resolver = "3"
 members = ["pm3", "pm3-common", "pm3-daemon"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [workspace.dependencies]

@@ -51,39 +51,51 @@ export const ROADMAP: RoadmapItem[] = [
 		tags: ['security']
 	},
 	{
-		status: 'next',
+		status: 'shipped',
 		title: 'Automatic restarts',
 		body: 'Exited processes restart with exponential back-off and give up as ERRORED after max_restarts short runs. A restart counter appears in pm3 list.',
 		tags: ['reliability', 'protocol v2']
 	},
 	{
-		status: 'next',
+		status: 'shipped',
 		title: 'Protocol v2',
 		body: 'JSON requests inside the encrypted line, a 30 second timestamp window and replay rejection. Older CLIs are told to update.',
 		tags: ['security', 'protocol v2']
 	},
 	{
-		status: 'next',
+		status: 'shipped',
 		title: 'Configurable kill timeout',
 		body: 'stop and restart send SIGTERM, then SIGKILL after kill_timeout, without blocking other commands.',
 		tags: ['signals', 'protocol v2']
 	},
 	{
-		status: 'next',
+		status: 'shipped',
 		title: 'TUI-only daemon and pm3 metrics',
 		body: 'The web dashboard and HTTP API are compiled out by default, so the daemon opens no extra port. pm3 metrics reads 24 hours of samples over the CLI channel.',
 		tags: ['daemon', 'metrics']
 	},
 	{
-		status: 'next',
+		status: 'shipped',
 		title: 'Cargo workspace',
 		body: 'One workspace with a shared pm3-common crate for the wire encryption and paths, plus round-trip and tamper tests.',
 		tags: ['internals']
 	},
 	{
+		status: 'shipped',
+		title: 'Readable pm3 monit',
+		body: 'A larger log panel with wrapping, level colours and a stderr marker, logs of every process at once, scrolling that holds still, and per-process CPU and memory in the list.',
+		tags: ['monitor']
+	},
+	{
 		status: 'planned',
 		title: 'pm3.toml ecosystem file',
 		body: 'Describe command, arguments, working directory, environment and log limits in one file and start everything with one command.',
+		tags: ['config']
+	},
+	{
+		status: 'planned',
+		title: 'Per-process environment variables',
+		body: 'Set variables for one process from the command line or pm3.toml. Today every process of an account shares ~/.pm3/pm3.env.',
 		tags: ['config']
 	},
 	{

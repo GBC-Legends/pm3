@@ -19,7 +19,8 @@ The output is a table with one row per process:
 | `ID` | Numeric ID. Use it, or the name, in other commands. |
 | `NAME` | The process name. |
 | `PID` | Operating system process ID while running, otherwise `-`. |
-| `STATUS` | `RUNNING`, `STOPPED`, or `EXITED (code)` when the process ended on its own. |
+| `STATUS` | `RUNNING`, `STOPPED`, `RESTARTING`, `ERRORED`, or `EXITED (code)`. |
+| `↺` | How many times PM3 restarted the process after it exited on its own. |
 | `CPU%` | Current CPU usage. |
 | `MEM` | Current memory usage. |
 | `USER` | The account the process runs as. |
@@ -29,7 +30,9 @@ The output is a table with one row per process:
 
 - **RUNNING** — the process is alive.
 - **STOPPED** — you stopped it with `pm3 stop` (or it was saved as stopped).
-- **EXITED** — the process ended by itself. The exit code is shown in parentheses. Start it again with `pm3 restart NAME`.
+- **RESTARTING** — the process exited on its own and PM3 is about to start it again. Restarts wait 100 ms, doubling on each quick exit up to 15 s.
+- **ERRORED** — the process exited quickly (within a second of starting) 15 times in a row, so PM3 stopped trying. Fix the cause, then run `pm3 restart NAME`.
+- **EXITED** — the process ended by itself and automatic restarts are turned off for it. The exit code is shown in parentheses.
 
 ## Checking the daemon
 

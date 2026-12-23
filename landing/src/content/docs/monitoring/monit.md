@@ -12,10 +12,10 @@ pm3 monit
 
 `pm3 monit` (or `pm3 monitor`) opens a full-screen dashboard in your terminal. It shows:
 
-- **Processes** — every process with its status; the selected one drives the other panels.
-- **CPU** and **Memory** — live charts for the selected process.
-- **Details** — information about the selected process.
-- **Logs** — its output as it arrives.
+- **Processes** — every process with its status, CPU and memory; the selected one drives the other panels.
+- **CPU** and **Memory** — charts of the last 30 seconds for the selected process, with the current value in the title.
+- **Details** — status, PID, uptime, restarts, CPU, memory, user and last exit code.
+- **Logs** — the last 200 lines and then new output as it arrives. Long lines wrap; timestamps are dimmed, level words such as `ERROR` and `WARN` are coloured, and lines from stderr are marked with a red bar on the left.
 
 ## Keys
 
@@ -25,8 +25,12 @@ pm3 monit
 | `↓` / `j` | Select the next process |
 | `s` | Stop the selected process |
 | `r` | Restart the selected process |
+| `PageUp` / `PageDown` | Scroll the log panel by a page; new output does not move the view |
+| `End` / `G` | Back to live output |
+| `Home` / `g` | Jump to the oldest loaded line |
+| `a` | Show the logs of every process, with the process name on each line; press again for the selected one |
+| `w` | Turn line wrapping off or on |
 | `c` | Clear the log panel (the log files are not touched) |
-| `PageUp` / `PageDown` | Scroll the log panel |
 | `q` / `Esc` | Quit |
 
 ## How it gets its data

@@ -28,7 +28,7 @@
 					rel="noopener"
 					class="mb-7 inline-flex items-center gap-2 rounded-full border border-ink-500 bg-ink-800/80 py-1 pr-3 pl-1 text-xs text-ink-100 transition-colors hover:border-brand-400/60"
 				>
-					<span class="rounded-full bg-brand-500/20 px-2 py-0.5 font-mono text-[11px] text-brand-200">v0.1.5</span>
+					<span class="rounded-full bg-brand-500/20 px-2 py-0.5 font-mono text-[11px] text-brand-200">v0.2.0</span>
 					Open source · written in Rust
 					<ArrowRight size={13} class="text-ink-300" />
 				</a>

@@ -5,7 +5,9 @@
 	import { ROADMAP, ROADMAP_STATUS, type RoadmapStatus } from '#lib/data/roadmap.ts';
 	import { GITHUB_URL, ISSUES_URL } from '#lib/constants.ts';
 
-	const order: RoadmapStatus[] = ['shipped', 'next', 'planned'];
+	const order = (['shipped', 'next', 'planned'] as RoadmapStatus[]).filter((s) =>
+		ROADMAP.some((r) => r.status === s)
+	);
 	const icons = { shipped: CircleCheck, next: GitMerge, planned: CircleDashed };
 	const tone = {
 		shipped: 'text-accent-400 border-accent-400/30 bg-accent-400/10',
@@ -18,7 +20,7 @@
 
 <Seo
 	title="Roadmap — PM3"
-	description="What PM3 does today, what is merged for the next release and what is planned: automatic restarts, protocol v2, pm3.toml, JSON output."
+	description="What PM3 does today, what shipped in 0.2.0 and what is planned: pm3.toml, per-process environment, JSON output."
 	path="/roadmap/"
 />
 
@@ -47,7 +49,7 @@
 	</div>
 </section>
 
-<div class="container-custom grid grid-cols-1 gap-10 py-12 lg:grid-cols-3">
+<div class="container-custom grid grid-cols-1 gap-10 py-12 {order.length === 3 ? 'lg:grid-cols-3' : 'lg:grid-cols-2'}">
 	{#each order as status (status)}
 		{const Icon = $derived(icons[status])}
 		<section aria-labelledby="col-{status}">
