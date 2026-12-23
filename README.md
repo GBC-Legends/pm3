@@ -1,5 +1,7 @@
 # PM3
 
+Website and documentation: <https://pm3.stegailo.com> (source in [`landing/`](landing/)).
+
 PM3 is a process manager consisting of a command-line interface (CLI), a daemon for background monitoring, and a terminal monitor (`pm3 monit`) for live CPU/RAM charts and logs.
 
 ## Project Structure
