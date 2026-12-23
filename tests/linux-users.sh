@@ -4,8 +4,8 @@
 set -eu
 [ "$(id -u)" = 0 ] || { echo 'run as root' >&2; exit 1; }
 REPO=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
-CLI=${PM3_TEST_CLI:-$REPO/pm3/target/debug/pm3}
-DAEMON=${PM3_TEST_DAEMON:-$REPO/pm3-daemon/target/debug/pm3-daemon}
+CLI=${PM3_TEST_CLI:-$REPO/target/debug/pm3}
+DAEMON=${PM3_TEST_DAEMON:-$REPO/target/debug/pm3-daemon}
 WORK=$(mktemp -d)
 ROOT_UNIT="pm3-validation-root-$$"
 USER_UNIT="pm3-validation-user-$$"

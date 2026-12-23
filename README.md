@@ -6,6 +6,7 @@ PM3 is a process manager consisting of a command-line interface (CLI), a daemon 
 
 ## Project Structure
 
+- `pm3-common/` - Shared Rust crate: wire encryption and PM3 state paths used by the CLI and daemon.
 - `pm3/` - Main CLI application built with Rust. Provides a terminal user interface for managing processes.
 - `pm3-daemon/` - Background daemon service built with Rust. Runs as a server to monitor and control processes, using SQLite for storage and Axum for HTTP API.
 - `pm3-dashboard/` - Web dashboard built with React and Vite. Offers a graphical interface to view process statistics and manage tasks.
@@ -185,11 +186,10 @@ before changing services.
 Before publishing a release, build and install this branch from a local bundle:
 
 ```sh
-cargo build --release --manifest-path pm3/Cargo.toml
-cargo build --release --manifest-path pm3-daemon/Cargo.toml
+cargo build --release -p pm3 -p pm3-daemon
 (cd pm3-dashboard && npm ci && VITE_API_URL=/api/v1/ npm run build)
 mkdir -p bundle/dashboard
-cp pm3/target/release/pm3 pm3-daemon/target/release/pm3-daemon bundle/
+cp target/release/pm3 target/release/pm3-daemon bundle/
 cp -R pm3-dashboard/dist/. bundle/dashboard/
 cp install.sh bundle/
 sudo sh install.sh --yes --from-dir "$PWD/bundle" --user ubuntu
@@ -199,5 +199,5 @@ sudo sh install.sh --yes --from-dir "$PWD/bundle" --user ubuntu
 After debug builds, `sudo sh tests/linux-users.sh` tests real systemd daemons
 under root and an unprivileged account, using temporary homes and transient units.
 Neither test installs PM3 into the host's normal service/data paths. Rust tests
-run with `cargo test` in both crate directories. Windows/macOS retain their
+run with `cargo test --workspace` from the repository root. Windows/macOS retain their
 existing home-based directory conventions.

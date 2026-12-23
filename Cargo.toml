@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+members = ["pm3", "pm3-common", "pm3-daemon"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+pm3-common = { path = "pm3-common" }
+base64 = "0.22"
+chacha20poly1305 = "0.10"
+rand_core = { version = "0.6", features = ["getrandom"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -83,28 +83,23 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Build pm3
-        working-directory: ./pm3
-        run: cargo build --release
-
-      - name: Build pm3-daemon
-        working-directory: ./pm3-daemon
-        run: cargo build --release
+      - name: Build pm3 and pm3-daemon
+        run: cargo build --release -p pm3 -p pm3-daemon
 
       - name: Prepare binary artifact (Linux/macOS)
         if: runner.os != 'Windows'
         run: |
           mkdir -p artifact-bin
-          cp pm3/target/release/${{ matrix.pm3_bin }} artifact-bin/
-          cp pm3-daemon/target/release/${{ matrix.daemon_bin }} artifact-bin/
+          cp target/release/${{ matrix.pm3_bin }} artifact-bin/
+          cp target/release/${{ matrix.daemon_bin }} artifact-bin/
 
       - name: Prepare binary artifact (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force artifact-bin | Out-Null
-          Copy-Item "pm3\target\release\${{ matrix.pm3_bin }}" artifact-bin\
-          Copy-Item "pm3-daemon\target\release\${{ matrix.daemon_bin }}" artifact-bin\
+          Copy-Item "target\release\${{ matrix.pm3_bin }}" artifact-bin\
+          Copy-Item "target\release\${{ matrix.daemon_bin }}" artifact-bin\
 
       - name: Upload binary artifact
         uses: actions/upload-artifact@v4
