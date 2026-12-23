@@ -698,39 +698,26 @@ fn fetch_status_snapshot() -> Result<Vec<ProcessInfo>> {
 }
 
 fn fetch_metrics(process_id: u64, since: u64) -> (Vec<(f64, f64)>, Vec<(f64, f64)>) {
-    let config = match Config::load() {
-        Ok(config) => config,
-        Err(_) => return (Vec::new(), Vec::new()),
-    };
-    let url = format!(
-        "http://{}/api/v1/get_metrics/{}?since={}",
-        config.api_address, process_id, since
-    );
-
-    let response = match reqwest::blocking::get(&url) {
-        Ok(r) => r,
-        Err(_) => return (Vec::new(), Vec::new()),
-    };
-
-    let text = match response.text() {
-        Ok(t) => t,
-        Err(_) => return (Vec::new(), Vec::new()),
-    };
-
-    parse_metrics(&text)
+    match send_secure_command(&format!("metrics {process_id} {since}")) {
+        Ok(reply) => parse_metrics(&reply),
+        Err(_) => (Vec::new(), Vec::new()),
+    }
 }
 
+/// Parses the daemon's `metrics` reply: a count line, then `<ts> <cpu_x10> <mem_kib>`.
+/// Returns (cpu %, memory MiB) series indexed by sample position.
 fn parse_metrics(text: &str) -> (Vec<(f64, f64)>, Vec<(f64, f64)>) {
     let mut cpu = Vec::new();
     let mut mem = Vec::new();
 
-    for (idx, line) in text.lines().enumerate() {
-        if let Some((_, values)) = line.split_once(':') {
-            if let Some((c, m)) = values.split_once(',') {
-                cpu.push((idx as f64, c.trim().parse().unwrap_or(0.0)));
-                mem.push((idx as f64, m.trim().parse::<f64>().unwrap_or(0.0) / 1024.0));
-            }
-        }
+    for line in text.lines().skip(1) {
+        let mut parts = line.split_ascii_whitespace();
+        let (Some(_ts), Some(c), Some(m)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let idx = cpu.len() as f64;
+        cpu.push((idx, c.parse::<f64>().unwrap_or(0.0) / 10.0));
+        mem.push((idx, m.parse::<f64>().unwrap_or(0.0) / 1024.0));
     }
 
     (cpu, mem)
@@ -1007,4 +994,17 @@ fn fmt_cpu(cpu: Option<f32>) -> String {
 fn fmt_pid(pid: Option<u32>) -> String {
     pid.map(|p| p.to_string())
         .unwrap_or_else(|| "-".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_metrics;
+
+    #[test]
+    fn parses_tcp_metrics_reply() {
+        let (cpu, mem) = parse_metrics("OK 2\n100 125 2048\n101 7 1024\nbad line\n");
+        assert_eq!(cpu, vec![(0.0, 12.5), (1.0, 0.7)]);
+        assert_eq!(mem, vec![(0.0, 2.0), (1.0, 1.0)]);
+        assert_eq!(parse_metrics("OK 0"), (vec![], vec![]));
+    }
 }

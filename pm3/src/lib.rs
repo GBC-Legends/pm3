@@ -5,6 +5,7 @@ mod utils;
 use crate::tcp_connector::delete::delete_program;
 use crate::tcp_connector::dump::dump_program;
 use crate::tcp_connector::flush::flush_program;
+use crate::tcp_connector::metrics::request_metrics;
 use crate::tcp_connector::ping::ping_server;
 use crate::tcp_connector::restart::restart_program;
 use crate::tcp_connector::revive::revive_program;
@@ -37,6 +38,8 @@ pub enum Commands {
     List,
     Ls,
     Logs(LogsArgs),
+    /// Show recent CPU/RAM samples for one process
+    Metrics(MetricsArgs),
     Flush(FlushArgs),
     Clear(FlushArgs),
     Dump,
@@ -76,6 +79,15 @@ pub struct DeleteArgs {
 #[derive(Args, Debug)]
 pub struct FlushArgs {
     programs: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct MetricsArgs {
+    /// Process id or name
+    pub program: String,
+    /// How far back to read, in seconds (history is kept for 24h)
+    #[arg(long, default_value_t = 60)]
+    pub since: u64,
 }
 
 #[derive(Args, Debug)]
@@ -135,6 +147,10 @@ pub fn process_commands(cmd: Commands) {
         },
         Commands::Logs(args) => match request_logs(args.lines, args.programs) {
             Ok(_) => {}
+            Err(err) => command_failed(err),
+        },
+        Commands::Metrics(args) => match request_metrics(args.program, args.since) {
+            Ok(response) => println!("{}", response),
             Err(err) => command_failed(err),
         },
         Commands::Monit | Commands::Monitor => match open_monitor() {

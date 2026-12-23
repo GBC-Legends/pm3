@@ -5,7 +5,7 @@ set -eu
 REPO=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 ROOT=$(mktemp -d)
 trap 'rm -rf -- "$ROOT"' EXIT
-mkdir -p "$ROOT/bin" "$ROOT/etc" "$ROOT/dev" "$ROOT/tmp" "$ROOT/run/systemd/system" "$ROOT/bundle/dashboard" "$ROOT/root" "$ROOT/home/ubuntu" "$ROOT/home/legacy"
+mkdir -p "$ROOT/bin" "$ROOT/etc" "$ROOT/dev" "$ROOT/tmp" "$ROOT/run/systemd/system" "$ROOT/bundle" "$ROOT/root" "$ROOT/home/ubuntu" "$ROOT/home/legacy"
 for cmd in sh systemctl runuser getent id install mktemp flock readlink cp mv ln awk sed grep tar gzip env cut head chmod chown mkdir rm cat uname sleep; do
     case "$cmd" in systemctl|runuser) continue;; esac
     binary=$(command -v "$cmd")
@@ -70,7 +70,6 @@ case "${1:-}" in
 esac
 CLI
 printf '#!/bin/sh\nexit 0\n' > "$ROOT/bundle/pm3-daemon"
-echo '<html>dashboard</html>' > "$ROOT/bundle/dashboard/index.html"
 chmod +x "$ROOT/bin/systemctl" "$ROOT/bin/runuser" "$ROOT/bundle/pm3" "$ROOT/bundle/pm3-daemon"
 run() { chroot "$ROOT" /bin/env -u SUDO_USER PATH=/bin /bin/sh /install.sh --yes --from-dir /bundle "$@"; }
 run

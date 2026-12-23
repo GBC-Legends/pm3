@@ -6,7 +6,3 @@ pub(crate) fn pm3_home_dir_safe() -> PathBuf {
     fs::create_dir_all(&dir).expect("PM3-daemon couldn't create its .pm3 directory");
     dir
 }
-
-pub(crate) fn current_dir_safe() -> PathBuf {
-    std::env::current_dir().expect("cannot determine any usable directory")
-}

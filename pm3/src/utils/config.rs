@@ -1,10 +1,9 @@
 use crate::utils::pm3_safe_dir::pm3_home_dir_safe;
-use std::{fs, io, net::SocketAddr};
+use std::{fs, io};
 
 pub struct Config {
     pub port: u16,
     pub key: String,
-    pub api_address: SocketAddr,
 }
 
 impl Config {
@@ -26,13 +25,14 @@ impl Config {
         };
         let mut port = None;
         let mut token = None;
-        let mut api_address = "127.0.0.1:8096".parse().unwrap();
         for line in content.lines() {
             if let Some((name, value)) = line.split_once('=') {
                 match name.trim() {
                     "port" => port = value.trim().parse::<u16>().ok().filter(|p| *p != 0),
                     "token" => token = Some(value.trim().to_owned()),
-                    "api_addr" => api_address = value.trim().parse().map_err(|_| invalid())?,
+                    // Written by daemons built with the optional `http-api` feature
+                    // and by older releases; the CLI no longer talks HTTP.
+                    "api_addr" => {}
                     _ => {}
                 }
             }
@@ -44,7 +44,6 @@ impl Config {
         Ok(Self {
             port: port.ok_or_else(invalid)?,
             key,
-            api_address,
         })
     }
 
@@ -63,11 +62,11 @@ mod tests {
     use super::*;
     const TOKEN: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     #[test]
-    fn reads_each_users_api_endpoint_and_accepts_legacy_discovery() {
-        let legacy = format!("port=8046\ntoken={TOKEN}");
-        assert_eq!(Config::parse(&legacy).unwrap().api_address.port(), 8096);
-        let other = Config::parse(&format!("{legacy}\napi_addr=[::1]:41235")).unwrap();
-        assert_eq!(other.api_address.to_string(), "[::1]:41235");
+    fn reads_discovery_with_or_without_legacy_api_addr() {
+        let current = format!("port=8046\ntoken={TOKEN}");
+        assert_eq!(Config::parse(&current).unwrap().port, 8046);
+        let legacy = Config::parse(&format!("{current}\napi_addr=[::1]:41235")).unwrap();
+        assert_eq!(legacy.port, 8046);
     }
     #[test]
     fn corrupt_discovery_is_an_error_instead_of_a_panic() {
@@ -75,7 +74,6 @@ mod tests {
             "port=1",
             "port=1\ntoken=bad",
             &format!("port=0\ntoken={TOKEN}"),
-            &format!("port=1\ntoken={TOKEN}\napi_addr=bad"),
         ] {
             assert!(Config::parse(content).is_err());
         }

@@ -68,7 +68,7 @@ usage() {
     cat <<'HELP'
 Usage: sudo sh install.sh [options]
   --user USER       Account to install (default: SUDO_USER, otherwise root)
-  --from-dir DIR    Local bundle containing pm3, pm3-daemon and dashboard/
+  --from-dir DIR    Local bundle containing pm3 and pm3-daemon
   --version TAG     GitHub release tag (default: latest)
   --uninstall       Stop and disable this user's system service; preserve ~/.pm3
   -y, --yes         Run without confirmation prompts
@@ -175,7 +175,7 @@ else
     tar -xzf "$TMP/bundle.tar.gz" --no-same-owner -C "$TMP/bundle"
 fi
 BUNDLE="$TMP/bundle"
-[ -f "$BUNDLE/pm3" ] && [ -f "$BUNDLE/pm3-daemon" ] && [ -f "$BUNDLE/dashboard/index.html" ] || fail 'incomplete release bundle'
+[ -f "$BUNDLE/pm3" ] && [ -f "$BUNDLE/pm3-daemon" ] || fail 'incomplete release bundle'
 chmod 0755 "$BUNDLE/pm3" "$BUNDLE/pm3-daemon"
 [ "$("$BUNDLE/pm3" --installation-model)" = per-user-systemd-v1 ] || fail 'incompatible release; build this branch or choose a release with per-user system services'
 "$BUNDLE/pm3-daemon" --version >/dev/null || fail 'daemon cannot run on this machine'
@@ -206,7 +206,6 @@ if [ "$LEGACY_ACTIVE" -eq 1 ]; then save_user "$TARGET_USER" /usr/bin/pm3/pm3; f
 install -d -m 0755 "$PREFIX/releases" /usr/local/bin /etc/systemd/system
 RELEASE=$(mktemp -d "$PREFIX/releases/release.XXXXXXXX")
 install -m 0755 "$BUNDLE/pm3" "$BUNDLE/pm3-daemon" "$RELEASE/"
-cp -R "$BUNDLE/dashboard" "$RELEASE/dashboard"
 chmod -R a+rX "$RELEASE"
 printf '%s\n' "$VERSION" > "$RELEASE/pm3.version"
 if [ -f "$BUNDLE/install.sh" ]; then install -m 0755 "$BUNDLE/install.sh" "$RELEASE/install.sh";

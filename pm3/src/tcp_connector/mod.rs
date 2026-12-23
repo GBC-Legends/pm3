@@ -2,6 +2,7 @@ pub mod delete;
 pub mod dump;
 pub mod flush;
 pub mod logs;
+pub mod metrics;
 pub mod monitor;
 pub mod ping;
 pub mod restart;

@@ -1,3 +1,4 @@
+#[cfg(feature = "http-api")]
 mod api;
 mod command_handler;
 mod daemon_config;
@@ -7,6 +8,7 @@ mod models;
 mod process_runner;
 mod utils;
 
+#[cfg(feature = "http-api")]
 use crate::api::metrics_exposing_service::ExposingService;
 use crate::command_handler::commands::RunnerCommand;
 use crate::logging::logging_service::LoggingService;
@@ -45,17 +47,26 @@ pub async fn start_application() -> anyhow::Result<()> {
 
     let (mut pm3_runner, processes) = runner::ProcessRunner::init(logging_subs_tx.clone());
 
+    #[cfg_attr(not(feature = "http-api"), allow(unused_variables))]
     let (metrics_rx, db_path) = MetricsService::init(processes);
-    let exposing_service = ExposingService::init(
-        &pm3_cfg.metrics_api_addr,
-        pm3_cfg.metrics_api_port,
-        db_path,
-        logging_subs_tx.clone(),
-    );
 
     let (tx, mut rx) = mpsc::channel::<RunnerCommand>(5);
     let tcp = TcpCommandHandler::new(&pm3_cfg, tx, cli_listener).await?;
-    let api_listener = tokio::net::TcpListener::from_std(api_listener)?;
+    #[cfg(feature = "http-api")]
+    let http_api = match api_listener {
+        Some(listener) => Some((
+            ExposingService::init(
+                &pm3_cfg.metrics_api_addr,
+                pm3_cfg.metrics_api_port,
+                db_path,
+                logging_subs_tx.clone(),
+            ),
+            tokio::net::TcpListener::from_std(listener)?,
+        )),
+        None => None,
+    };
+    #[cfg(not(feature = "http-api"))]
+    let _: Option<std::net::TcpListener> = api_listener;
     let (stop_logs_tx, stop_logs_rx) = oneshot::channel();
     let mut logging_task = tokio::spawn(LoggingService::dispatch(
         logging_rx,
@@ -84,7 +95,10 @@ pub async fn start_application() -> anyhow::Result<()> {
             biased;
             result = shutdown_signal => result.map_err(Into::into),
             result = tcp.run() => result,
-            result = exposing_service.dispatch(api_listener) => result,
+            result = serve_http_api(
+                #[cfg(feature = "http-api")]
+                http_api,
+            ) => result,
         }
     }
     .await;
@@ -131,6 +145,20 @@ pub async fn start_application() -> anyhow::Result<()> {
     }
     println!("PM3 shutdown complete; log pipes drained and files flushed");
     Ok(())
+}
+
+#[cfg(feature = "http-api")]
+async fn serve_http_api(api: Option<(ExposingService, tokio::net::TcpListener)>) -> anyhow::Result<()> {
+    match api {
+        Some((service, listener)) => service.dispatch(listener).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Without the `http-api` feature there is nothing to serve; never completes.
+#[cfg(not(feature = "http-api"))]
+async fn serve_http_api() -> anyhow::Result<()> {
+    std::future::pending().await
 }
 
 fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = std::io::Result<()>>> {
