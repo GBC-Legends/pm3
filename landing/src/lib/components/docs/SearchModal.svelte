@@ -104,25 +104,25 @@
 	<div class="fixed inset-0 z-[60] flex items-start justify-center px-4 pt-[12vh]">
 		<button
 			type="button"
-			class="absolute inset-0 bg-navy-900/75 backdrop-blur-sm"
+			class="absolute inset-0 bg-ink-900/75 backdrop-blur-sm"
 			aria-label="Close search"
 			onclick={close}
 		></button>
 		<div
-			class="relative w-full max-w-xl overflow-hidden rounded-xl border border-navy-500 bg-navy-700 shadow-2xl shadow-black/50"
+			class="relative w-full max-w-xl overflow-hidden rounded-xl border border-ink-500 bg-ink-700 shadow-2xl shadow-black/50"
 			role="dialog"
 			aria-modal="true"
 			aria-label="Search documentation"
 		>
-			<div class="flex items-center gap-3 border-b border-navy-600 px-4">
-				<Search size={18} class="shrink-0 text-slate-400" />
+			<div class="flex items-center gap-3 border-b border-ink-600 px-4">
+				<Search size={18} class="shrink-0 text-ink-200" />
 				<input
 					bind:this={input}
 					bind:value={query}
 					{onkeydown}
 					type="search"
 					placeholder="Search the docs…"
-					class="h-14 w-full bg-transparent text-white placeholder:text-slate-500 focus:outline-none"
+					class="h-14 w-full bg-transparent text-white placeholder:text-ink-300 focus:outline-none"
 					role="combobox"
 					aria-expanded="true"
 					aria-controls="search-results"
@@ -130,16 +130,16 @@
 					autocomplete="off"
 					spellcheck="false"
 				/>
-				<kbd class="rounded border border-navy-500 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">Esc</kbd>
+				<kbd class="rounded border border-ink-500 px-1.5 py-0.5 font-mono text-[10px] text-ink-200">Esc</kbd>
 			</div>
 
 			<div class="max-h-[55vh] overflow-y-auto p-2">
 				{#if loadError}
-					<p class="p-6 text-center text-sm text-slate-400">The search index could not be loaded.</p>
+					<p class="p-6 text-center text-sm text-ink-200">The search index could not be loaded.</p>
 				{:else if !index}
-					<p class="p-6 text-center text-sm text-slate-400">Loading…</p>
+					<p class="p-6 text-center text-sm text-ink-200">Loading…</p>
 				{:else if results.length === 0}
-					<p class="p-6 text-center text-sm text-slate-400">No results for “{query}”.</p>
+					<p class="p-6 text-center text-sm text-ink-200">No results for “{query}”.</p>
 				{:else}
 					<ul bind:this={list} id="search-results" role="listbox" aria-label="Results">
 						{#each results as entry, i (entry.href)}
@@ -149,23 +149,23 @@
 								role="option"
 								aria-selected={i === selected}
 								class="flex cursor-pointer gap-3 rounded-lg px-3 py-2.5 {i === selected
-									? 'bg-rust-500/15 text-white'
-									: 'text-slate-300'}"
+									? 'bg-brand-500/15 text-white'
+									: 'text-ink-100'}"
 								onmousemove={() => (selected = i)}
 								onclick={() => open(entry)}
 								onkeydown={() => {}}
 							>
-								<span class="mt-0.5 shrink-0 {i === selected ? 'text-rust-300' : 'text-slate-500'}">
+								<span class="mt-0.5 shrink-0 {i === selected ? 'text-brand-300' : 'text-ink-300'}">
 									{#if isHeading}<Hash size={16} />{:else}<FileText size={16} />{/if}
 								</span>
 								<span class="min-w-0 flex-1">
 									<span class="block truncate font-medium">{entry.title}</span>
-									<span class="block truncate text-xs text-slate-400">
+									<span class="block truncate text-xs text-ink-200">
 										{entry.section}{isHeading ? ` › ${entry.page}` : ''}{entry.text ? ` — ${snippet(entry)}` : ''}
 									</span>
 								</span>
 								{#if i === selected}
-									<CornerDownLeft size={14} class="mt-1 shrink-0 text-slate-400" />
+									<CornerDownLeft size={14} class="mt-1 shrink-0 text-ink-200" />
 								{/if}
 							</li>
 						{/each}
@@ -173,7 +173,7 @@
 				{/if}
 			</div>
 
-			<div class="flex gap-4 border-t border-navy-600 px-4 py-2 text-[11px] text-slate-500">
+			<div class="flex gap-4 border-t border-ink-600 px-4 py-2 text-[11px] text-ink-300">
 				<span><kbd class="font-mono">↑</kbd> <kbd class="font-mono">↓</kbd> to navigate</span>
 				<span><kbd class="font-mono">Enter</kbd> to open</span>
 				<span><kbd class="font-mono">Esc</kbd> to close</span>
