@@ -19,9 +19,6 @@ use process_runner::runner;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
-
 pub async fn start_application() -> anyhow::Result<()> {
     let shutdown_signal = shutdown_signal()?;
     let home = utils::pm3_safe_dir::pm3_home_dir_safe();

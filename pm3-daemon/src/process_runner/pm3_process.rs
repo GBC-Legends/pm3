@@ -2,12 +2,12 @@ use crate::logging::logging_service::LoggingService;
 use crate::metrics::metrics_service::MetricsLog;
 use crate::metrics::metrics_service::MetricsService;
 use crate::models::pm3_config::PmProcessConfig;
-use crate::utils::get_process_users::username_for_pid;
+use crate::utils::get_process_users::username_by_user_id;
 use crate::utils::pm3_safe_cfg_handler;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use sysinfo::{Pid, System};
+use sysinfo::{Pid, ProcessRefreshKind, System, UpdateKind};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
@@ -366,7 +366,14 @@ impl PmProcess {
 
         let pid = Pid::from_u32(pid_u32);
 
-        sys.refresh_process(pid);
+        // Refresh this one process, owner included; never rescan all of /proc.
+        sys.refresh_process_specifics(
+            pid,
+            ProcessRefreshKind::new()
+                .with_cpu()
+                .with_memory()
+                .with_user(UpdateKind::OnlyIfNotSet),
+        );
 
         let Some(p) = sys.process(pid) else {
             return Ok(PmProcessStatusInfo {
@@ -380,7 +387,7 @@ impl PmProcess {
             uptime: Some(p.run_time()),
             cpu_usage: Some(p.cpu_usage()),
             memory_usage: Some(p.memory()),
-            user: username_for_pid(&pid),
+            user: p.user_id().and_then(username_by_user_id),
             ..base
         })
     }
