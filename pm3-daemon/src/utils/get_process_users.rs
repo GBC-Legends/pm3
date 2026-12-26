@@ -1,7 +1,7 @@
 use std::sync::{OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use sysinfo::{Pid, ProcessRefreshKind, RefreshKind, System, Uid, UpdateKind, Users};
+use sysinfo::{Uid, Users};
 
 static USERS: OnceLock<RwLock<Users>> = OnceLock::new();
 static LAST_REFRESH_SEC: OnceLock<RwLock<u64>> = OnceLock::new();
@@ -52,18 +52,4 @@ pub fn username_by_user_id(uid: &Uid) -> Option<String> {
 
     let guard = users_lock().read().unwrap();
     guard.get_user_by_id(uid).map(|u| u.name().to_string())
-}
-
-pub fn username_for_pid(pid: &Pid) -> Option<String> {
-    maybe_refresh_users();
-
-    let mut sys = System::new();
-    let rk = RefreshKind::new()
-        .with_processes(ProcessRefreshKind::new().with_user(UpdateKind::OnlyIfNotSet));
-
-    sys.refresh_specifics(rk);
-
-    let p = sys.process(*pid)?;
-    let uid = p.user_id()?;
-    username_by_user_id(uid)
 }

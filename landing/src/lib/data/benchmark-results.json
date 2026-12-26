@@ -9,44 +9,44 @@
     "os": "Debian GNU/Linux 13 (trixie)"
   },
   "versions": {
-    "pm3": "0.1.0",
+    "pm3": "0.2.0",
     "pm2": "7.1.4",
     "node": "v22.21.1"
   },
   "coldStartMs": {
-    "pm3": 9,
-    "pm2": 229
+    "pm3": 8,
+    "pm2": 231
   },
   "idleDaemonKiB": {
-    "pm3": 17036,
-    "pm2": 64668
+    "pm3": 2284,
+    "pm2": 64524
   },
   "loadedDaemonKiB": {
-    "pm3": 25804,
-    "pm2": 69792
+    "pm3": 2888,
+    "pm2": 69964
   },
   "appsKiB": {
-    "pm3": 934612,
-    "pm2": 1185776
+    "pm3": 934428,
+    "pm2": 1185404
   },
   "startAppsMs": {
-    "pm3": 62,
-    "pm2": 1463
+    "pm3": 57,
+    "pm2": 1527
   },
   "daemonCpuPercent": {
     "pm3": 0.07,
-    "pm2": 0
+    "pm2": 0.0
   },
   "listMs": {
-    "pm3": 57.1,
-    "pm2": 70.4
+    "pm3": 1.0,
+    "pm2": 72.0
   },
   "pingMs": {
-    "pm3": 0.6,
-    "pm2": 63.8
+    "pm3": 0.4,
+    "pm2": 65.7
   },
   "installBytes": {
-    "pm3": 7032120,
+    "pm3": 3638104,
     "pm2": 9005231,
     "node": 123395824
   },

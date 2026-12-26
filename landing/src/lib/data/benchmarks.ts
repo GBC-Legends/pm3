@@ -3,7 +3,7 @@ import results from './benchmark-results.json';
 export const BENCH = results;
 
 /** The commit the pm3 binaries were built from. */
-export const BENCH_PM3_COMMIT = '3c4a513';
+export const BENCH_PM3_COMMIT = '0c0d1f4';
 
 export type Metric = {
 	id: string;
@@ -80,7 +80,7 @@ export const METRICS: Metric[] = [
 		pm3: BENCH.listMs.pm3,
 		pm2: BENCH.listMs.pm2,
 		better: 'lower',
-		what: 'Wall time of pm3 list and pm2 list, median of 30 runs. pm3 list waits about 55 ms for a fresh CPU sample.',
+		what: 'Wall time of pm3 list and pm2 list, median of 30 runs with hyperfine.',
 		format: fmtMs
 	},
 	{

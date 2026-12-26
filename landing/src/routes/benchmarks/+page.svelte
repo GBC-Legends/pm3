@@ -15,7 +15,7 @@
 	const setup = [
 		['Machine', `${BENCH.machine.cpu}, ${BENCH.machine.cores} threads, ${Math.round(BENCH.machine.memMiB / 1024)} GiB`],
 		['System', `${BENCH.machine.os} on WSL2, kernel ${BENCH.machine.kernel.split('-')[0]}`],
-		['pm3', `built from master at ${BENCH_PM3_COMMIT}, release profile`],
+		['pm3', `${BENCH.versions.pm3} built from ${BENCH_PM3_COMMIT}, static musl binaries, release profile`],
 		['pm2', `${BENCH.versions.pm2} on Node.js ${BENCH.versions.node}`],
 		['Workload', `${BENCH.apps} copies of a minimal Node.js HTTP server`],
 		['Runs', `${BENCH.runs} full runs, median shown; CLI timings are the median of 30 hyperfine runs each`],
@@ -69,16 +69,12 @@
 				of every process once a second to keep 24 hours of history; PM2 only measures when you ask.
 			</li>
 			<li class="note">
-				<strong class="text-white">pm3 list</strong> is only {Math.round((1 - METRICS[5].pm3 / METRICS[5].pm2) * 100)}%
-				faster. Its own work takes under a millisecond, but it waits for a fresh CPU sample before printing.
-			</li>
-			<li class="note">
 				<strong class="text-white">Starting apps</strong> is not like for like: <code>pm2 start</code> waits for the app to
 				report online, <code>pm3 start</code> returns as soon as the daemon has spawned it.
 			</li>
 			<li class="note">
-				<strong class="text-white">Features.</strong> PM2 has cluster mode and automatic restarts today. Restarts are
-				<a href="/roadmap/" class="link">merged for the next PM3 release</a>.
+				<strong class="text-white">Features.</strong> PM2 has cluster mode, watch mode and per-process environment
+				variables; PM3 has none of them yet. See the <a href="/roadmap/" class="link">roadmap</a>.
 			</li>
 			<li class="note">
 				<strong class="text-white">Environment.</strong> WSL2 is a virtual machine. Absolute numbers on a bare-metal server

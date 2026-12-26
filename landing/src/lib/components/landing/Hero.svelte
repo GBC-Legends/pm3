@@ -9,7 +9,7 @@
 
 	const [, loaded, , cold, ping] = METRICS;
 	const stats = [
-		{ value: loaded.pm3, decimals: 0, suffix: ' MiB', label: `daemon memory with ${BENCH.apps} apps`, vs: loaded.format(loaded.pm2) },
+		{ value: loaded.pm3, decimals: loaded.pm3 < 10 ? 1 : 0, suffix: ' MiB', label: `daemon memory with ${BENCH.apps} apps`, vs: loaded.format(loaded.pm2) },
 		{ value: ping.pm3, decimals: 1, suffix: ' ms', label: 'CLI round trip', vs: ping.format(ping.pm2) },
 		{ value: cold.pm3, decimals: 0, suffix: ' ms', label: 'daemon cold start', vs: cold.format(cold.pm2) },
 		{ value: 0, decimals: 0, suffix: '', label: 'runtimes to install', vs: 'Node.js' }

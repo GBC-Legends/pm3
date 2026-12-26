@@ -15,6 +15,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [profile.release]
+# Size over speed: smaller code means a smaller resident daemon, and the
+# daemon is IO-bound. Measured with no loss in log throughput.
+opt-level = "s"
 lto = "fat"
 codegen-units = 1
 panic = "abort"

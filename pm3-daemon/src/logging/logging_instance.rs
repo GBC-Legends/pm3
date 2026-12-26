@@ -21,7 +21,7 @@ impl LoggingInstance {
     pub fn new(
         idx: u64,
         stream: StreamKind,
-        tx: mpsc::UnboundedSender<LogMsg>,
+        tx: mpsc::Sender<LogMsg>,
         readers: &mut JoinSet<std::io::Result<()>>,
     ) -> std::io::Result<Self> {
         // Fails e.g. when the daemon runs out of file descriptors; that must be
@@ -38,7 +38,7 @@ impl LoggingInstance {
         reader: PipeReader,
         idx: u64,
         stream: StreamKind,
-        tx: mpsc::UnboundedSender<LogMsg>,
+        tx: mpsc::Sender<LogMsg>,
         readers: &mut JoinSet<std::io::Result<()>>,
     ) {
         readers.spawn_blocking(move || {
@@ -49,8 +49,11 @@ impl LoggingInstance {
                 match reader.read(&mut buf) {
                     Ok(0) => return Ok(()),
                     Ok(n) => {
+                        // Waits while the queue is full: the pipe then fills and
+                        // the application blocks on write instead of the daemon
+                        // buffering without limit.
                         if tx
-                            .send(LogMsg {
+                            .blocking_send(LogMsg {
                                 idx: idx,
                                 stream,
                                 bytes: buf[..n].to_vec(),
