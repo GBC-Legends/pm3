@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """End-to-end Linux process lifecycle checks against real CLI/daemon binaries:
-argument passing, SIGTERM-then-SIGKILL stops, automatic restarts, save/restore."""
+argument passing, SIGTERM-then-SIGKILL stops, automatic restarts, save/restore,
+and the limits of the CLI port."""
 import argparse
 import json
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -25,6 +27,10 @@ mode = sys.argv[1]
 runs = home/'runs'
 runs.write_text(str(int(runs.read_text() or 0) + 1) if runs.exists() else '1')
 (home/'argv.json').write_text(json.dumps(sys.argv[2:]))
+if mode == 'spam':
+    for i in range(15000):
+        print(f'line {i:06d} ' + 'x' * 88)
+    sys.stdout.flush()
 def term(*_):
     (home/'term').write_text('got SIGTERM')
     sys.exit(0)
@@ -170,6 +176,62 @@ class Lifecycle(unittest.TestCase):
         result = self.run_cli('start', sys.executable, '--name', 'probe', '--', str(self.app))
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('already exists', result.stdout+result.stderr)
+
+
+    def port(self):
+        text = (self.home/'.pm3/config.proc').read_text()
+        return int(next(l for l in text.splitlines() if l.startswith('port='))[5:])
+
+    def closed_by_daemon(self, sock, timeout=5):
+        sock.settimeout(timeout)
+        try:
+            return sock.recv(1) == b''
+        except ConnectionResetError:
+            return True
+        except socket.timeout:
+            return False
+
+    def test_oversized_request_is_dropped(self):
+        sock = socket.create_connection(('127.0.0.1', self.port()))
+        try:
+            sock.sendall(b'A' * (1024 * 1024 + 4096))
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        self.assertTrue(self.closed_by_daemon(sock))
+        sock.close()
+        self.cli('ping')
+
+    def test_connection_limit_and_request_timeout(self):
+        idle = [socket.create_connection(('127.0.0.1', self.port())) for _ in range(64)]
+        try:
+            time.sleep(.3)
+            extra = socket.create_connection(('127.0.0.1', self.port()))
+            self.assertTrue(self.closed_by_daemon(extra, timeout=3), 'connection over the limit was kept')
+            extra.close()
+            # Clients that never send a request are dropped after 10 s.
+            self.assertTrue(all(self.closed_by_daemon(s, timeout=15) for s in idle))
+        finally:
+            for s in idle:
+                s.close()
+        self.wait_for(lambda: self.run_cli('ping').returncode == 0)
+
+    def test_log_tail_is_capped(self):
+        self.start_app('spam')
+        log = self.home/'.pm3/processes/probe/stdout.log'
+        self.wait_for(lambda: log.exists() and log.read_text().count('\n') > 11000, timeout=30)
+        # A file, not a pipe: an unread pipe would stall the CLI.
+        with (self.home/'logs.out').open('w') as sink:
+            logs = subprocess.Popen([CLI, 'logs', 'probe', '--lines', '50000'], env=self.env,
+                                    cwd=self.home, stdout=sink, stderr=subprocess.STDOUT)
+            time.sleep(4)
+            logs.terminate()
+            logs.wait(timeout=10)
+        out = (self.home/'logs.out').read_text()
+        shown = [l for l in out.splitlines() if 'line 0' in l]
+        # The file may end in a partial line (buffered output is flushed in
+        # 64 KiB blocks), which counts as one of the 10 000.
+        self.assertIn(len(shown), (9999, 10000), out[-2000:])
+        self.cli('ping')
 
 
 if __name__ == '__main__':

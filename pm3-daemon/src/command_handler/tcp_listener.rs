@@ -3,23 +3,92 @@ use crate::daemon_config::DaemonConfig;
 use crate::metrics::metrics_service::MetricsService;
 use pm3_common::crypto::{decrypt_wire_line, encrypt_reply_to_token};
 use pm3_common::protocol::{
-    Command, MAX_CLOCK_SKEW_SECS, RequestError, decode_request, encode_reply, now_unix_secs,
+    Command, MAX_CLOCK_SKEW_SECS, MAX_LOG_LINES, MAX_REQUEST_BYTES, RequestError, decode_request,
+    encode_reply, now_unix_secs,
 };
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 
 /// AAD of the pre-v2 protocol; only used to tell old CLIs to upgrade.
 const LEGACY_AAD: &[u8] = b"pm3:tcp:v1";
 const REPLAY_CACHE_LIMIT: usize = 10_000;
+/// Connections served at once; more are closed straight away.
+const MAX_CONNECTIONS: usize = 64;
+/// A client must send its request this soon after connecting, or after its
+/// previous reply. The CLI sends one request per connection, immediately.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// A log reader that accepts nothing for this long is disconnected.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Log replies queued for one reader, at most 8 KiB each.
+const STREAM_QUEUE_LEN: usize = 16;
+const WARN_EVERY: Duration = Duration::from_secs(60);
 
 pub(crate) struct TcpCommandHandler {
     listener: TcpListener,
     tx: mpsc::Sender<RunnerCommand>,
     key: [u8; 32],
     replay: Arc<Mutex<ReplayCache>>,
+    slots: Arc<Semaphore>,
+    warn: Arc<Throttle>,
+}
+
+/// Prints at most one warning a minute and counts the rest, so a client
+/// hammering the port cannot flood the daemon's journal.
+#[derive(Default)]
+struct Throttle {
+    state: Mutex<(Option<Instant>, u64)>,
+}
+
+impl Throttle {
+    fn warn(&self, what: impl Display) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        match state.0 {
+            Some(last) if now.duration_since(last) < WARN_EVERY => state.1 += 1,
+            _ => {
+                if state.1 > 0 {
+                    eprintln!("[pm3] {what} ({} similar warnings suppressed)", state.1);
+                } else {
+                    eprintln!("[pm3] {what}");
+                }
+                *state = (Some(now), 0);
+            }
+        }
+    }
+}
+
+enum ReadLine {
+    Line,
+    Eof,
+    TooLong,
+}
+
+/// Reads one request line into `buf`, never buffering more than
+/// `MAX_REQUEST_BYTES` (plus its newline).
+async fn read_request_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<ReadLine> {
+    buf.clear();
+    let n = reader
+        .take(MAX_REQUEST_BYTES as u64 + 1)
+        .read_until(b'\n', buf)
+        .await?;
+    Ok(if n == 0 {
+        ReadLine::Eof
+    } else if buf.len() > MAX_REQUEST_BYTES && buf.last() != Some(&b'\n') {
+        ReadLine::TooLong
+    } else {
+        ReadLine::Line
+    })
 }
 
 /// Request ids seen within the freshness window. A captured request line
@@ -51,13 +120,18 @@ impl TcpCommandHandler {
         listener: std::net::TcpListener,
     ) -> anyhow::Result<Self> {
         let listener = TcpListener::from_std(listener)?;
-        println!("TcpCommandHandler is listening on 127.0.0.1:{}", config.port);
+        println!(
+            "TcpCommandHandler is listening on 127.0.0.1:{}",
+            config.port
+        );
 
         Ok(Self {
             listener,
             tx,
             key: config.key(),
             replay: Arc::new(Mutex::new(ReplayCache::default())),
+            slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+            warn: Arc::new(Throttle::default()),
         })
     }
 
@@ -65,16 +139,38 @@ impl TcpCommandHandler {
         loop {
             let (stream, addr) = self.listener.accept().await?;
 
+            let Ok(permit) = Arc::clone(&self.slots).try_acquire_owned() else {
+                self.warn.warn(format_args!(
+                    "refused connection from {addr}: {MAX_CONNECTIONS} connections already open"
+                ));
+                continue;
+            };
             let tx = self.tx.clone();
             let key = self.key;
             let replay = Arc::clone(&self.replay);
+            let warn = Arc::clone(&self.warn);
 
             tokio::spawn(async move {
-                if let Err(e) = Self::handle_client(stream, tx, key, replay).await {
-                    eprintln!("Client {addr} error: {e:?}");
+                let _permit = permit;
+                if let Err(e) = Self::handle_client(stream, tx, key, replay, &warn).await {
+                    warn.warn(format_args!("client {addr}: {e:#}"));
                 }
             });
         }
+    }
+
+    async fn reply(
+        write_half: &mut OwnedWriteHalf,
+        key: &[u8; 32],
+        body: &str,
+    ) -> anyhow::Result<()> {
+        tokio::time::timeout(
+            WRITE_TIMEOUT,
+            write_half.write_all(encode_reply(key, body).as_bytes()),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("client stopped reading"))??;
+        Ok(())
     }
 
     async fn handle_client(
@@ -82,34 +178,51 @@ impl TcpCommandHandler {
         tx: mpsc::Sender<RunnerCommand>,
         key: [u8; 32],
         replay: Arc<Mutex<ReplayCache>>,
+        warn: &Throttle,
     ) -> anyhow::Result<()> {
         let (read_half, mut write_half) = stream.into_split();
         let mut reader = BufReader::new(read_half);
 
-        let mut line = String::new();
+        let mut buf = Vec::new();
         loop {
-            line.clear();
-            let n = reader.read_line(&mut line).await?;
-            if n == 0 {
-                break;
+            let read =
+                tokio::time::timeout(REQUEST_TIMEOUT, read_request_line(&mut reader, &mut buf));
+            match read.await {
+                Err(_) | Ok(Ok(ReadLine::Eof)) => break,
+                Ok(Ok(ReadLine::TooLong)) => {
+                    warn.warn(format_args!(
+                        "dropped a client: request longer than {MAX_REQUEST_BYTES} bytes"
+                    ));
+                    break;
+                }
+                Ok(Ok(ReadLine::Line)) => {}
+                Ok(Err(e)) => return Err(e.into()),
             }
+            let Ok(line) = std::str::from_utf8(&buf) else {
+                warn.warn("dropped a client: request is not text");
+                break;
+            };
 
             let now = now_unix_secs();
-            let request = match decode_request(&key, &line, now) {
+            let request = match decode_request(&key, line, now) {
                 Ok(request) => request,
                 Err(RequestError::Decrypt(_)) => {
                     // Either not ours, or a pre-v2 CLI holding the right key.
-                    if decrypt_wire_line(&key, &line, LEGACY_AAD).is_ok() {
+                    if decrypt_wire_line(&key, line, LEGACY_AAD).is_ok() {
                         let msg = "ERR this pm3 CLI is older than the running daemon; update pm3 (the installer updates both)\n";
                         let token = encrypt_reply_to_token(&key, msg.as_bytes(), LEGACY_AAD);
-                        let _ = write_half.write_all(format!("ENC {token}\n").as_bytes()).await;
+                        let _ = write_half
+                            .write_all(format!("ENC {token}\n").as_bytes())
+                            .await;
+                    } else {
+                        warn.warn(
+                            "dropped a client: request does not decrypt with this daemon's key",
+                        );
                     }
                     break;
                 }
                 Err(e) => {
-                    write_half
-                        .write_all(encode_reply(&key, &format!("ERR {e}")).as_bytes())
-                        .await?;
+                    Self::reply(&mut write_half, &key, &format!("ERR {e}")).await?;
                     break;
                 }
             };
@@ -118,47 +231,33 @@ impl TcpCommandHandler {
                 .map(|mut cache| cache.insert(&request.id, now))
                 .unwrap_or(false);
             if !fresh {
-                write_half
-                    .write_all(encode_reply(&key, "ERR replayed request rejected").as_bytes())
-                    .await?;
+                Self::reply(&mut write_half, &key, "ERR replayed request rejected").await?;
                 break;
             }
 
             match Self::process_command(request.cmd, &tx).await {
                 Ok(CmdReply::One(msg)) => {
-                    write_half
-                        .write_all(encode_reply(&key, &format!("OK {msg}")).as_bytes())
-                        .await?;
+                    Self::reply(&mut write_half, &key, &format!("OK {msg}")).await?;
                 }
 
                 Ok(CmdReply::Stream(mut rx)) => {
-                    write_half
-                        .write_all(encode_reply(&key, "OK LOGS").as_bytes())
-                        .await?;
+                    Self::reply(&mut write_half, &key, "OK LOGS").await?;
 
                     while let Some(item) = rx.recv().await {
                         let body = match item {
                             Ok(s) => format!("LOG {s}"),
                             Err(e) => format!("ERR {e}"),
                         };
-                        if write_half
-                            .write_all(encode_reply(&key, &body).as_bytes())
-                            .await
-                            .is_err()
-                        {
-                            break;
+                        if Self::reply(&mut write_half, &key, &body).await.is_err() {
+                            return Ok(());
                         }
                     }
 
-                    let _ = write_half
-                        .write_all(encode_reply(&key, "OK EOF").as_bytes())
-                        .await;
+                    let _ = Self::reply(&mut write_half, &key, "OK EOF").await;
                 }
 
                 Err(e) => {
-                    write_half
-                        .write_all(encode_reply(&key, &format!("ERR {e:#}")).as_bytes())
-                        .await?;
+                    Self::reply(&mut write_half, &key, &format!("ERR {e:#}")).await?;
                 }
             }
         }
@@ -225,10 +324,10 @@ impl TcpCommandHandler {
             Command::Dump => Self::ask(tx, |reply| RunnerCommand::Dump { reply }).await,
             Command::Revive => Self::ask(tx, |reply| RunnerCommand::Revive { reply }).await,
             Command::Logs { targets, lines } => {
-                let (reply_tx, reply_rx) = mpsc::unbounded_channel();
+                let (reply_tx, reply_rx) = mpsc::channel(STREAM_QUEUE_LEN);
                 tx.send(RunnerCommand::Logs {
                     stream: reply_tx,
-                    lines,
+                    lines: lines.min(MAX_LOG_LINES),
                     programs: targets,
                 })
                 .await
@@ -251,7 +350,30 @@ impl TcpCommandHandler {
 
 #[cfg(test)]
 mod tests {
-    use super::ReplayCache;
+    use super::{MAX_REQUEST_BYTES, ReadLine, ReplayCache, read_request_line};
+
+    #[tokio::test]
+    async fn request_lines_are_capped() {
+        let mut buf = Vec::new();
+        let ok = format!("{}\n", "a".repeat(MAX_REQUEST_BYTES));
+        let mut r = ok.as_bytes();
+        assert!(matches!(
+            read_request_line(&mut r, &mut buf).await.unwrap(),
+            ReadLine::Line
+        ));
+        assert!(matches!(
+            read_request_line(&mut r, &mut buf).await.unwrap(),
+            ReadLine::Eof
+        ));
+
+        let long = "a".repeat(MAX_REQUEST_BYTES + 10);
+        let mut r = long.as_bytes();
+        assert!(matches!(
+            read_request_line(&mut r, &mut buf).await.unwrap(),
+            ReadLine::TooLong
+        ));
+        assert_eq!(buf.len(), MAX_REQUEST_BYTES + 1);
+    }
 
     #[test]
     fn replayed_ids_are_rejected_and_old_ones_expire() {

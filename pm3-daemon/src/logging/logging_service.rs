@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use tokio::fs::File;
 use tokio::fs::{self, OpenOptions};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Mutex as TokioMutex;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -30,6 +30,8 @@ const MAX_BUF_PER_PROC: usize = 64 * 1024;
 const FLUSH_SECS: u64 = 15;
 const BASE_BUF_CAP: usize = 4096;
 const CHUNK_SIZE: usize = 8192;
+/// `pm3 logs` looks back at most this far into a log file.
+const MAX_TAIL_BYTES: u64 = 16 * 1024 * 1024;
 
 type FileCache = HashMap<u64, (Option<tokio::fs::File>, Option<tokio::fs::File>)>;
 type BufCache = HashMap<u64, (Vec<u8>, Vec<u8>)>;
@@ -256,73 +258,99 @@ impl LoggingService {
         }
     }
 
-    async fn read_last_lines(path: &PathBuf, lines: usize) -> Vec<Vec<u8>> {
+    /// Where the last `lines` lines of a `size`-byte file start, looking back
+    /// at most `MAX_TAIL_BYTES`. Only newlines are counted, so memory stays at
+    /// one chunk however long the tail is.
+    async fn tail_start(file: &mut File, size: u64, lines: usize) -> std::io::Result<u64> {
+        let floor = size.saturating_sub(MAX_TAIL_BYTES);
+        let mut pos = size;
+        let mut newlines = 0usize;
+        let mut chunk = vec![0u8; CHUNK_SIZE];
+        while pos > floor {
+            let n = CHUNK_SIZE.min((pos - floor) as usize);
+            pos -= n as u64;
+            file.seek(std::io::SeekFrom::Start(pos)).await?;
+            file.read_exact(&mut chunk[..n]).await?;
+            for i in (0..n).rev() {
+                let at = pos + i as u64;
+                // A trailing newline ends the last line; it does not start one.
+                if chunk[i] == b'\n' && at + 1 != size {
+                    newlines += 1;
+                    if newlines == lines {
+                        return Ok(at + 1);
+                    }
+                }
+            }
+        }
+        Ok(floor)
+    }
+
+    /// Sends the last `lines` lines of one log file as `"<idx> <stream> <text>"`.
+    /// Lines longer than a chunk arrive in pieces, as live output does.
+    /// Returns false once the receiver is gone.
+    async fn send_file_tail(
+        idx: u64,
+        stream: &str,
+        path: &PathBuf,
+        lines: usize,
+        tx: &mpsc::Sender<anyhow::Result<LogChunk>>,
+    ) -> bool {
+        let Ok(mut file) = File::open(path).await else {
+            return true;
+        };
+        let Ok(size) = file.metadata().await.map(|m| m.len()) else {
+            return true;
+        };
+        if size == 0 {
+            return true;
+        }
+        let Ok(start) = Self::tail_start(&mut file, size, lines).await else {
+            return true;
+        };
+        if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+            return true;
+        }
+        // Stop at the size seen now: anything written later arrives live.
+        let mut reader = tokio::io::BufReader::new(file).take(size - start);
+        let mut line = Vec::with_capacity(BASE_BUF_CAP);
+        let mut skip_partial = start > 0 && start == size.saturating_sub(MAX_TAIL_BYTES);
+        loop {
+            line.clear();
+            match (&mut reader)
+                .take(CHUNK_SIZE as u64)
+                .read_until(b'\n', &mut line)
+                .await
+            {
+                Ok(0) | Err(_) => return true,
+                Ok(_) => {}
+            }
+            if skip_partial {
+                // The tail was cut by MAX_TAIL_BYTES mid-line.
+                skip_partial = !line.ends_with(b"\n");
+                continue;
+            }
+            let text = format!("{idx} {stream} {}", String::from_utf8_lossy(&line));
+            if tx.send(Ok(LogChunk::Line(text))).await.is_err() {
+                return false;
+            }
+        }
+    }
+
+    /// Sends the recent stdout, then stderr, of process `idx`. Runs in the
+    /// reader's own task, so a large tail never stalls log writing.
+    pub async fn send_tail(
+        idx: u64,
+        lines: usize,
+        tx: &mpsc::Sender<anyhow::Result<LogChunk>>,
+    ) -> bool {
         if lines == 0 {
-            return Vec::new();
+            return true;
         }
-
-        let mut file = match File::open(path).await {
-            Ok(f) => f,
-            Err(_) => return Vec::new(),
+        let Some((stdout_path, stderr_path)) = Self::ensure_paths(idx) else {
+            return true;
         };
-
-        let file_size = match file.metadata().await {
-            Ok(m) => m.len(),
-            Err(_) => return Vec::new(),
-        };
-
-        if file_size == 0 {
-            return Vec::new();
-        }
-
-        let mut pos = file_size;
-        let mut newline_count = 0usize;
-        let mut chunks: Vec<Vec<u8>> = Vec::new();
-
-        while pos > 0 && newline_count < lines + 1 {
-            let read_size = CHUNK_SIZE.min(pos as usize);
-            pos -= read_size as u64;
-
-            if file.seek(std::io::SeekFrom::Start(pos)).await.is_err() {
-                return Vec::new();
-            }
-
-            let mut chunk = vec![0u8; read_size];
-            if file.read_exact(&mut chunk).await.is_err() {
-                return Vec::new();
-            }
-
-            newline_count += chunk.iter().filter(|&&b| b == b'\n').count();
-            chunks.push(chunk);
-        }
-
-        chunks.reverse();
-
-        let total_len: usize = chunks.iter().map(|c| c.len()).sum();
-        let mut buf = Vec::with_capacity(total_len);
-        for chunk in chunks {
-            buf.extend_from_slice(&chunk);
-        }
-
-        let mut lines_vec = Vec::new();
-        let mut start = 0;
-
-        for (i, &b) in buf.iter().enumerate() {
-            if b == b'\n' {
-                lines_vec.push(buf[start..=i].to_vec());
-                start = i + 1;
-            }
-        }
-
-        if start < buf.len() {
-            lines_vec.push(buf[start..].to_vec());
-        }
-
-        if lines_vec.len() > lines {
-            lines_vec = lines_vec.split_off(lines_vec.len() - lines);
-        }
-
-        lines_vec
+        Self::send_file_tail(idx, "stdout", &stdout_path, lines, tx).await
+            && Self::send_file_tail(idx, "stderr", &stderr_path, lines, tx).await
     }
 
     pub async fn dispatch(
@@ -376,7 +404,7 @@ impl LoggingService {
                                 }
                             }
 
-                            let subs = LOGS_SUBSCRIPTIONS.get().expect("LoggingService::init() must be called before subscribing to logs").lock()
+                            let mut subs = LOGS_SUBSCRIPTIONS.get().expect("LoggingService::init() must be called before subscribing to logs").lock()
                                 .await;
 
                             // Format the line only when someone is following this process.
@@ -385,9 +413,9 @@ impl LoggingService {
                                     StreamKind::Stdout => "stdout",
                                     StreamKind::Stderr => "stderr",
                                 };
-                                let chunk = LogChunk::Line(format!("{} {} {}", msg.idx, stream, String::from_utf8_lossy(&msg.bytes)));
-                                for sub in subs.iter().filter(|sub| sub.programs.contains(&msg.idx)) {
-                                    let _ = sub.tx.send(chunk.clone());
+                                let line = format!("{} {} {}", msg.idx, stream, String::from_utf8_lossy(&msg.bytes));
+                                for sub in subs.iter_mut().filter(|sub| sub.programs.contains(&msg.idx)) {
+                                    sub.offer(msg.idx, &line);
                                 }
                             }
                         }
@@ -410,36 +438,10 @@ impl LoggingService {
                     };
 
                     match sub {
-                        LoggingSubscriptionAction::Subscribe { id, tx, programs, lines } => {
-                            println!("Subscription: id={}, programs={:?}, lines={}", id, programs, lines);
-                            let mut programs_with_ids = HashSet::with_capacity(programs.len());
-
-                            for program in &programs {
-                                let idx = match program.parse::<u64>() {
-                                    Ok(idx) => idx,
-                                    Err(_) => continue,
-                                };
-
-                                let Some((stdout_path, stderr_path)) = Self::ensure_paths(idx) else {
-                                    continue;
-                                };
-
-                                let mut out_lines = Self::read_last_lines(&stdout_path, lines as usize).await;
-                                let mut err_lines = Self::read_last_lines(&stderr_path, lines as usize).await;
-
-                                for line in out_lines.drain(..) {
-                                    let _ = tx.send(LogChunk::Line(format!("{} stdout {}", idx, String::from_utf8_lossy(&line))));
-                                }
-
-                                for line in err_lines.drain(..) {
-                                    let _ = tx.send(LogChunk::Line(format!("{} stderr {}", idx, String::from_utf8_lossy(&line))));
-                                }
-
-                                programs_with_ids.insert(idx);
-                            }
-
+                        LoggingSubscriptionAction::Subscribe { id, tx, programs } => {
+                            println!("Subscription: id={}, programs={:?}", id, programs);
                             LOGS_SUBSCRIPTIONS.get().expect("LoggingService::init() must be called before subscribing to logs").lock()
-                                .await.push(LoggingSubscription { id, tx: tx.clone(), programs: programs_with_ids });
+                                .await.push(LoggingSubscription { id, tx, programs, dropped: 0 });
                         }
                         LoggingSubscriptionAction::Unsubscribe { id } => {
                             println!("Unsubscribe: id={}", id);
@@ -564,5 +566,51 @@ impl LoggingService {
         let err = LoggingInstance::new(idx, StreamKind::Stderr, tx, &mut readers)?;
 
         Ok((out.into_stdio()?, err.into_stdio()?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn tail_of(content: &[u8], lines: usize) -> Vec<String> {
+        let path = std::env::temp_dir().join(format!(
+            "pm3-tail-{}-{}.log",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::write(&path, content).unwrap();
+        let (tx, mut rx) = mpsc::channel(1024);
+        assert!(LoggingService::send_file_tail(7, "stdout", &path, lines, &tx).await);
+        drop(tx);
+        let _ = std::fs::remove_file(&path);
+        let mut out = Vec::new();
+        while let Some(Ok(LogChunk::Line(l))) = rx.recv().await {
+            out.push(l);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn tail_sends_the_last_lines() {
+        assert_eq!(
+            tail_of(b"a\nb\nc\n", 2).await,
+            ["7 stdout b\n", "7 stdout c\n"]
+        );
+        assert_eq!(tail_of(b"a\nb\nc", 2).await, ["7 stdout b\n", "7 stdout c"]);
+        assert_eq!(
+            tail_of(b"a\nb\n", 10).await,
+            ["7 stdout a\n", "7 stdout b\n"]
+        );
+        assert!(tail_of(b"", 3).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn long_lines_come_in_chunks() {
+        let mut content = vec![b'x'; CHUNK_SIZE * 2 + 5];
+        content.push(b'\n');
+        let tail = tail_of(&content, 1).await;
+        assert_eq!(tail.len(), 3);
+        assert!(tail[2].ends_with("xxxxx\n"));
     }
 }

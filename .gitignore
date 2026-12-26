@@ -1,2 +1,4 @@
 target/
-Cargo.lock
+# Only the workspace lockfile is tracked; these are left from before the workspace.
+/pm3/Cargo.lock
+/pm3-daemon/Cargo.lock

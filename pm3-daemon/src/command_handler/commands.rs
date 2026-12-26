@@ -6,7 +6,7 @@ use crate::models::pm3_config::PmProcessConfig;
 
 pub enum CmdReply {
     One(String),
-    Stream(mpsc::UnboundedReceiver<anyhow::Result<LogChunk>>),
+    Stream(mpsc::Receiver<anyhow::Result<LogChunk>>),
 }
 
 #[derive(Debug)]
@@ -31,7 +31,7 @@ pub enum RunnerCommand {
     Logs {
         lines: u64,
         programs: Vec<String>,
-        stream: mpsc::UnboundedSender<anyhow::Result<LogChunk>>,
+        stream: mpsc::Sender<anyhow::Result<LogChunk>>,
     },
     Restart {
         programs: Vec<String>,

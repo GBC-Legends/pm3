@@ -3,6 +3,9 @@
 set -eu
 umask 022
 REPO=GBC-Legends/pm3
+# minisign public key that signs each release's SHA256SUMS. Empty until the
+# project's signing key is published; then signatures are required.
+MINISIGN_PUBKEY=
 PREFIX=/opt/pm3
 TARGET_USER=${SUDO_USER:-root}
 SOURCE=
@@ -154,6 +157,41 @@ if [ -f /etc/systemd/user/pm3.service ] && [ "$TARGET_EXISTS" -eq 0 ]; then
         fi
     fi
 fi
+# URL of a release asset with exactly this file name, from release.json.
+asset_url() {
+    name=$(printf '%s' "$1" | sed 's/\./\\./g')
+    sed -n "s/^[[:space:]]*\"browser_download_url\":[[:space:]]*\"\([^\"]*\/$name\)\".*/\1/p" "$TMP/release.json" | head -n 1
+}
+# Check a downloaded archive against the release's SHA256SUMS, and check that
+# file's minisign signature when a public key is pinned above.
+verify_archive() {
+    name=$1
+    file=$2
+    sums_url=$(asset_url SHA256SUMS)
+    if [ -z "$sums_url" ]; then
+        [ -z "$MINISIGN_PUBKEY" ] || fail "release $VERSION publishes no signed checksums"
+        info "Warning: release $VERSION publishes no checksums; the download cannot be verified."
+        return 0
+    fi
+    curl -fsSL "$sums_url" -o "$TMP/SHA256SUMS"
+    if [ -n "$MINISIGN_PUBKEY" ]; then
+        sig_url=$(asset_url SHA256SUMS.minisig)
+        [ -n "$sig_url" ] || fail "release $VERSION checksums are not signed"
+        if command -v minisign >/dev/null; then
+            curl -fsSL "$sig_url" -o "$TMP/SHA256SUMS.minisig"
+            minisign -Vqm "$TMP/SHA256SUMS" -x "$TMP/SHA256SUMS.minisig" -P "$MINISIGN_PUBKEY" ||
+                fail 'release checksums do not match the PM3 signing key'
+        else
+            info 'Warning: minisign is not installed; checking SHA-256 only. Install minisign to verify the release signature.'
+        fi
+    fi
+    expected=$(awk -v f="$name" '$2 == f || $2 == "*" f { print $1; exit }' "$TMP/SHA256SUMS")
+    [ -n "$expected" ] || fail "no checksum for $name in release $VERSION"
+    command -v sha256sum >/dev/null || fail 'missing command: sha256sum'
+    actual=$(sha256sum "$file" | cut -d ' ' -f 1)
+    [ "$actual" = "$expected" ] || fail "$name does not match its published SHA-256 checksum"
+    info "Verified $name (SHA-256)."
+}
 confirm "Install $UNIT as $TARGET_USER with state in $STATE (and update shared PM3 binaries)?"
 TMP=$(mktemp -d)
 if [ -n "$SOURCE" ]; then
@@ -171,6 +209,7 @@ else
     url=$(sed -n "s/^[[:space:]]*\"browser_download_url\":[[:space:]]*\"\([^\"]*pm3-linux-$ARCH.tar.gz\)\".*/\1/p" "$TMP/release.json" | head -n 1)
     [ -n "$VERSION" ] && [ -n "$url" ] || fail "no Linux $ARCH archive in this release"
     curl -fL "$url" -o "$TMP/bundle.tar.gz"
+    verify_archive "pm3-linux-$ARCH.tar.gz" "$TMP/bundle.tar.gz"
     mkdir "$TMP/bundle"
     tar -xzf "$TMP/bundle.tar.gz" --no-same-owner -C "$TMP/bundle"
 fi
@@ -235,6 +274,10 @@ fi
 as_user /bin/sh -c 'umask 077; mkdir -p "$HOME/.pm3"; chmod 700 "$HOME/.pm3"'
 # Quote systemd values (including literal % specifiers and whitespace in HOME).
 unit_home=$(printf '%s' "$TARGET_HOME" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/%%/g')
+# Applications under a regular account cannot gain privileges through setuid
+# binaries such as sudo. Root's applications keep full access.
+HARDENING=
+[ "$TARGET_UID" -eq 0 ] || HARDENING='NoNewPrivileges=yes'
 cat > "$TMP/new.service" <<UNIT_FILE
 # Managed by PM3 per-user installer
 [Unit]
@@ -254,6 +297,7 @@ RestartSec=3
 KillMode=mixed
 TimeoutStopSec=30
 UMask=0077
+$HARDENING
 
 [Install]
 WantedBy=multi-user.target
