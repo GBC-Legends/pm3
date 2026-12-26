@@ -1,11 +1,13 @@
 use crate::command_handler::commands::RunnerCommand;
 use crate::logging::LogChunk;
-use crate::logging::logging_subscription::LoggingSubscriptionAction;
+use crate::logging::logging_service::LoggingService;
+use crate::logging::logging_subscription::{LoggingSubscriptionAction, SUB_QUEUE_LEN};
 use crate::metrics::metrics_service::MetricsService;
 use crate::process_runner::idx;
 use crate::process_runner::pm3_process::PmProcess;
 use crate::utils::pm3_safe_dir;
 use anyhow::Result;
+use pm3_common::protocol::MAX_LOG_LINES;
 use rand::{Rng, distributions::Alphanumeric};
 use std::sync::Arc;
 use sysinfo::System;
@@ -71,7 +73,11 @@ impl ProcessRunner {
                 .parse::<u64>()
                 .ok()
                 .and_then(|id| self.processes.iter().find(|p| p.idx == id))
-                .or_else(|| self.processes.iter().find(|p| p.proc_name.as_ref() == target));
+                .or_else(|| {
+                    self.processes
+                        .iter()
+                        .find(|p| p.proc_name.as_ref() == target)
+                });
             match hit {
                 Some(p) if !found.iter().any(|f| f.idx == p.idx) => found.push(Arc::clone(p)),
                 Some(_) => {}
@@ -242,10 +248,12 @@ impl ProcessRunner {
                     }
                     // Stopped/exited: start the saved definition again.
                     existing.set_desired_active(true).await;
-                    let result = existing
-                        .awake()
-                        .await
-                        .map(|_| format!("Started existing process {} ({})", existing.proc_name, existing.idx));
+                    let result = existing.awake().await.map(|_| {
+                        format!(
+                            "Started existing process {} ({})",
+                            existing.proc_name, existing.idx
+                        )
+                    });
                     let _ = reply.send(result);
                     return Ok(());
                 }
@@ -326,70 +334,55 @@ impl ProcessRunner {
                 // Names and ids both work; no targets means every process.
                 let (procs, missing) = self.resolve(&programs);
                 if procs.is_empty() && !missing.is_empty() {
-                    let _ = stream.send(Err(anyhow::anyhow!(missing.join("; "))));
+                    let _ = stream.try_send(Err(anyhow::anyhow!(missing.join("; "))));
                     return Ok(());
                 }
-                let programs: Vec<String> = procs.iter().map(|p| p.idx.to_string()).collect();
+                let ids: Vec<u64> = procs.iter().map(|p| p.idx).collect();
                 let shared_sender = self.subs_sender.clone();
+                let lines = lines.min(MAX_LOG_LINES) as usize;
 
                 tokio::spawn(async move {
-                    let (tx, mut rx) = mpsc::unbounded_channel();
+                    // The tail first, then live output; read here so a large
+                    // tail never holds up the log writer.
+                    for idx in &ids {
+                        if !LoggingService::send_tail(*idx, lines, &stream).await {
+                            return;
+                        }
+                    }
 
+                    let (tx, mut rx) = mpsc::channel(SUB_QUEUE_LEN);
                     let sub_id = sub_id();
-
                     let subscription = LoggingSubscriptionAction::Subscribe {
                         id: sub_id.clone(),
                         tx,
-                        programs,
-                        lines,
+                        programs: ids.into_iter().collect(),
                     };
 
                     if shared_sender.send(subscription).await.is_err() {
-                        let _ = stream.send(Ok(LogChunk::Eof));
+                        let _ = stream.send(Ok(LogChunk::Eof)).await;
                         return;
                     }
 
                     let mut ping = interval(Duration::from_secs(15));
-
                     ping.tick().await;
 
                     loop {
-                        tokio::select! {
-                            _ = ping.tick() => {
-                                if stream.send(Ok(LogChunk::Ping)).is_err() {
-                                    let _ = shared_sender
-                                        .send(LoggingSubscriptionAction::Unsubscribe {
-                                            id: sub_id.clone(),
-                                        })
-                                        .await;
-                                    return;
-                                }
-                            }
-
-                            maybe_chunk = rx.recv() => {
-                                match maybe_chunk {
-                                    Some(LogChunk::Line(line)) => {
-                                        if stream.send(Ok(LogChunk::Line(line))).is_err() {
-                                            let _ = shared_sender
-                                                .send(LoggingSubscriptionAction::Unsubscribe {
-                                                    id: sub_id.clone(),
-                                                })
-                                                .await;
-                                            return;
-                                        }
-                                    }
-                                    Some(LogChunk::Eof) | None => {
-                                        let _ = shared_sender
-                                            .send(LoggingSubscriptionAction::Unsubscribe {
-                                                id: sub_id.clone(),
-                                            })
-                                            .await;
-                                        let _ = stream.send(Ok(LogChunk::Eof));
-                                        return;
-                                    },
-                                    Some(LogChunk::Ping) => {},
-                                }
-                            }
+                        let chunk = tokio::select! {
+                            _ = ping.tick() => LogChunk::Ping,
+                            maybe_chunk = rx.recv() => match maybe_chunk {
+                                Some(LogChunk::Ping) => continue,
+                                Some(chunk) => chunk,
+                                None => LogChunk::Eof,
+                            },
+                        };
+                        let eof = matches!(chunk, LogChunk::Eof);
+                        // Waiting here is fine: while this reader is slow, the
+                        // log writer drops its chunks rather than queueing them.
+                        if stream.send(Ok(chunk)).await.is_err() || eof {
+                            let _ = shared_sender
+                                .send(LoggingSubscriptionAction::Unsubscribe { id: sub_id })
+                                .await;
+                            return;
                         }
                     }
                 });

@@ -197,6 +197,33 @@ can retire the shared legacy user unit and old binaries.
 service. It preserves that user's `.pm3` and the shared binaries. It does not
 reenable the old user service.
 
+#### Verifying downloads and service limits
+
+Releases publish `SHA256SUMS` next to the archives. Before unpacking anything,
+the installer checks the downloaded archive against it. Once the project pins its
+minisign public key (`MINISIGN_PUBKEY` at the top of `install.sh`), releases must
+also carry `SHA256SUMS.minisig`; the installer verifies it when `minisign` is
+installed and otherwise reports that it checked SHA-256 only. Older releases
+without checksums install with a warning while no key is pinned.
+
+To check a release by hand:
+
+```sh
+sha256sum -c --ignore-missing SHA256SUMS
+minisign -Vm SHA256SUMS -P <public key>
+```
+
+To enable signing, generate a key once with `minisign -G -W` (no password),
+store the secret key file's contents as the repository secret
+`MINISIGN_SECRET_KEY`, and put the public key into `install.sh`.
+
+Services of regular accounts run with `NoNewPrivileges=yes`: their applications
+cannot gain privileges through setuid programs such as `sudo`. `pm3-root` keeps
+full access. The CLI port accepts at most 64 connections at a time, requests of
+up to 1 MiB that arrive within 10 seconds, and `pm3 logs` returns at most 10 000
+past lines per stream. A log reader that falls behind is told how many chunks it
+missed instead of growing the daemon's memory.
+
 #### Supported Linux systems and testing this branch
 
 The official installer requires Linux with a running systemd system manager and

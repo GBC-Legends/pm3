@@ -59,7 +59,7 @@ jobs:
           # Bundled SQLite is C code; compile it against musl too.
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
-        run: cargo build --release --target ${{ matrix.target }} -p pm3 -p pm3-daemon
+        run: cargo build --release --locked --target ${{ matrix.target }} -p pm3 -p pm3-daemon
 
       - name: Prepare binary artifact
         run: |
@@ -128,7 +128,11 @@ jobs:
   publish:
     needs: package
     if: startsWith(github.ref, 'refs/tags/')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    env:
+      # Unencrypted minisign secret key (minisign -G -W). Without it the
+      # release still gets SHA256SUMS, just unsigned.
+      MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
 
     steps:
       - name: Download final release archives only
@@ -137,6 +141,21 @@ jobs:
           pattern: "*-release"
           path: dist
           merge-multiple: true
+
+      # install.sh checks the archive against this file before unpacking it.
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum *.tar.gz | tee SHA256SUMS
+
+      - name: Sign checksums
+        if: env.MINISIGN_SECRET_KEY != ''
+        run: |
+          sudo apt-get update && sudo apt-get install -y minisign
+          umask 077
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$RUNNER_TEMP/minisign.key"
+          minisign -S -s "$RUNNER_TEMP/minisign.key" -m dist/SHA256SUMS -x dist/SHA256SUMS.minisig \
+            -t "pm3 ${GITHUB_REF_NAME}"
+          rm -f "$RUNNER_TEMP/minisign.key"
 
       - name: Show files to publish
         run: |

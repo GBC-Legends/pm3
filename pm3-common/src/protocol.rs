@@ -16,6 +16,10 @@ pub const AAD_REQUEST: &[u8] = b"pm3:v2:c2s";
 pub const AAD_REPLY: &[u8] = b"pm3:v2:s2c";
 /// Requests older (or further in the future) than this are rejected.
 pub const MAX_CLOCK_SKEW_SECS: u64 = 30;
+/// Longest request line the daemon reads; a `start` config is far smaller.
+pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+/// Most past lines `logs` sends per stream; larger requests are capped.
+pub const MAX_LOG_LINES: u64 = 10_000;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Request {
@@ -115,7 +119,10 @@ pub fn decode_request(key: &[u8; 32], line: &str, now: u64) -> Result<Request, R
 
 /// Encrypts one reply line body (e.g. `OK pong`) into a wire line.
 pub fn encode_reply(key: &[u8; 32], body: &str) -> String {
-    format!("ENC {}\n", encrypt_reply_to_token(key, body.as_bytes(), AAD_REPLY))
+    format!(
+        "ENC {}\n",
+        encrypt_reply_to_token(key, body.as_bytes(), AAD_REPLY)
+    )
 }
 
 /// Decrypts one reply wire line into its body.
@@ -131,7 +138,9 @@ mod tests {
 
     #[test]
     fn request_roundtrip() {
-        let req = Request::new(Command::Stop { targets: vec!["api".into(), "2".into()] });
+        let req = Request::new(Command::Stop {
+            targets: vec!["api".into(), "2".into()],
+        });
         let line = req.to_wire_line(&KEY);
         let back = decode_request(&KEY, &line, req.ts).unwrap();
         assert_eq!(back, req);
@@ -142,15 +151,24 @@ mod tests {
     fn stale_and_future_requests_are_rejected() {
         let req = Request::new(Command::Ping);
         let line = req.to_wire_line(&KEY);
-        assert!(matches!(decode_request(&KEY, &line, req.ts + 31), Err(RequestError::Stale)));
-        assert!(matches!(decode_request(&KEY, &line, req.ts - 31), Err(RequestError::Stale)));
+        assert!(matches!(
+            decode_request(&KEY, &line, req.ts + 31),
+            Err(RequestError::Stale)
+        ));
+        assert!(matches!(
+            decode_request(&KEY, &line, req.ts - 31),
+            Err(RequestError::Stale)
+        ));
         assert!(decode_request(&KEY, &line, req.ts + 30).is_ok());
     }
 
     #[test]
     fn a_reply_cannot_be_replayed_as_a_request() {
         let reply = encode_reply(&KEY, r#"{"v":2,"id":"x","ts":0,"cmd":{"type":"ping"}}"#);
-        assert!(matches!(decode_request(&KEY, &reply, 0), Err(RequestError::Decrypt(_))));
+        assert!(matches!(
+            decode_request(&KEY, &reply, 0),
+            Err(RequestError::Decrypt(_))
+        ));
     }
 
     #[test]
