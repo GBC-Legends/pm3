@@ -50,6 +50,11 @@ pub enum LoggingSubscriptionAction {
         programs: Vec<String>,
         oneshot_tx: oneshot::Sender<anyhow::Result<String>>,
     },
+    /// The process was deleted: write out its buffered output, then drop its
+    /// bookkeeping. Readers following only this process get EOF.
+    Forget {
+        idx: u64,
+    },
 }
 
 #[cfg(test)]

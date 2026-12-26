@@ -124,21 +124,40 @@ process is terminated immediately.
 `pm3 save` writes one JSON file per process to `~/.pm3/configs/NAME.json` (the
 previous set is kept in `~/.pm3/configs.old`). It stores the state you asked for:
 a process that crashed is still saved as active. Arguments are stored as a list,
-so spaces inside one argument are preserved. Restart and stop settings can be
+so spaces inside one argument are preserved. A process keeps its id across
+`pm3 save`, `pm3 revive` and daemon restarts. Restart and stop settings can be
 edited there, followed by `pm3 revive`:
 
 ```json
 {
+  "id": 3,
   "proc_name": "api",
   "exec_dir": "/srv/api",
   "exec_name": "/usr/bin/node",
   "exec_args": ["server.js", "--motd", "hello world"],
+  "env": { "PORT": "3000" },
   "active": true,
   "max_log_size": 10,
   "restart": { "autorestart": true, "max_restarts": 15, "min_uptime_ms": 1000 },
   "kill_timeout_ms": 5000
 }
 ```
+
+`pm3 start` takes `--env KEY=VALUE` (repeatable) and `--cwd DIR` for the
+process; its variables apply on top of the defaults from `pm3.env`.
+`pm3 describe NAME` shows the status, last exit code, command line, working
+directory, the names of its variables (not their values) and its log files.
+`pm3 delete` also drops the process's metrics history and ends `pm3 logs`
+sessions that follow only that process; its log files stay on disk.
+
+### Logs
+
+Each process writes to `~/.pm3/processes/NAME/stdout.log` and `stderr.log`. A
+file that would grow past `max_log_size` MiB (10 by default, `pm3 start
+--max-size N` to change) is rotated: it becomes `stdout.1.log.gz`, older archives
+move up to `stdout.5.log.gz`, and the oldest is deleted. Read archives with
+`zless`. `pm3 logs` shows past lines from the current file, then follows live
+output line by line.
 
 Files saved by older versions (`NAME.proc`) are still read and are converted to
 JSON by the next `pm3 save`. A file that cannot be read is skipped with a message

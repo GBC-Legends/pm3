@@ -321,6 +321,9 @@ impl TcpCommandHandler {
             Command::ListPrograms => {
                 Self::ask(tx, |reply| RunnerCommand::ListPrograms { reply }).await
             }
+            Command::Describe { target } => {
+                Self::ask(tx, |reply| RunnerCommand::Describe { target, reply }).await
+            }
             Command::Dump => Self::ask(tx, |reply| RunnerCommand::Dump { reply }).await,
             Command::Revive => Self::ask(tx, |reply| RunnerCommand::Revive { reply }).await,
             Command::Logs { targets, lines } => {

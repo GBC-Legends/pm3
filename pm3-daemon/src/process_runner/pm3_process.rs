@@ -6,7 +6,7 @@ use crate::utils::get_process_users::username_by_user_id;
 use crate::utils::pm3_safe_cfg_handler;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sysinfo::{Pid, ProcessRefreshKind, System, UpdateKind};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
@@ -33,6 +33,10 @@ struct PmProcessInner {
     #[cfg(unix)]
     process_group: Option<u32>,
     started_at: Option<Instant>,
+    /// Wall-clock start time (Unix seconds) of the current run.
+    started_unix: Option<u64>,
+    /// Exit code of the previous run, kept while the process runs again.
+    last_exit: Option<i32>,
     /// Automatic restarts since the process was added or last started by hand.
     restarts: u32,
     /// Consecutive exits that happened before `min_uptime`.
@@ -71,6 +75,8 @@ pub struct PmProcessStatusInfo {
     memory_usage: Option<u64>,
     user: Option<String>,
     restarts: u32,
+    started_at: Option<u64>,
+    last_exit: Option<i32>,
 }
 
 impl PmProcessStatusInfo {
@@ -118,23 +124,12 @@ impl PmProcessStatusInfo {
         push_kv(&mut s, "id", &self.id.to_string());
         push_kv(&mut s, "name", &self.name);
 
-        let mut exit_code: Option<i32> = None;
-        let status = match self.status {
-            PmProcessStatus::Running | PmProcessStatus::Initializing => "running",
-            PmProcessStatus::Restarting => "restarting",
-            PmProcessStatus::Exited(code) | PmProcessStatus::Finished(code) => {
-                exit_code = Some(code);
-                "exited"
-            }
-            PmProcessStatus::Errored(code) => {
-                exit_code = Some(code);
-                "errored"
-            }
-            _ => "stopped",
-        };
+        let (status, exit_code) = self.status.label();
         push_kv(&mut s, "status", status);
         push_opt(&mut s, "exit_code", exit_code);
         push_kv(&mut s, "restarts", &self.restarts.to_string());
+        push_opt(&mut s, "last_exit", self.last_exit);
+        push_opt(&mut s, "started_at", self.started_at);
 
         push_opt(&mut s, "pid", self.pid);
         push_opt(&mut s, "uptime", self.uptime);
@@ -153,7 +148,41 @@ impl PmProcessStatusInfo {
     }
 }
 
+impl PmProcessStatusInfo {
+    /// The fields of `to_qs_line` as JSON (for `describe`).
+    pub fn to_json(&self) -> serde_json::Value {
+        let (status, exit_code) = self.status.label();
+        serde_json::json!({
+            "id": self.id,
+            "name": self.name,
+            "status": status,
+            "exit_code": exit_code,
+            "restarts": self.restarts,
+            "last_exit": self.last_exit,
+            "started_at": self.started_at,
+            "pid": self.pid,
+            "uptime": self.uptime,
+            "cpu": self.cpu_usage,
+            "mem": self.memory_usage,
+            "user": self.user,
+        })
+    }
+}
+
 impl PmProcessStatus {
+    /// Status as the CLI shows it, with the exit code of a process that is not restarted.
+    pub fn label(&self) -> (&'static str, Option<i32>) {
+        match *self {
+            PmProcessStatus::Running | PmProcessStatus::Initializing => ("running", None),
+            PmProcessStatus::Restarting => ("restarting", None),
+            PmProcessStatus::Exited(code) | PmProcessStatus::Finished(code) => {
+                ("exited", Some(code))
+            }
+            PmProcessStatus::Errored(code) => ("errored", Some(code)),
+            _ => ("stopped", None),
+        }
+    }
+
     /// Whether the process is (or should shortly be) running.
     pub fn is_active(&self) -> bool {
         matches!(
@@ -178,6 +207,8 @@ impl PmProcessInner {
     fn on_exit(&mut self, code: i32, uptime: Option<Duration>, name: &str) {
         self.handle = None;
         self.started_at = None;
+        self.started_unix = None;
+        self.last_exit = Some(code);
         let policy = &self.config.restart;
         if !(self.config.active && policy.autorestart) {
             self.process_status = if code == 0 {
@@ -207,7 +238,8 @@ impl PmProcessInner {
 }
 
 impl PmProcess {
-    pub fn new(cfg: PmProcessConfig, idx: u64) -> Self {
+    pub fn new(mut cfg: PmProcessConfig, idx: u64) -> Self {
+        cfg.id = Some(idx);
         let starting_status = match cfg.active {
             true => PmProcessStatus::NotStarted,
             false => PmProcessStatus::Disabled,
@@ -225,6 +257,8 @@ impl PmProcess {
                 #[cfg(unix)]
                 process_group: None,
                 started_at: None,
+                started_unix: None,
+                last_exit: None,
                 restarts: 0,
                 fast_exits: 0,
                 restart_at: None,
@@ -259,6 +293,7 @@ impl PmProcess {
         let mut command = Command::new(&filename_abs);
         command
             .envs(crate::daemon_config::process_environment())
+            .envs(&cfg.env)
             .current_dir(&cfg.exec_dir)
             .args(&cfg.exec_args)
             .env("PYTHONUNBUFFERED", "1")
@@ -278,6 +313,7 @@ impl PmProcess {
         }
         guard.handle = Some(child);
         guard.started_at = Some(Instant::now());
+        guard.started_unix = Some(unix_now());
         guard.restart_at = None;
         guard.process_status = PmProcessStatus::Running;
         Ok(())
@@ -326,6 +362,7 @@ impl PmProcess {
         match result {
             Ok(()) => {
                 guard.started_at = None;
+                guard.started_unix = None;
                 guard.process_status = PmProcessStatus::Stopped;
                 Ok(true)
             }
@@ -357,6 +394,8 @@ impl PmProcess {
             name: self.proc_name.to_string(),
             status: process_guard.process_status.clone(),
             restarts: process_guard.restarts,
+            started_at: process_guard.started_unix,
+            last_exit: process_guard.last_exit,
             ..Default::default()
         };
 
@@ -477,6 +516,10 @@ impl PmProcess {
         pm3_safe_cfg_handler::save_config(&config, dir)
     }
 
+    pub async fn config(&self) -> PmProcessConfig {
+        self.inner.lock().await.config.clone()
+    }
+
     pub async fn is_active(&self) -> bool {
         self.inner.lock().await.process_status.is_active()
     }
@@ -488,6 +531,13 @@ impl PmProcess {
     pub async fn not_initialized(&self) {
         self.set_status(PmProcessStatus::InitializingFailed).await;
     }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 async fn terminate_child(
@@ -566,6 +616,8 @@ mod tests {
             #[cfg(unix)]
             process_group: None,
             started_at: None,
+            started_unix: None,
+            last_exit: None,
             restarts: 0,
             fast_exits: 0,
             restart_at: None,
@@ -590,7 +642,11 @@ mod tests {
         }
         p.on_exit(1, Some(Duration::from_millis(10)), "t");
         assert_eq!(p.process_status, PmProcessStatus::Errored(1));
-        assert!(p.config.active, "a crash must not change the saved desired state");
+        assert_eq!(p.last_exit, Some(1));
+        assert!(
+            p.config.active,
+            "a crash must not change the saved desired state"
+        );
     }
 
     #[tokio::test]

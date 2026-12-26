@@ -49,6 +49,8 @@ enum DbMsg {
     Batch(Vec<MetricsRow>),
     SyncNewProcess((u64, String)),
     SyncProcesses(Vec<ProcessSeed>),
+    /// A deleted process: drop its row and, by cascade, its samples.
+    Forget(u64),
     Shutdown,
     CleanDb,
 }
@@ -100,7 +102,9 @@ impl MetricsService {
             .map_err(|e| anyhow::anyhow!("failed to send SyncProcesses to db worker: {}", e))
     }
 
-    pub async fn sync_processes(processes: Vec<(u64, String)>) -> anyhow::Result<(), anyhow::Error> {
+    pub async fn sync_processes(
+        processes: Vec<(u64, String)>,
+    ) -> anyhow::Result<(), anyhow::Error> {
         let db_tx = GLOBAL_DB_TX
             .get()
             .expect("MetricsService::init() not called");
@@ -114,6 +118,16 @@ impl MetricsService {
             .send(DbMsg::SyncProcesses(seeded))
             .await
             .map_err(|e| anyhow::anyhow!("failed to send SyncProcesses to db worker: {}", e))
+    }
+
+    pub async fn forget(external_id: u64) -> anyhow::Result<()> {
+        let db_tx = GLOBAL_DB_TX
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("metrics service not initialized"))?;
+        db_tx
+            .send(DbMsg::Forget(external_id))
+            .await
+            .map_err(|e| anyhow::anyhow!("failed to send Forget to db worker: {}", e))
     }
 
     /// Samples for one process (by runner id) with `ts >= since`, oldest first.
@@ -469,6 +483,16 @@ fn spawn_db_worker(db_path: &PathBuf, initial_processes: Vec<ProcessSeed>) -> mp
                                 HashMap::new()
                             }
                         };
+                    }
+
+                    DbMsg::Forget(external_id) => {
+                        proc_cache.remove(&external_id);
+                        if let Err(e) = conn.execute(
+                            "DELETE FROM processes WHERE external_id = ?1",
+                            params![external_id as i64],
+                        ) {
+                            eprintln!("metrics sqlite forget error external_id={external_id}: {e}");
+                        }
                     }
 
                     DbMsg::CleanDb => match clean_db(&mut conn) {

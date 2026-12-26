@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end Linux shutdown checks against real CLI/daemon binaries."""
 import argparse
+import gzip
 import os
 from pathlib import Path
 import signal
@@ -97,9 +98,15 @@ class Shutdown(unittest.TestCase):
         return time.monotonic()-started
 
     def log(self, stream):
+        """Everything the process wrote to one stream, oldest first: gzip
+        archives (5 is the oldest), files rotated but not yet compressed when
+        the daemon exited, then the current file."""
         folder = self.home/'.pm3/processes/probe'
-        return b''.join(p.read_bytes() for p in
-                        [folder/(stream+'.old.log'), folder/(stream+'.log')] if p.exists())
+        archives = [folder/f'{stream}.{n}.log.gz' for n in range(5, 0, -1)]
+        data = b''.join(gzip.decompress(p.read_bytes()) for p in archives if p.exists())
+        pending = sorted(folder.glob(stream+'.*.rotating'))
+        current = folder/(stream+'.log')
+        return data + b''.join(p.read_bytes() for p in [*pending, current] if p.exists())
 
     def assert_logs(self, count, mode, tail=True):
         for stream, label, char in [('stdout', 'OUT', 'x'), ('stderr', 'ERR', 'y')]:

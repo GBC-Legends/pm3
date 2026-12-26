@@ -4,6 +4,11 @@
 //! [`Request`] encrypted with [`AAD_REQUEST`]. Replies are lines encrypted with
 //! [`AAD_REPLY`] (plain-text bodies: `OK ...`, `ERR ...`, `LOG ...`). Separate
 //! AADs mean a captured reply can never be replayed as a request.
+//!
+//! Log lines are `LOG <id> <stream>[@<unix_ms>] <text>`: live output carries
+//! the time the daemon read it and holds only whole lines (a line that stays
+//! unfinished is sent after a short pause, a very long one in pieces); past
+//! lines from the log files have no time. See [`parse_log_line`].
 
 use crate::config::ProcessConfig;
 use crate::crypto::{DecryptError, decrypt_wire_line, encrypt_reply_to_token};
@@ -35,17 +40,69 @@ pub struct Request {
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum Command {
     Ping,
-    Start { config: ProcessConfig },
-    Stop { targets: Vec<String> },
-    Restart { targets: Vec<String> },
-    Delete { targets: Vec<String> },
-    Flush { targets: Vec<String> },
+    Start {
+        config: ProcessConfig,
+    },
+    Stop {
+        targets: Vec<String>,
+    },
+    Restart {
+        targets: Vec<String>,
+    },
+    Delete {
+        targets: Vec<String>,
+    },
+    Flush {
+        targets: Vec<String>,
+    },
     List,
     ListPrograms,
-    Logs { targets: Vec<String>, lines: u64 },
-    Metrics { id: u64, since: i64 },
+    Logs {
+        targets: Vec<String>,
+        lines: u64,
+    },
+    Metrics {
+        id: u64,
+        since: i64,
+    },
+    /// One process in detail: `OK <json>` (see the daemon's `describe`).
+    Describe {
+        target: String,
+    },
     Dump,
     Revive,
+}
+
+/// One `LOG` message body (after `LOG `), parsed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LogLine<'a> {
+    pub id: u64,
+    pub stderr: bool,
+    /// Unix milliseconds when the daemon read live output; `None` for past lines.
+    pub ts_ms: Option<u64>,
+    /// One or more lines, usually ending with `\n`.
+    pub text: &'a str,
+}
+
+pub fn parse_log_line(body: &str) -> Option<LogLine<'_>> {
+    let mut parts = body.splitn(3, ' ');
+    let id = parts.next()?.parse().ok()?;
+    let stream = parts.next()?;
+    let (stream, ts_ms) = match stream.split_once('@') {
+        Some((s, ts)) => (s, ts.parse().ok()),
+        None => (stream, None),
+    };
+    let stderr = match stream {
+        "stdout" => false,
+        "stderr" => true,
+        _ => return None,
+    };
+    Some(LogLine {
+        id,
+        stderr,
+        ts_ms,
+        text: parts.next().unwrap_or(""),
+    })
 }
 
 pub fn now_unix_secs() -> u64 {
@@ -169,6 +226,23 @@ mod tests {
             decode_request(&KEY, &reply, 0),
             Err(RequestError::Decrypt(_))
         ));
+    }
+
+    #[test]
+    fn log_lines_parse_with_and_without_time() {
+        let l = parse_log_line("3 stderr@1700000000123 boom\nnext\n").unwrap();
+        assert_eq!(
+            (l.id, l.stderr, l.ts_ms),
+            (3, true, Some(1_700_000_000_123))
+        );
+        assert_eq!(l.text, "boom\nnext\n");
+        let l = parse_log_line("12 stdout hello world\n").unwrap();
+        assert_eq!(
+            (l.id, l.stderr, l.ts_ms, l.text),
+            (12, false, None, "hello world\n")
+        );
+        assert!(parse_log_line("x stdout a").is_none());
+        assert!(parse_log_line("1 other a").is_none());
     }
 
     #[test]

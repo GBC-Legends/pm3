@@ -9,4 +9,9 @@ mod idx {
     pub fn alloc_id() -> u64 {
         NEXT_ID.fetch_add(1, Ordering::Relaxed)
     }
+
+    /// Makes sure `alloc_id` never hands out `id` (kept from a saved config).
+    pub fn reserve(id: u64) {
+        NEXT_ID.fetch_max(id.saturating_add(1), Ordering::Relaxed);
+    }
 }

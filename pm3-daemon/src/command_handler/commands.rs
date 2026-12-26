@@ -45,6 +45,10 @@ pub enum RunnerCommand {
         programs: Vec<String>,
         reply: oneshot::Sender<anyhow::Result<String>>,
     },
+    Describe {
+        target: String,
+        reply: oneshot::Sender<anyhow::Result<String>>,
+    },
     Dump {
         reply: oneshot::Sender<anyhow::Result<String>>,
     },

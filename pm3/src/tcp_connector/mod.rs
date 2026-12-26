@@ -1,4 +1,5 @@
 pub mod delete;
+pub mod describe;
 pub mod dump;
 pub mod flush;
 pub mod logs;

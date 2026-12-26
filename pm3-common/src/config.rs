@@ -2,16 +2,25 @@
 //! daemon (`configs/<name>.json`).
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_KILL_TIMEOUT_MS: u64 = 5_000;
 pub const DEFAULT_MAX_RESTARTS: u32 = 15;
 pub const DEFAULT_MIN_UPTIME_MS: u64 = 1_000;
 pub const MAX_PROC_NAME_LEN: usize = 128;
+/// Log files rotate at this size unless `max_log_size` says otherwise.
+pub const DEFAULT_MAX_LOG_SIZE_MB: u64 = 10;
+/// Compressed archives kept per log file (`stdout.1.log.gz` ... `stdout.5.log.gz`).
+pub const LOG_ARCHIVES: u32 = 5;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProcessConfig {
+    /// Id assigned by the daemon and kept across `save`/`revive` and daemon
+    /// restarts. Ignored in `start` requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
     pub proc_name: String,
     /// Working directory the application is started in.
     pub exec_dir: PathBuf,
@@ -20,10 +29,14 @@ pub struct ProcessConfig {
     /// Arguments, passed verbatim: spaces and empty strings are preserved.
     #[serde(default)]
     pub exec_args: Vec<String>,
+    /// Extra environment variables, applied over the daemon's `pm3.env`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
     /// Desired state. Only `start`/`stop` change it; a crash does not.
     #[serde(default = "default_true")]
     pub active: bool,
-    /// Rotate each log file at this many MiB (at least 1). `None`: no rotation.
+    /// Rotate each log file at this many MiB (at least 1).
+    /// `None`: [`DEFAULT_MAX_LOG_SIZE_MB`].
     #[serde(default)]
     pub max_log_size: Option<u64>,
     #[serde(default)]
@@ -71,12 +84,19 @@ fn default_min_uptime() -> u64 {
 }
 
 impl ProcessConfig {
-    pub fn new(proc_name: String, exec_dir: PathBuf, exec_name: PathBuf, exec_args: Vec<String>) -> Self {
+    pub fn new(
+        proc_name: String,
+        exec_dir: PathBuf,
+        exec_name: PathBuf,
+        exec_args: Vec<String>,
+    ) -> Self {
         Self {
+            id: None,
             proc_name,
             exec_dir,
             exec_name,
             exec_args,
+            env: BTreeMap::new(),
             active: true,
             max_log_size: None,
             restart: RestartPolicy::default(),
@@ -92,8 +112,44 @@ impl ProcessConfig {
         if self.max_log_size == Some(0) {
             return Err("max_size must be at least 1 MiB".into());
         }
+        for (key, value) in &self.env {
+            validate_env(key, value)?;
+        }
         Ok(())
     }
+
+    /// Size in bytes at which each log file is rotated.
+    pub fn max_log_bytes(&self) -> u64 {
+        max_log_bytes(self.max_log_size)
+    }
+}
+
+/// Rotation size in bytes for a `max_log_size` setting (MiB, `None`: default).
+pub fn max_log_bytes(max_log_size: Option<u64>) -> u64 {
+    max_log_size
+        .filter(|mb| *mb > 0)
+        .unwrap_or(DEFAULT_MAX_LOG_SIZE_MB)
+        .saturating_mul(1024 * 1024)
+}
+
+/// Variable names must be non-empty and free of `=` and NUL; values free of NUL.
+pub fn validate_env(key: &str, value: &str) -> Result<(), String> {
+    if key.is_empty() || key.contains('=') || key.contains('\0') {
+        return Err(format!("invalid environment variable name '{key}'"));
+    }
+    if value.contains('\0') {
+        return Err(format!("environment variable {key} contains a NUL byte"));
+    }
+    Ok(())
+}
+
+/// Parses `KEY=VALUE` (as given to `--env`).
+pub fn parse_env_pair(pair: &str) -> Result<(String, String), String> {
+    let (key, value) = pair
+        .split_once('=')
+        .ok_or_else(|| format!("'{pair}' is not KEY=VALUE"))?;
+    validate_env(key, value)?;
+    Ok((key.to_string(), value.to_string()))
 }
 
 /// Names become file and directory names: `[A-Za-z0-9._-]`, not `.`/`..`.
@@ -102,7 +158,9 @@ pub fn validate_proc_name(name: &str) -> Result<(), String> {
         return Err("process name is empty".into());
     }
     if name.len() > MAX_PROC_NAME_LEN {
-        return Err(format!("process name is longer than {MAX_PROC_NAME_LEN} characters"));
+        return Err(format!(
+            "process name is longer than {MAX_PROC_NAME_LEN} characters"
+        ));
     }
     if name == "." || name == ".." {
         return Err(format!("'{name}' is not a valid process name"));
@@ -122,7 +180,10 @@ fn absolute(field: &str, p: &Path) -> Result<(), String> {
     if p.is_absolute() {
         Ok(())
     } else {
-        Err(format!("{field} must be an absolute path: '{}'", p.display()))
+        Err(format!(
+            "{field} must be an absolute path: '{}'",
+            p.display()
+        ))
     }
 }
 
@@ -131,7 +192,11 @@ mod tests {
     use super::*;
 
     fn abs(p: &str) -> PathBuf {
-        if cfg!(windows) { PathBuf::from(format!("C:\\{p}")) } else { PathBuf::from(format!("/{p}")) }
+        if cfg!(windows) {
+            PathBuf::from(format!("C:\\{p}"))
+        } else {
+            PathBuf::from(format!("/{p}"))
+        }
     }
 
     #[test]
@@ -170,5 +235,33 @@ mod tests {
         cfg.max_log_size = Some(1);
         cfg.exec_name = PathBuf::from("node");
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn env_and_id_roundtrip_and_are_omitted_when_unset() {
+        let mut cfg = ProcessConfig::new("a".into(), abs("x"), abs("y"), vec![]);
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(
+            !json.contains("\"env\"") && !json.contains("\"id\""),
+            "{json}"
+        );
+        cfg.id = Some(7);
+        cfg.env.insert("PORT".into(), "3000".into());
+        let back: ProcessConfig =
+            serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(back, cfg);
+        cfg.env.insert("A=B".into(), "x".into());
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn env_pairs_and_log_sizes() {
+        assert_eq!(parse_env_pair("A=b=c").unwrap(), ("A".into(), "b=c".into()));
+        assert_eq!(parse_env_pair("A=").unwrap(), ("A".into(), "".into()));
+        assert!(parse_env_pair("A").is_err());
+        assert!(parse_env_pair("=x").is_err());
+        assert_eq!(max_log_bytes(None), 10 * 1024 * 1024);
+        assert_eq!(max_log_bytes(Some(0)), 10 * 1024 * 1024);
+        assert_eq!(max_log_bytes(Some(2)), 2 * 1024 * 1024);
     }
 }
