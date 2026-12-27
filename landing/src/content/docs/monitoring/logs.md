@@ -25,19 +25,41 @@ They are plain text files, so `tail`, `grep` and `less` work on them directly. R
 pm3 logs              # every process
 pm3 logs api          # one process
 pm3 logs api worker   # several processes
-pm3 logs api --lines 100
+pm3 logs api -n 100   # the last 100 lines, then follow
 ```
 
-`pm3 logs` prints the most recent lines of the current log files — 25 by default, or the number given with `--lines`, up to 10 000 per stream — and then keeps following new output, as whole lines, until you press `Ctrl+C`. `pm3 logs all` is the same as `pm3 logs` with no names.
+`pm3 logs` prints the most recent lines of the current log files — 25 per stream by default, or the number given with `-n`/`--lines`, up to 10 000 — and then keeps following new output, as whole lines, until you press `Ctrl+C`. `pm3 logs all` is the same as `pm3 logs` with no names.
+
+The daemon writes out its buffered output before the past lines are read, so what a process printed a moment ago is already there.
 
 If you [delete](/docs/process-management/delete/) the only process a `pm3 logs` session follows, the session ends.
 
-Each line is prefixed with the process ID and name. Standard output is shown in green and standard error in red:
+Each line starts with the process name in a colour of its own, which stays the same between runs. Lines from standard error are marked with a red `┃` and printed in red; standard output gets a dim `│`:
 
 ```text
-[1:api] listening on 0.0.0.0:3000
-[2:worker] connected to queue
+api      │ listening on 0.0.0.0:3000
+worker   │ connected to queue
+worker   ┃ retrying job 812: timeout
 ```
+
+### Options
+
+| Option | Description |
+| --- | --- |
+| `-n`, `--lines N` | Past lines to show per stream. Default 25, at most 10 000. |
+| `--err` | Only standard error. |
+| `--out` | Only standard output. |
+| `-t`, `--timestamp` | Prefix live lines with the time they were written, `HH:MM:SS` in UTC. Past lines read from the files have no time and show `--:--:--`. |
+| `--nostream` | Print the past lines and exit instead of following. |
+| `--raw` | Print the lines only, without the name prefix. |
+
+```sh
+pm3 logs api --err --nostream -n 50   # why did it crash?
+pm3 logs -t                           # live output with times
+pm3 logs api --raw --nostream | grep ERROR
+```
+
+Colours are turned off with `--no-color`, `NO_COLOR=1`, or when the output is not a terminal.
 
 ## Clearing logs
 
@@ -46,7 +68,7 @@ pm3 flush api
 pm3 flush             # every process
 ```
 
-`pm3 flush` empties the log files of the given processes, or of all processes when you give no names. `pm3 clear` is an alias.
+`pm3 flush` empties the log files of the given processes, or of all processes when you give no names, and prints one line per process. `pm3 clear` is an alias.
 
 ## Log rotation
 
@@ -65,10 +87,10 @@ Read archives with `zless` or `zcat`. `pm3 logs` reads only the current files.
 Set another limit, in whole megabytes, with `--max-size` when you start the process:
 
 ```sh
-pm3 start server.js --name api --max-size 50
+pm3 start --name api --max-size 50 server.js
 ```
 
-For a saved process you can also change `max-log-size-mb` in its [saved file](/docs/process-management/save-and-revive/#the-saved-files) and run `pm3 revive`.
+For a saved process you can also change `max-log-size-mb` in its [saved file](/docs/process-management/save-and-revive/#the-saved-files), check it with `pm3 check` and run `pm3 revive`.
 
 ## Shutdown and buffered output
 

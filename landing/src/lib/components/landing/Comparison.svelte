@@ -22,9 +22,10 @@
 		{ feature: `Daemon memory with ${BENCH.apps} apps`, pm3: text(loaded.format(loaded.pm3)), pm2: text(loaded.format(loaded.pm2)) },
 		{ feature: 'CLI round trip (ping)', pm3: text(ping.format(ping.pm3)), pm2: text(ping.format(ping.pm2)) },
 		{ feature: 'Daemon cold start', pm3: text(cold.format(cold.pm3)), pm2: text(cold.format(cold.pm2)) },
-		{ feature: 'Automatic restarts on crash, with back-off', pm3: yes('Back-off, ERRORED after 15'), pm2: yes() },
-		{ feature: 'Ecosystem / config file', pm3: soon('Planned (pm3.toml)'), pm2: yes() },
-		{ feature: 'JSON output for scripts', pm3: soon('Planned'), pm2: yes('pm2 jlist') },
+		{ feature: 'Automatic restarts on crash, with back-off', pm3: yes('Back-off, errored after 15'), pm2: yes() },
+		{ feature: 'Ecosystem / config file', pm3: text('Per-process KDL files: written by pm3 save, editable, checked by pm3 check'), pm2: yes('Ecosystem file') },
+		{ feature: 'JSON output for scripts', pm3: yes('--json'), pm2: yes('pm2 jlist') },
+		{ feature: 'Watch mode', pm3: no(), pm2: yes() },
 		{ feature: 'Cluster mode for Node.js', pm3: no(), pm2: yes() }
 	];
 </script>
@@ -73,7 +74,9 @@
 			</table>
 		</div>
 		<p class="mt-6 text-center text-sm text-ink-300">
-			PM3 is not a drop-in replacement for PM2: there is no cluster mode, and options differ. See the
+			PM3 is not a drop-in replacement for PM2: there is no cluster mode or watch mode, and options differ.
+			<a href="/docs/getting-started/migrating-from-pm2/" class="underline underline-offset-4 hover:text-ink-100">pm3 import</a>
+			moves your PM2 apps over one at a time. See the
 			<a href="/docs/reference/cli/" class="underline underline-offset-4 hover:text-ink-100">CLI reference</a>, and
 			<a href="/benchmarks/" class="underline underline-offset-4 hover:text-ink-100">how the numbers were measured</a>.
 		</p>

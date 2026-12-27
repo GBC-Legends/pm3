@@ -1,12 +1,12 @@
 ---
 title: CLI reference
-description: Every pm3 command, its aliases and options.
+description: Every pm3 command, its aliases and options, global flags, errors and JSON output.
 order: 1
 ---
 
 # CLI reference
 
-`pm3` sends commands to the daemon of the account that runs it. On failure it prints `pm3: ERROR` to standard error and exits with status 1.
+`pm3` sends commands to the daemon of the account that runs it. Run `pm3 --help` or `pm3 COMMAND --help` for the same information in your terminal.
 
 In the commands below, `TARGET` is a process name, a process ID, or `all`.
 
@@ -14,23 +14,44 @@ In the commands below, `TARGET` is a process name, a process ID, or `all`.
 
 | Command | Aliases | Description |
 | --- | --- | --- |
-| `pm3 start PROGRAM [ARGS...]` | | Start a program. See [Starting processes](/docs/process-management/start/). |
+| `pm3 start [OPTIONS] PROGRAM [ARGS...]` | | Start a program. See [Starting processes](/docs/process-management/start/). |
 | `pm3 stop TARGET...` | | Stop processes. |
-| `pm3 restart TARGET...` | `reload` | Restart processes, or start stopped ones. |
-| `pm3 delete TARGET...` | `remove`, `rm` | Stop processes and remove them from the list. |
-| `pm3 list` | `ls`, `status` | Show all processes. |
-| `pm3 describe NAME` | `show` | Show the details of one process. See [below](#pm3-describe). |
+| `pm3 restart TARGET...` | `reload` | Restart processes, or start stopped and errored ones. |
+| `pm3 delete TARGET... [--yes]` | `remove`, `rm` | Stop processes and remove them from the list. `delete all` asks first; `-y`, `--yes` skips the question. |
+| `pm3 list` | `ls`, `status` | Show all processes. See [Listing processes](/docs/process-management/list/). |
+| `pm3 describe TARGET` | `show` | Show the details of one process. See [below](#pm3-describe). |
 
 ### pm3 start options
 
+pm3's own options, the ones below and the [global options](#global-options), are recognised anywhere before `--`, before or after the program; `--name=api` works too. Flags pm3 does not know go to the program, and everything after `--` goes to it unchanged: `pm3 start server.js --name api --port 3000` gives `--port 3000` to `server.js`, and `pm3 start app.js --name api -- --name x` gives it `--name x`.
+
 | Option | Description |
 | --- | --- |
-| `--name NAME` | Process name. Defaults to the file name without its extension. |
-| `--interpreter PATH` | Run the program with this interpreter instead of the one picked from the extension. |
-| `-m`, `--max-size MB` | Rotate each log file when it would grow past this many megabytes (whole number, at least 1; default 10). |
-| `-e`, `--env KEY=VALUE` | Set a variable in the process's `.env` file, its whole environment. Repeatable. See [Environment variables](/docs/configuration/environment/). |
+| `-n`, `--name NAME` | Process name. Defaults to the file name without its extension. |
+| `--interpreter PROGRAM` | Run the script with this interpreter instead of the one picked from the extension. |
 | `--cwd DIR` | Working directory for the process. Defaults to the current directory. |
-| `--` | Ends `pm3` options; everything after it goes to the program. |
+| `-e`, `--env KEY=VALUE` | Set a variable in the process's `.env` file, its whole environment. Repeatable. See [Environment variables](/docs/configuration/environment/). |
+| `--env-file FILE` | Add the variables of a `KEY=value` file to the process's `.env`. `--env` values win over the file. |
+| `-m`, `--max-size MB` | Rotate each log file when it would grow past this many megabytes (whole number, 1 to 65 535; default 10). |
+| `--no-autorestart` | Do not restart the program when it exits on its own. |
+| `--kill-timeout DURATION` | How long `pm3 stop` waits after `SIGTERM` before `SIGKILL`, such as `10s` or `500ms`. Default `5s`. |
+| `--no-wait` | Return at once instead of watching the first second for a crash. |
+
+### Batch results
+
+`start`, `stop`, `restart`, `delete`, `flush` and `revive` print one line per process, with the time it took or a note:
+
+```text
+✔ api (1) restarted in 412 ms
+✔ web (2) stopped · was not running
+✖ wrker  no process named 'wrker'
+    processes  api (1), web (2), worker (3)
+    hint: did you mean 'worker'?
+────────────────────────
+2 stopped, 1 failed
+```
+
+The summary line appears for three or more targets, or when one of several failed. If any target failed, `pm3` exits with status 1.
 
 ### pm3 describe
 
@@ -45,38 +66,60 @@ pm3 show 3
 
 | Command | Aliases | Description |
 | --- | --- | --- |
-| `pm3 logs [TARGET...] [--lines N]` | | Print the last N lines (default 25) and follow new output. |
+| `pm3 logs [TARGET...]` | | Print recent lines and follow new output. See [Logs](/docs/monitoring/logs/). |
 | `pm3 flush [TARGET...]` | `clear` | Empty log files. All processes when no target is given. |
 | `pm3 monit` | `monitor` | Open the [terminal monitor](/docs/monitoring/monit/). |
-| `pm3 metrics NAME [--since SECS]` | | Print recent CPU and memory samples for one process. |
+| `pm3 metrics TARGET [--since SECS]` | | Print recent CPU and memory samples for one process. |
+
+### pm3 logs options
+
+| Option | Description |
+| --- | --- |
+| `-n`, `--lines N` | Past lines to show per stream. Default 25, at most 10 000. |
+| `--err` | Only standard error. |
+| `--out` | Only standard output. |
+| `-t`, `--timestamp` | Prefix live lines with the time they were written (`HH:MM:SS`, UTC). |
+| `--nostream` | Print the past lines and exit instead of following. |
+| `--raw` | Lines only, without the name prefix. |
 
 ### Metrics
 
 ```sh
 pm3 metrics api
-pm3 metrics 2 --since 3600
+pm3 metrics 2 --since 300
 ```
 
-`pm3 metrics` takes one process name or ID and prints the samples from the last `--since` seconds (default 60), oldest first. The daemon records one sample per second and keeps 24 hours of history.
-
-The samples are stored in `~/.pm3/processes/NAME/metrics.pm3m`, a fixed-size (864 KiB) columnar ring file with one column each for timestamps, CPU and memory. A new sample overwrites the one from the same second a day earlier, so the file never grows and needs no cleanup. `pm3 delete` removes it.
-
-> Metrics in the SQLite database of 0.2 (`~/.pm3/metrics.db`) are not carried over; the daemon deletes that file.
+`pm3 metrics` takes one process name or ID and prints the samples from the last `--since` seconds (default 60), oldest first, with a bar for CPU and memory and a footer with the average and peak:
 
 ```text
-TIME(unix)  CPU%    MEM(MiB)
-1766400000     0.7       38.4
-1766400001     1.2       38.5
+TIME (UTC)   CPU            MEM
+09:14:01     ▁    0.7%   ▇   38.4 MB
+09:14:02     ▂    1.2%   ▇   38.5 MB
+09:14:03     ▁    0.6%   █   38.9 MB
+3 samples · CPU avg 0.8% peak 1.2% · MEM peak 38.9 MB
 ```
 
-`TIME(unix)` is a Unix timestamp in seconds, `CPU%` is CPU usage and `MEM(MiB)` is memory in mebibytes.
+The daemon records one sample per second and keeps 24 hours of history in `~/.pm3/processes/NAME/metrics.pm3m`, a fixed-size (864 KiB) columnar ring file with one column each for timestamps, CPU and memory. A new sample overwrites the one from the same second a day earlier, so the file never grows and needs no cleanup. `pm3 delete` removes it. How this file compares with the SQLite store of 0.2 is on the [benchmarks page](/benchmarks/#metrics-store).
+
+> Metrics in the SQLite database of 0.2 (`~/.pm3/metrics.db`) are not carried over; the daemon deletes that file.
 
 ## Persistence
 
 | Command | Aliases | Description |
 | --- | --- | --- |
 | `pm3 save` | `dump` | Save each process to `~/.pm3/configs/NAME.kdl`. |
-| `pm3 revive` | `resurrect` | Replace the current list with the saved one. |
+| `pm3 revive` | `resurrect` | Replace the current list with the saved one. Changes nothing if any file is invalid. |
+| `pm3 check [FILES...]` | | Check the saved files without the daemon. Default: every `~/.pm3/configs/*.kdl`. |
+
+See [Save and revive](/docs/process-management/save-and-revive/).
+
+## Moving from PM2
+
+| Command | Description |
+| --- | --- |
+| `pm3 import [APPS...]` | Move PM2 apps to PM3 one at a time, with a rollback if an app does not start. Options: `--dry-run`, `--from FILE`, `--pm2 PATH`, `--delete-from-pm2`, `-y`/`--yes`. |
+
+See [Migrating from PM2](/docs/getting-started/migrating-from-pm2/).
 
 ## Daemon
 
@@ -85,6 +128,90 @@ TIME(unix)  CPU%    MEM(MiB)
 | `pm3 ping` | Check that the daemon is reachable. |
 
 The daemon itself is managed with systemd; see [systemd and multiple users](/docs/configuration/systemd/#managing-the-service).
+
+## Shell completions
+
+`pm3 completions SHELL` prints a completion script for `bash`, `zsh`, `fish`, `powershell` or `elvish`. Install it once:
+
+```sh
+# bash
+pm3 completions bash | sudo tee /etc/bash_completion.d/pm3 > /dev/null
+
+# zsh: any directory in $fpath, as a file named _pm3
+mkdir -p ~/.zfunc
+pm3 completions zsh > ~/.zfunc/_pm3
+# and in ~/.zshrc, before compinit: fpath=(~/.zfunc $fpath)
+
+# fish
+pm3 completions fish > ~/.config/fish/completions/pm3.fish
+```
+
+Open a new shell for it to take effect.
+
+## Global options
+
+These work with every command and go before or after the command name: `pm3 --json list` and `pm3 list --json` are the same.
+
+| Option | Description |
+| --- | --- |
+| `--json` | Print machine-readable JSON instead of tables and text. |
+| `--no-color` | No colours. |
+| `--timeout DURATION` | Wait this long for the daemon's answer, such as `30s` or `2m`. Default 10 s, and 2 minutes for `stop`, `restart`, `delete` and `revive`. |
+| `-h`, `--help` | Print help. |
+| `-V`, `--version` | Print the version. |
+
+Colours are also turned off by `NO_COLOR=1`, by `TERM=dumb`, and when the output is not a terminal.
+
+A `stop` or `restart` waits up to `kill-timeout-ms` for each process, so with many slow processes raise `--timeout`.
+
+### JSON output
+
+`--json` is supported by `list`, `describe`, `metrics`, `check`, `import --dry-run` and the batch commands (`start`, `stop`, `restart`, `delete`, `flush`, `revive`). The batch commands print `{"ok": ..., "action": ..., "results": [...]}` with one entry per target.
+
+```sh
+pm3 list --json | jq -r '.[] | select(.status != "running") | .name'
+```
+
+Errors are JSON too, on standard output, with exit status 1:
+
+```json
+{"ok":false,"error":{"message":"no process named 'wrker'","details":[["processes","api (1), worker (2)"]],"hints":["did you mean 'worker'?"]}}
+```
+
+## Errors
+
+When a command fails, `pm3` prints a block to standard error and exits with status 1: what happened, the details it checked as `key  value` lines, and `hint:` lines with the command to run next.
+
+The daemon is not running:
+
+```text
+✖ pm3: the pm3 daemon is not running
+  address    127.0.0.1:41235
+  cause      Connection refused (os error 111)
+  port from  /home/deploy/.pm3/config.proc (written 2h 4m ago)
+  hint: start it: sudo systemctl start pm3-deploy
+  hint: see why it stopped: systemctl status pm3-deploy  /  journalctl -u pm3-deploy -n 50
+```
+
+The program is not on `PATH`. The directories searched are listed, and a file of that name in the current directory is pointed out:
+
+```text
+✖ pm3: command 'worker' was not found
+  searched PATH  /usr/local/bin
+                 /usr/bin
+                 /bin
+  but found      /srv/app/worker
+  hint: to run the file in this directory: pm3 start ./worker
+  hint: if it is a script without an extension: pm3 start --interpreter bash ./worker
+```
+
+Other cases are explained the same way:
+
+- **The interpreter of a script is missing** (`node` for a `.js` file, say): the searched `PATH` and a hint to install it or to name one with `--interpreter`.
+- **The file is not executable, or has no `#!` line**: a hint to `chmod +x` it, or to start it through its interpreter with `--interpreter`. A `#!` line that names a missing interpreter is shown.
+- **The program exits right after `pm3 start`**: `pm3 start` watches the first second and prints the status, exit code, the last lines of standard error and the log file. `--no-wait` skips the watch.
+- **The CLI and the daemon are different versions**: a hint to update; the installer replaces both together.
+- **A saved file is invalid**: the file, the line and what is wrong. See [Save and revive](/docs/process-management/save-and-revive/#what-counts-as-an-error).
 
 ## Installer
 

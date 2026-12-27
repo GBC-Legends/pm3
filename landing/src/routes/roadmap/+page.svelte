@@ -20,7 +20,7 @@
 
 <Seo
 	title="Roadmap — PM3"
-	description="What PM3 does today, what shipped in 0.3.0 and what is planned: a pm3.toml ecosystem file and JSON output."
+	description="What PM3 does today and what shipped in each release, from one daemon per Linux user to strict KDL process files, JSON output and pm3 import in 0.4.0."
 	path="/roadmap/"
 />
 
@@ -49,7 +49,7 @@
 	</div>
 </section>
 
-<div class="container-custom grid grid-cols-1 gap-10 py-12 {order.length === 3 ? 'lg:grid-cols-3' : 'lg:grid-cols-2'}">
+<div class="container-custom grid grid-cols-1 gap-10 py-12 {order.length === 3 ? 'lg:grid-cols-3' : order.length === 2 ? 'lg:grid-cols-2' : 'max-w-3xl'}">
 	{#each order as status (status)}
 		{const Icon = $derived(icons[status])}
 		<section aria-labelledby="col-{status}">

@@ -14,14 +14,20 @@ Go to your app's directory and start it. PM3 runs it in the background, in the d
 
 ```sh
 cd /srv/api
-pm3 start server.js --name api
+pm3 start --name api server.js
 ```
 
-`server.js` is run with `node` because of its extension. You can start any executable the same way:
+```text
+✔ api (1) started in 9 ms
+```
+
+`server.js` is run with `node` because of its extension. pm3's own options, such as `--name`, may come before or after the program; flags pm3 does not know, such as `--queue` below, go to the program. You can start any executable the same way:
 
 ```sh
-pm3 start ./bin/worker --name worker
+pm3 start --name worker ./bin/worker --queue emails
 ```
+
+`pm3 start` watches a new process for about a second. If it exits right away, you see its exit code and last lines of standard error instead of a success line. If the program cannot be found, the error lists where pm3 looked and what to try.
 
 ## 2. Check on it
 
@@ -29,7 +35,14 @@ pm3 start ./bin/worker --name worker
 pm3 list
 ```
 
-The table shows each process's ID, name, PID, status, restarts, CPU, memory, user and uptime. `pm3 describe api` shows the details of one process.
+```text
+ ID  NAME     STATUS          ↺  CPU       MEM          UPTIME   PID    USER
+  1  api      ● running       0  ▂  1.2%   █  48.3 MB   2m 10s   4121   deploy
+  2  worker   ● running       0  ▁  0.3%   ▄  21.9 MB   1m 42s   4188   deploy
+2 running   CPU 1.5%   MEM 70.2 MB
+```
+
+The table shows each process's ID, name, status, restarts, CPU, memory, uptime, PID and user. `pm3 describe api` shows the details of one process.
 
 ## 3. Read its logs
 
@@ -37,7 +50,7 @@ The table shows each process's ID, name, PID, status, restarts, CPU, memory, use
 pm3 logs api
 ```
 
-This prints the last 25 lines of output and then follows new lines as they arrive. Press `Ctrl+C` to stop following.
+This prints the last 25 lines of output and then follows new lines as they arrive. Press `Ctrl+C` to stop following. `pm3 logs api --nostream` prints the lines and exits; `--err` shows only standard error.
 
 ## 4. Watch everything live
 
@@ -53,9 +66,11 @@ The [terminal monitor](/docs/monitoring/monit/) shows all your processes with CP
 pm3 save
 ```
 
-`pm3 save` records your current process list. When the server boots, your `pm3-USER.service` starts and restores it. Run `pm3 save` again whenever you add, remove or rename processes.
+`pm3 save` records your current process list, one file per process in `~/.pm3/configs`. When the server boots, your `pm3-USER.service` starts and restores it. Run `pm3 save` again whenever you add, remove or rename processes.
 
 ## What next
 
 - [Starting processes](/docs/process-management/start/) covers interpreters, arguments, working directories and log size limits.
 - [Environment variables](/docs/configuration/environment/) explains how each app gets its own `.env` file.
+- [Migrating from PM2](/docs/getting-started/migrating-from-pm2/) moves your PM2 apps over with `pm3 import`.
+- [Shell completions](/docs/reference/cli/#shell-completions) for bash, zsh and fish.

@@ -12,6 +12,20 @@
 		{ value: `${Math.round(METRICS[2].pm2 - METRICS[2].pm3)} MiB`, label: 'saved across 20 Node apps' }
 	];
 
+	const storeRealtime = [
+		['Disk writes', '7.7 KB/s', '106.6 KB/s'],
+		['Written per day', '652 MB', '8 996 MB'],
+		['Written per sample', '396 B', '5 459 B'],
+		['CPU', '0.17 ms/s', '0.33 ms/s']
+	];
+
+	const storeReplay = [
+		['Batch latency p99 (20 samples)', '19 µs', '2 921 µs'],
+		['Read the last hour, p50', '10 µs', '297 µs'],
+		['Size on disk, 24 h', '16.5 MB', '36.6 MB'],
+		['Retention cost, 48 h', '0 (slots are overwritten)', '457 ms of DELETE']
+	];
+
 	const setup = [
 		['Machine', `${BENCH.machine.cpu}, ${BENCH.machine.cores} threads, ${Math.round(BENCH.machine.memMiB / 1024)} GiB`],
 		['System', `${BENCH.machine.os} on WSL2, kernel ${BENCH.machine.kernel.split('-')[0]}`],
@@ -23,9 +37,32 @@
 	];
 </script>
 
+{#snippet storeTable(rows: string[][])}
+	<div class="overflow-x-auto rounded-xl border border-ink-600 bg-ink-800/60">
+		<table class="w-full min-w-[30rem] text-left text-sm">
+			<thead>
+				<tr class="border-b border-ink-600">
+					<th scope="col" class="px-4 py-3 font-mono text-xs font-normal tracking-wide text-ink-300 uppercase">20 processes</th>
+					<th scope="col" class="px-4 py-3 text-right font-mono font-semibold text-brand-300">ring file</th>
+					<th scope="col" class="px-4 py-3 text-right font-mono font-normal text-ink-200">SQLite</th>
+				</tr>
+			</thead>
+			<tbody>
+				{#each rows as [label, ring, sqlite] (label)}
+					<tr class="border-b border-ink-600 last:border-0">
+						<th scope="row" class="px-4 py-3 font-normal text-ink-50">{label}</th>
+						<td class="px-4 py-3 text-right font-mono text-white">{ring}</td>
+						<td class="px-4 py-3 text-right font-mono text-ink-200">{sqlite}</td>
+					</tr>
+				{/each}
+			</tbody>
+		</table>
+	</div>
+{/snippet}
+
 <Seo
 	title="Benchmarks: PM3 vs PM2"
-	description="Memory, start-up and CLI latency of PM3 and PM2 measured side by side on the same machine, with the script to reproduce them."
+	description="Memory, start-up and CLI latency of PM3 and PM2 measured side by side on the same machine, and PM3's metrics file against SQLite, with the scripts to reproduce them."
 	path="/benchmarks/"
 />
 
@@ -70,11 +107,13 @@
 			</li>
 			<li class="note">
 				<strong class="text-white">Starting apps</strong> is not like for like: <code>pm2 start</code> waits for the app to
-				report online, <code>pm3 start</code> returns as soon as the daemon has spawned it.
+				report online, while the measured <code>pm3 start</code> returned as soon as the daemon had spawned it. Since 0.4.0,
+				<code>pm3 start</code> also watches the first second for a crash unless you pass <code>--no-wait</code>.
 			</li>
 			<li class="note">
 				<strong class="text-white">Features.</strong> PM2 has cluster mode, watch mode and an ecosystem file; PM3 has
-				none of them yet. See the <a href="/roadmap/" class="link">roadmap</a>.
+				none of them. It keeps one strict KDL file per process instead of an ecosystem file. See the
+				<a href="/roadmap/" class="link">roadmap</a>.
 			</li>
 			<li class="note">
 				<strong class="text-white">Environment.</strong> WSL2 is a virtual machine. Absolute numbers on a bare-metal server
@@ -91,6 +130,46 @@
 		<p class="mt-4 text-sm text-ink-300">
 			Script: <a class="link" href="{GITHUB_URL}/blob/master/landing/bench/pm2-vs-pm3.sh">landing/bench/pm2-vs-pm3.sh</a> ·
 			raw numbers: <a class="link" href="/benchmarks.json">benchmarks.json</a>
+		</p>
+
+		<h2 id="metrics-store" class="mt-14 mb-4 scroll-mt-24 text-2xl font-semibold text-white">Metrics store: ring file vs SQLite</h2>
+		<p class="mb-4 text-ink-200">
+			PM3 keeps 24 hours of per-second CPU and memory samples for each process. Up to 0.2 they went to SQLite; since 0.3
+			each process has a fixed-size columnar ring file of 864 KiB. A separate benchmark runs the daemon's own ring code
+			and the SQLite store of 0.2 (WAL, <code>synchronous=NORMAL</code>, one transaction per batch, retention by
+			<code>DELETE</code> every 30 minutes) on the same workload, each in its own process, and reads CPU, memory and bytes
+			written from <code>/proc/self</code>. It ran on WSL2 (Debian, ext4) with 20 processes.
+		</p>
+
+		<h3 class="mt-8 mb-3 text-lg font-medium text-white">Paced like the daemon: one batch a second for 600 s</h3>
+		<p class="mb-4 text-sm text-ink-300">
+			This is the figure that matters for disks and SSD wear. The ring file rewrites the same pages again and again;
+			SQLite writes WAL frames, checkpoints and index pages.
+		</p>
+		{@render storeTable(storeRealtime)}
+		<p class="mt-3 text-ink-100"><strong class="text-white">14× less</strong> written to disk.</p>
+
+		<h3 class="mt-8 mb-3 text-lg font-medium text-white">Replay: a day of samples as fast as possible</h3>
+		{@render storeTable(storeReplay)}
+
+		<ul class="mt-6 space-y-3 text-ink-100">
+			<li class="note">
+				<strong class="text-white">Why the ring wins.</strong> A sample's slot is its timestamp modulo one day, so a write
+				or read is one <code>pwrite</code>/<code>pread</code> per column at a known offset: no index, no journal, no
+				retention. A torn write loses at most one sample, detected by its timestamp.
+			</li>
+			<li class="note">
+				<strong class="text-white">What it gives up.</strong> No ad-hoc queries, a fixed 24-hour window and one-second
+				resolution (changing them means a new file version), and 864 KiB allocated per process from the first sample.
+			</li>
+			<li class="note">
+				<strong class="text-white">Replay flatters the ring.</strong> Replayed that fast, each page is dirtied once before
+				writeback, so the replay's bytes written are not a fair disk figure; the paced run is.
+			</li>
+		</ul>
+		<p class="mt-4 text-sm text-ink-300">
+			Method, all results (including 100 processes) and the code:
+			<a class="link" href="https://github.com/StegailoDev/pm3/tree/master/benches/metrics-store">benches/metrics-store</a>
 		</p>
 	</div>
 

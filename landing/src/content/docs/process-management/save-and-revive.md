@@ -1,6 +1,6 @@
 ---
 title: Save and revive
-description: Persist your process list as KDL files and restore it at boot or on demand.
+description: Persist your process list as strict KDL files, check them, and restore them at boot or on demand.
 order: 5
 ---
 
@@ -12,20 +12,24 @@ order: 5
 pm3 save
 ```
 
-`pm3 save` writes one file per process to `~/.pm3/configs/NAME.kdl`, with its id, command, arguments, working directory, restart settings, log size limit and whether it should be running. The previous set is kept in `~/.pm3/configs.old/`. `pm3 dump` is an alias.
+`pm3 save` writes one file per process to `~/.pm3/configs/NAME.kdl`, with its id, command, arguments, working directory, restart settings, log size limit and whether it should be running. `pm3 dump` is an alias.
 
 It stores the state you asked for: a process that crashed is still saved as active.
 
 Run it whenever you have started, deleted or stopped processes and want the change to persist.
 
+The files are written so that a crash or power loss never leaves a half-written set: each file goes to a temporary file first, is flushed to disk with `fsync` and then renamed into place, and `pm3 save` swaps the whole `configs` directory at once. The previous set is kept in `~/.pm3/configs.old/`. If a swap was interrupted, the daemon finishes or undoes it the next time it reads the directory.
+
 ## The saved files
 
-Each file is a small [KDL](https://kdl.dev) document:
+Each process has its own file, and the file name must be the process name: the process `api` lives in `api.kdl`. Each file is a small [KDL](https://kdl.dev) document:
 
 ```kdl
-process "api" id=3 {
+// pm3 process definition. Edit it, then run `pm3 revive`.
+// Environment variables: ~/.pm3/processes/api/.env
+process "api" format=2 id=3 {
     exec "/usr/bin/node"
-    args "server.js" "--motd" "hello world"
+    args "/srv/api/server.js" "--motd" "hello world"
     cwd "/srv/api"
     active #true
     restart autorestart=#true max-restarts=15 min-uptime-ms=1000
@@ -34,23 +38,56 @@ process "api" id=3 {
 }
 ```
 
-Each argument is its own string, so spaces inside one argument are preserved. Only `exec` and `cwd` are required; the other settings have the defaults shown above.
+Each argument is its own string, so spaces inside one argument are preserved. A process without arguments has a bare `args` line.
 
-| Setting | Meaning |
-| --- | --- |
-| `exec` | The program, or the interpreter for a script. |
-| `args` | Its arguments. |
-| `cwd` | The working directory. |
-| `active` | Whether the process should be running. `#false` restores it as stopped. |
-| `restart` | [Automatic restarts](/docs/process-management/start/#automatic-restarts): on or off, how many quick exits in a row are allowed, and how long a run must last to count as healthy. |
-| `kill-timeout-ms` | How long `pm3 stop` waits after `SIGTERM` before `SIGKILL`. |
-| `max-log-size-mb` | The [log rotation](/docs/monitoring/logs/#log-rotation) size. |
+**In `format=2` files every setting is required, each exactly once.** There are no defaults to fall back on: a file that lost a line — through a bad edit, a cut-off copy or a full disk — must never quietly turn into a different process. In formats where a missing key falls back to a default, deleting the `active` line or the `restart` line would still load and silently change how the process runs. In PM3 it is an error that names the missing setting.
+
+| Setting | Meaning | Allowed values |
+| --- | --- | --- |
+| `exec` | The program, or the interpreter for a script. | An absolute path. |
+| `args` | Its arguments. | Zero or more strings. |
+| `cwd` | The working directory. | An absolute path. |
+| `active` | Whether the process should be running. `#false` restores it as stopped. | `#true` or `#false`. |
+| `restart` | [Automatic restarts](/docs/process-management/start/#automatic-restarts): on or off, how many quick exits in a row are allowed, and how long a run must last to count as healthy. All three properties are required. | `autorestart=#true` or `#false`; `max-restarts` 0 to 10 000; `min-uptime-ms` 0 to 86 400 000 (one day). |
+| `kill-timeout-ms` | How long `pm3 stop` waits after `SIGTERM` before `SIGKILL`. | 0 to 3 600 000 (one hour). |
+| `max-log-size-mb` | The [log rotation](/docs/monitoring/logs/#log-rotation) size. | 1 to 65 535. |
+
+On the `process` line, `format=2` is the version of the file format and `id` is the process id. `id` may be left out, and the daemon then gives the process a free one. A process keeps its id across `pm3 save`, `pm3 revive` and daemon restarts.
 
 Environment variables are not part of the file: they live in the process's own [`.env`](/docs/configuration/environment/).
 
-You can edit the files and then run `pm3 revive` to apply them. A mistake in a file — an unknown setting, a wrong type, a missing `exec` — is reported in the daemon log with its line number, and that process is skipped.
+### What counts as an error
 
-A process keeps its id across `pm3 save`, `pm3 revive` and daemon restarts.
+Each of these is an error with the line number:
+
+- a missing setting, or a `restart` line without one of its three properties;
+- a setting given twice;
+- an unknown setting, with a suggestion for a typo;
+- a value of the wrong type or out of the range above;
+- a process name that does not match the file name;
+- broken KDL, such as an unclosed `{` or a cut-off string.
+
+## Check the files
+
+```sh
+pm3 check                     # every ~/.pm3/configs/*.kdl
+pm3 check ~/.pm3/configs/api.kdl
+```
+
+`pm3 check` reads the files the same way `pm3 revive` will, but locally, without the daemon. Run it after editing a file:
+
+```text
+✔ api.kdl  /usr/bin/node · active
+✖ worker.kdl
+    line 7: unknown setting 'kill-timout-ms' (did you mean 'kill-timeout-ms'?); settings: exec, args, cwd, active, restart, kill-timeout-ms, max-log-size-mb
+✖ web.kdl
+    line 1: process "web" is missing 'kill-timeout-ms': every setting must be present (a lost line is not filled in with a default)
+✖ cron.kdl
+    line 8: max-log-size-mb must be 1 to 65535, not 0
+4 checked, 3 invalid · pm3 revive changes nothing while a file is invalid
+```
+
+It exits with status 1 if any file is invalid, so it can guard a deploy script. With `--json` it prints one object per file. A file in the 0.3 format is valid and marked `pm3 0.3 format, rewritten as format=2 when the daemon loads it`; `NAME.json` and `NAME.proc` files from [older versions](#older-saved-files) are listed as converted on the next revive.
 
 ## Restore at boot
 
@@ -58,19 +95,25 @@ The systemd service the installer creates sets `PM3_RESTORE=1`, so the daemon re
 
 Processes that were **stopped** when you saved stay stopped after a restore.
 
+At boot every valid file is started and every invalid one is skipped with its error in the daemon log (`journalctl -u pm3-USER`), so one broken file does not keep the other services down. Run `pm3 check` to see the errors from the CLI.
+
 ## Revive manually
 
 ```sh
 pm3 revive
 ```
 
-`pm3 revive` replaces the daemon's current list with the saved one: it stops the processes that are running now, then starts the saved processes. `pm3 resurrect` is an alias.
+`pm3 revive` replaces the daemon's current list with the saved one: it stops the processes that are running now, then starts the saved processes, printing one line per process. `pm3 resurrect` is an alias.
 
 Use it to roll back after experimenting, to apply edits to the saved files, or after starting a daemon by hand without `PM3_RESTORE=1`.
+
+**Revive is all or nothing.** All files are read first. If any of them is invalid, nothing is stopped or changed, and the error lists every bad file with its line. Fix them — `pm3 check` shows the same errors — and run `pm3 revive` again.
 
 > `pm3 revive` discards unsaved changes to the process list. Run `pm3 save` first if you want to keep them.
 
 ## Older saved files
+
+Files saved by 0.3 have no `format=` on the `process` line. In them `args` and `max-log-size-mb` may be missing — 0.3 left them out when they were empty or at the default — and take the old defaults; every other setting is still required. The daemon rewrites such a file as `format=2` when it loads it, and `pm3 check` marks it as `pm3 0.3 format`. A file with a higher `format` number was written by a newer pm3 and is refused, with a request to update.
 
 Definitions saved by older versions — `NAME.json` from 0.2, `NAME.proc` from 0.1 — are converted when the daemon reads them: each is written as `NAME.kdl`, its environment variables are moved into the process's `.env`, and the old file is removed. A file that cannot be read is skipped with a message in the daemon log.
 

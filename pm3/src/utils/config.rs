@@ -1,18 +1,50 @@
 use crate::utils::pm3_safe_dir::pm3_home_dir_safe;
+use pm3_common::protocol::ErrorReport;
+use std::path::PathBuf;
 use std::{fs, io};
 
 pub struct Config {
     pub port: u16,
     pub key: String,
+    /// Where it was read from.
+    pub path: PathBuf,
 }
 
 impl Config {
-    pub fn load() -> io::Result<Self> {
+    pub fn load() -> Result<Self, ErrorReport> {
         let path = pm3_home_dir_safe().join("config.proc");
-        let content = fs::read_to_string(&path).map_err(|e| io::Error::new(e.kind(), format!(
-            "cannot read {}: {e}. Start this user's pm3-<user>.service; to control another account use sudo -H -u USER pm3", path.display()
-        )))?;
-        Self::parse(&content)
+        let user = crate::tcp_connector::user_name();
+        let content = fs::read_to_string(&path).map_err(|e| {
+            let mut r = ErrorReport::new("cannot find this account's pm3 daemon")
+                .detail("looked for", path.display())
+                .detail("cause", &e)
+                .detail("account", &user);
+            if e.kind() == io::ErrorKind::NotFound {
+                r = r.detail(
+                    "meaning",
+                    "the daemon of this account has never started, or HOME points elsewhere",
+                );
+            }
+            if cfg!(windows) {
+                r.hint("start the daemon: pm3-daemon (in another terminal)")
+            } else {
+                r.hint(format!("start it: sudo systemctl start pm3-{user}"))
+                    .hint(format!(
+                        "not installed for this account? sudo sh install.sh --user {user}"
+                    ))
+                    .hint("with sudo, use the target account's HOME: sudo -H -u USER pm3 ...")
+            }
+        })?;
+        let mut cfg = Self::parse(&content).map_err(|e| {
+            ErrorReport::new("this account's daemon file is damaged")
+                .detail("file", path.display())
+                .detail("cause", e)
+                .hint(format!(
+                    "restart the daemon to rewrite it: sudo systemctl restart pm3-{user}"
+                ))
+        })?;
+        cfg.path = path;
+        Ok(cfg)
     }
 
     fn parse(content: &str) -> io::Result<Self> {
@@ -44,6 +76,7 @@ impl Config {
         Ok(Self {
             port: port.ok_or_else(invalid)?,
             key,
+            path: PathBuf::new(),
         })
     }
 

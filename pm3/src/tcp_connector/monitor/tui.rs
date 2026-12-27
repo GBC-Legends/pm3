@@ -1,9 +1,9 @@
 use crate::models::process::ProcessStatus;
 use crate::tcp_connector::{decode_reply_line, open_command_stream, send_command};
-use pm3_common::protocol::Command;
+use pm3_common::protocol::{BatchReply, Command, ErrorReport};
 
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEventKind},
+    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
@@ -14,8 +14,9 @@ use ratatui::{
     style::{Color, Modifier, Style},
     symbols::Marker,
     text::{Line, Span},
-    widgets::{Axis, Block, Borders, Chart, Dataset, GraphType, Paragraph},
+    widgets::{Axis, Block, Borders, Chart, Clear, Dataset, GraphType, Paragraph},
 };
+use serde_json::Value;
 use unicode_width::UnicodeWidthChar;
 
 use std::{
@@ -57,6 +58,305 @@ const LOG_BACKLOG_LINES: u64 = 200;
 const HISTORY_POINTS: usize = 30;
 /// Columns that continuation rows of a wrapped log line are indented by.
 const WRAP_INDENT: usize = 2;
+/// How long a flash message stays in the footer.
+const FLASH_OK: Duration = Duration::from_secs(4);
+const FLASH_ERR: Duration = Duration::from_secs(8);
+
+/// Footer hints, most important first; the ones that do not fit are dropped from the end.
+const FOOTER_HINTS: [(&str, &str); 8] = [
+    ("?", "help"),
+    ("/", "filter"),
+    ("e", "streams"),
+    ("o", "sort"),
+    ("s", "stop"),
+    ("r", "restart"),
+    ("d", "delete"),
+    ("q", "quit"),
+];
+
+/// Rows of the help overlay: a key column and what it does. An empty key starts a section.
+const HELP_ROWS: [(&str, &str); 19] = [
+    ("", "Processes"),
+    ("↑ k / ↓ j", "select the previous / next process"),
+    ("o", "sort: id → cpu → memory → name"),
+    ("s", "stop the selected process (asks y/n)"),
+    ("r", "restart the selected process (asks y/n)"),
+    ("d", "delete the selected process (asks y/n)"),
+    ("", "Logs"),
+    ("/", "filter lines (Enter applies, Esc clears)"),
+    ("e", "streams: both → stdout only → stderr only"),
+    ("a", "this process / all processes"),
+    ("w", "wrap long lines on / off"),
+    ("c", "clear the log buffer"),
+    ("PgUp / PgDn", "scroll a page up / down"),
+    ("g Home", "jump to the oldest line"),
+    ("G End", "follow live output"),
+    ("", "General"),
+    ("?", "show / hide this help"),
+    ("Esc", "clear the filter, or quit when none"),
+    ("q  Ctrl+C", "quit"),
+];
+
+/// Which output streams the log panel shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamView {
+    Both,
+    Stdout,
+    Stderr,
+}
+
+impl StreamView {
+    fn next(self) -> Self {
+        match self {
+            Self::Both => Self::Stdout,
+            Self::Stdout => Self::Stderr,
+            Self::Stderr => Self::Both,
+        }
+    }
+
+    fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Both => None,
+            Self::Stdout => Some("stdout only"),
+            Self::Stderr => Some("stderr only"),
+        }
+    }
+
+    fn shows(self, entry: &LogEntry) -> bool {
+        match self {
+            Self::Both => true,
+            Self::Stdout => !entry.stderr,
+            Self::Stderr => entry.stderr,
+        }
+    }
+}
+
+/// Order of the process list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SortKey {
+    Id,
+    Cpu,
+    Mem,
+    Name,
+}
+
+impl SortKey {
+    fn next(self) -> Self {
+        match self {
+            Self::Id => Self::Cpu,
+            Self::Cpu => Self::Mem,
+            Self::Mem => Self::Name,
+            Self::Name => Self::Id,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Id => "id",
+            Self::Cpu => "cpu ↓",
+            Self::Mem => "mem ↓",
+            Self::Name => "name",
+        }
+    }
+}
+
+/// Sorts processes by `key`; CPU and memory put the busiest first and processes
+/// that are not running last. Ties keep id order so rows do not jump around.
+fn sort_processes(list: &mut [ProcessInfo], key: SortKey) {
+    let live = |p: &ProcessInfo| matches!(p.status, ProcessStatus::Running);
+    match key {
+        SortKey::Id => list.sort_by_key(|p| p.id),
+        SortKey::Cpu => list.sort_by(|a, b| {
+            let cpu = |p: &ProcessInfo| if live(p) { p.cpu.unwrap_or(0.0) } else { -1.0 };
+            cpu(b).total_cmp(&cpu(a)).then(a.id.cmp(&b.id))
+        }),
+        SortKey::Mem => list.sort_by(|a, b| {
+            let mem = |p: &ProcessInfo| if live(p) { p.mem } else { None };
+            mem(b).cmp(&mem(a)).then(a.id.cmp(&b.id))
+        }),
+        SortKey::Name => list.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then(a.id.cmp(&b.id))
+        }),
+    }
+}
+
+/// An applied log filter: the text as typed, and its lowercase form for matching.
+#[derive(Debug, Clone)]
+struct LogFilter {
+    text: String,
+    lower: String,
+}
+
+impl LogFilter {
+    /// `None` for an empty filter, which shows everything.
+    fn new(text: &str) -> Option<Self> {
+        let text = text.trim();
+        (!text.is_empty()).then(|| Self {
+            text: text.to_string(),
+            lower: text.to_lowercase(),
+        })
+    }
+}
+
+/// Case-insensitive substring test; `needle_lower` must already be lowercase.
+fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let (h, n) = (haystack.as_bytes(), needle_lower.as_bytes());
+        return h.len() >= n.len()
+            && h.windows(n.len())
+                .any(|w| w.iter().zip(n).all(|(a, b)| a.to_ascii_lowercase() == *b));
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
+/// Whether a log entry is shown under the current stream view and filter.
+/// Notices from the monitor itself are always shown.
+fn log_visible(entry: &LogEntry, view: StreamView, filter: Option<&LogFilter>) -> bool {
+    entry.notice || (view.shows(entry) && filter.is_none_or(|f| contains_ci(&entry.text, &f.lower)))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActionKind {
+    Stop,
+    Restart,
+    Delete,
+}
+
+/// A stop/restart/delete waiting for its y/n answer, or running.
+#[derive(Debug, Clone)]
+struct PendingAction {
+    kind: ActionKind,
+    id: u64,
+    name: String,
+}
+
+impl PendingAction {
+    fn command(&self) -> Command {
+        let targets = vec![self.id.to_string()];
+        match self.kind {
+            ActionKind::Stop => Command::Stop { targets },
+            ActionKind::Restart => Command::Restart { targets },
+            ActionKind::Delete => Command::Delete { targets },
+        }
+    }
+
+    fn subject(&self) -> String {
+        format!("{} ({})", self.name, self.id)
+    }
+
+    fn question(&self) -> String {
+        let verb = match self.kind {
+            ActionKind::Stop => "Stop",
+            ActionKind::Restart => "Restart",
+            ActionKind::Delete => "Delete",
+        };
+        format!("{verb} {}?", self.subject())
+    }
+
+    fn progress(&self) -> String {
+        let verb = match self.kind {
+            ActionKind::Stop => "stopping",
+            ActionKind::Restart => "restarting",
+            ActionKind::Delete => "deleting",
+        };
+        format!("{verb} {}...", self.subject())
+    }
+
+    fn done(&self) -> String {
+        let past = match self.kind {
+            ActionKind::Stop => "stopped",
+            ActionKind::Restart => "restarted",
+            ActionKind::Delete => "deleted",
+        };
+        format!("{} {past}", self.subject())
+    }
+
+    fn failed(&self, error: &str) -> String {
+        let verb = match self.kind {
+            ActionKind::Stop => "stop",
+            ActionKind::Restart => "restart",
+            ActionKind::Delete => "delete",
+        };
+        format!("{verb} {} failed: {error}", self.subject())
+    }
+}
+
+/// What keys currently do.
+#[derive(Debug, Clone)]
+enum Mode {
+    Normal,
+    Help,
+    /// Typing a log filter; holds the text typed so far.
+    Filter(String),
+    /// Waiting for y/n.
+    Confirm(PendingAction),
+}
+
+/// Finds a failure in the reply of a stop/restart/delete: a target of the
+/// `BatchReply` that carries an error, an `ERR` line, or (for replies in some
+/// other JSON shape) an `"ok": false` or `error` field anywhere in the body.
+fn reply_error(reply: &str) -> Option<ErrorReport> {
+    let body = reply.trim();
+    if let Some(rest) = body.strip_prefix("ERR") {
+        return Some(ErrorReport::from_reply(rest));
+    }
+    let body = body.strip_prefix("OK").map_or(body, str::trim_start);
+    if let Ok(batch) = serde_json::from_str::<BatchReply>(body) {
+        return batch.results.into_iter().find_map(|r| r.error);
+    }
+    let value: Value = serde_json::from_str(body).ok()?;
+    json_failure(&value, 0).map(ErrorReport::new)
+}
+
+/// Log panel lines for a failed action: what failed, then the report's facts and hints.
+fn report_lines(headline: &str, report: &ErrorReport) -> Vec<String> {
+    let mut lines = vec![format!("✗ {headline}")];
+    lines.extend(report.details.iter().map(|(k, v)| format!("    {k}: {v}")));
+    lines.extend(report.hints.iter().map(|h| format!("    hint: {h}")));
+    lines
+}
+
+fn json_failure(value: &Value, depth: usize) -> Option<String> {
+    if depth > 4 {
+        return None;
+    }
+    match value {
+        Value::Object(obj) => {
+            let not_ok = obj.get("ok").and_then(Value::as_bool) == Some(false);
+            let error = ["error", "err"].iter().find_map(|k| {
+                obj.get(*k)
+                    .filter(|v| !v.is_null() && v != &&Value::Bool(false))
+            });
+            if not_ok || error.is_some() {
+                return Some(json_message(value).unwrap_or_else(|| "failed".to_string()));
+            }
+            obj.values().find_map(|v| json_failure(v, depth + 1))
+        }
+        Value::Array(items) => items.iter().find_map(|v| json_failure(v, depth + 1)),
+        _ => None,
+    }
+}
+
+/// The human-readable message of a JSON error object, if it has one.
+fn json_message(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => Some(first_line(s)).filter(|s| !s.is_empty()),
+        Value::Object(obj) => ["error", "err", "message", "msg", "reason"]
+            .iter()
+            .find_map(|k| obj.get(*k).and_then(json_message)),
+        _ => None,
+    }
+}
+
+fn first_line(text: &str) -> String {
+    text.trim().lines().next().unwrap_or("").trim().to_string()
+}
 
 #[derive(Debug, Clone)]
 struct ProcessInfo {
@@ -91,6 +391,14 @@ impl LogEntry {
             text: text.into(),
         }
     }
+
+    /// A notice about a failure, shown in red.
+    fn error_notice(text: impl Into<String>) -> Self {
+        Self {
+            stderr: true,
+            ..Self::notice(text)
+        }
+    }
 }
 
 /// What the background poller hands to the UI thread. All daemon requests run
@@ -103,10 +411,12 @@ enum Update {
         reset: bool,
         points: Vec<MetricPoint>,
     },
-    /// Result of a stop/restart started from the keyboard.
+    /// Result of a stop/restart/delete started from the keyboard: the message
+    /// to flash, whether it succeeded, and the full report when it did not.
     Action {
         text: String,
         ok: bool,
+        report: Option<(String, ErrorReport)>,
     },
 }
 
@@ -148,23 +458,29 @@ impl Poller {
         let _ = self.wake.send(());
     }
 
-    /// Runs a command that may wait for kill timeouts in its own thread.
-    fn run_action(&self, cmd: Command) {
+    /// Runs a command that may wait for kill timeouts in its own thread. The
+    /// reply body is not shown on success; a failure flashes the first line of
+    /// the error and puts the whole report in the log panel.
+    fn run_action(&self, action: PendingAction) {
         let (tx, wake) = (self.tx.clone(), self.wake.clone());
         thread::spawn(move || {
-            let (text, ok) = match send_command(cmd) {
-                Ok(reply) => {
-                    let first = reply.lines().next().unwrap_or("").trim();
-                    let ok = !first.starts_with("ERR");
-                    let text = first
-                        .trim_start_matches("OK ")
-                        .trim_start_matches("ERR ")
-                        .to_string();
-                    (text, ok)
-                }
-                Err(e) => (e.to_string(), false),
+            let failure = match send_command(action.command()) {
+                Ok(reply) => reply_error(&reply),
+                Err(report) => Some(report),
             };
-            let _ = tx.send(Update::Action { text, ok });
+            let update = match failure {
+                None => Update::Action {
+                    text: action.done(),
+                    ok: true,
+                    report: None,
+                },
+                Some(report) => Update::Action {
+                    text: action.failed(&first_line(&report.to_string())),
+                    ok: false,
+                    report: Some((action.failed(&report.message), report)),
+                },
+            };
+            let _ = tx.send(update);
             let _ = wake.send(());
         });
     }
@@ -244,6 +560,10 @@ struct App {
     cpu_history: Vec<(f64, f64)>,
     mem_history: Vec<(f64, f64)>,
     tick: f64,
+    mode: Mode,
+    sort: SortKey,
+    stream_view: StreamView,
+    filter: Option<LogFilter>,
 }
 
 impl App {
@@ -257,6 +577,10 @@ impl App {
             log_rx: None,
             show_all_logs: false,
             wrap_logs: true,
+            mode: Mode::Normal,
+            sort: SortKey::Id,
+            stream_view: StreamView::Both,
+            filter: None,
             log_scroll: 0,
             log_view_height: 0,
             log_text_width: 80,
@@ -307,8 +631,48 @@ impl App {
         self.flash = Some((text.into(), ok, Instant::now()));
     }
 
+    fn log_visible(&self, entry: &LogEntry) -> bool {
+        log_visible(entry, self.stream_view, self.filter.as_ref())
+    }
+
+    fn set_filter(&mut self, text: &str) {
+        self.filter = LogFilter::new(text);
+        self.log_scroll = 0;
+    }
+
+    fn cycle_stream_view(&mut self) {
+        self.stream_view = self.stream_view.next();
+        self.log_scroll = 0;
+    }
+
+    fn cycle_sort(&mut self) {
+        self.sort = self.sort.next();
+        self.resort();
+    }
+
+    /// Sorts the list by the current key, keeping the same process selected.
+    fn resort(&mut self) {
+        let id = self.selected_process_id();
+        sort_processes(&mut self.processes, self.sort);
+        if let Some(id) = id
+            && let Some(idx) = self.processes.iter().position(|p| p.id == id)
+        {
+            self.selected = idx;
+        }
+        self.clamp_selection();
+    }
+
+    /// The selected process as the target of `kind`, for the y/n prompt.
+    fn pending_action(&self, kind: ActionKind) -> Option<PendingAction> {
+        self.selected_process().map(|p| PendingAction {
+            kind,
+            id: p.id,
+            name: p.name.clone(),
+        })
+    }
+
     fn push_log(&mut self, entry: LogEntry) {
-        if self.log_scroll > 0 {
+        if self.log_scroll > 0 && self.log_visible(&entry) {
             // Keep the lines the user is reading in place while new output arrives below.
             let prefix = if self.show_all_logs {
                 self.name_column_width() + 1
@@ -316,7 +680,7 @@ impl App {
                 0
             };
             let width = self.log_text_width.saturating_sub(prefix).max(1);
-            self.log_scroll += if self.wrap_logs {
+            self.log_scroll += if self.wrap_logs && !entry.notice {
                 wrapped_rows(&entry.text, width)
             } else {
                 1
@@ -423,7 +787,7 @@ impl App {
         self.connected = true;
         self.status_error = None;
 
-        next.sort_by_key(|p| p.id);
+        sort_processes(&mut next, self.sort);
         self.processes = next;
 
         if let Some(prev_id) = prev_selected_id
@@ -528,7 +892,14 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>) -> Result
                     }
                 }
                 Update::Metrics { id, reset, points } => app.apply_metrics(id, reset, points),
-                Update::Action { text, ok } => app.set_flash(text, ok),
+                Update::Action { text, ok, report } => {
+                    app.set_flash(text, ok);
+                    if let Some((headline, report)) = report {
+                        for line in report_lines(&headline, &report) {
+                            app.push_log(LogEntry::error_notice(line));
+                        }
+                    }
+                }
             }
         }
 
@@ -537,7 +908,7 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>) -> Result
         if app
             .flash
             .as_ref()
-            .is_some_and(|(_, _, at)| at.elapsed() > Duration::from_secs(4))
+            .is_some_and(|(_, ok, at)| at.elapsed() > if *ok { FLASH_OK } else { FLASH_ERR })
         {
             app.flash = None;
             dirty = true;
@@ -569,13 +940,45 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>) -> Result
             continue;
         }
 
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            app.stop_stream();
+            return Ok(());
+        }
+
+        // Help, the filter prompt and y/n questions take the key before the normal bindings.
+        match std::mem::replace(&mut app.mode, Mode::Normal) {
+            Mode::Normal => {}
+            Mode::Help => continue,
+            Mode::Filter(input) => {
+                app.mode = filter_key(&mut app, input, key);
+                continue;
+            }
+            Mode::Confirm(action) => {
+                if matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+                    app.set_flash(action.progress(), true);
+                    poller.run_action(action);
+                } else {
+                    app.set_flash("cancelled", true);
+                }
+                continue;
+            }
+        }
+
         let page = app.log_view_height.saturating_sub(1).max(1);
 
         match key.code {
+            KeyCode::Esc if app.filter.is_some() => app.set_filter(""),
             KeyCode::Char('q') | KeyCode::Esc => {
                 app.stop_stream();
                 return Ok(());
             }
+            KeyCode::Char('?') => app.mode = Mode::Help,
+            KeyCode::Char('/') => {
+                let current = app.filter.as_ref().map(|f| f.text.clone());
+                app.mode = Mode::Filter(current.unwrap_or_default());
+            }
+            KeyCode::Char('e') => app.cycle_stream_view(),
+            KeyCode::Char('o') => app.cycle_sort(),
             KeyCode::Up | KeyCode::Char('k') | KeyCode::Down | KeyCode::Char('j') => {
                 let delta = if matches!(key.code, KeyCode::Up | KeyCode::Char('k')) {
                     -1
@@ -605,22 +1008,43 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>) -> Result
                 app.log_scroll = 0;
             }
             KeyCode::Char('c') => app.clear_logs(),
-            KeyCode::Char('s') | KeyCode::Char('r') => {
-                let Some(p) = app.selected_process() else {
-                    continue;
+            KeyCode::Char(c @ ('s' | 'r' | 'd')) => {
+                let kind = match c {
+                    's' => ActionKind::Stop,
+                    'r' => ActionKind::Restart,
+                    _ => ActionKind::Delete,
                 };
-                let target = vec![p.id.to_string()];
-                let (cmd, verb) = if key.code == KeyCode::Char('s') {
-                    (Command::Stop { targets: target }, "stopping")
-                } else {
-                    (Command::Restart { targets: target }, "restarting")
-                };
-                app.set_flash(format!("{verb} {}...", p.name), true);
-                poller.run_action(cmd);
+                if let Some(action) = app.pending_action(kind) {
+                    app.flash = None;
+                    app.mode = Mode::Confirm(action);
+                }
             }
             _ => {}
         }
     }
+}
+
+/// Handles a key while the filter prompt is open and returns the next mode.
+/// Enter applies the typed text, Esc cancels and clears the filter.
+fn filter_key(app: &mut App, mut input: String, key: KeyEvent) -> Mode {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Enter => {
+            app.set_filter(&input);
+            return Mode::Normal;
+        }
+        KeyCode::Esc => {
+            app.set_filter("");
+            return Mode::Normal;
+        }
+        KeyCode::Backspace => {
+            input.pop();
+        }
+        KeyCode::Char('u') if ctrl => input.clear(),
+        KeyCode::Char(c) if !ctrl => input.push(c),
+        _ => {}
+    }
+    Mode::Filter(input)
 }
 
 fn draw(f: &mut ratatui::Frame<'_>, app: &mut App) {
@@ -651,6 +1075,74 @@ fn draw(f: &mut ratatui::Frame<'_>, app: &mut App) {
     draw_mem_chart(f, mem, app);
     draw_logs_panel(f, logs, app);
     draw_footer(f, footer, app);
+
+    if matches!(app.mode, Mode::Help) {
+        draw_help(f, f.area());
+    }
+}
+
+/// A rectangle of at most `width` x `height` in the middle of `area`.
+fn centered(area: Rect, width: u16, height: u16) -> Rect {
+    let (width, height) = (width.min(area.width), height.min(area.height));
+    Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    }
+}
+
+fn draw_help(f: &mut ratatui::Frame<'_>, area: Rect) {
+    let key_width = HELP_ROWS
+        .iter()
+        .map(|(k, _)| text_width(k))
+        .max()
+        .unwrap_or(0);
+    let text_cols = HELP_ROWS
+        .iter()
+        .map(|(_, d)| text_width(d))
+        .max()
+        .unwrap_or(0);
+
+    let mut lines = Vec::new();
+    for (i, (key, what)) in HELP_ROWS.iter().enumerate() {
+        if key.is_empty() {
+            if i > 0 {
+                lines.push(Line::default());
+            }
+            lines.push(Line::from(Span::styled(
+                format!(" {what}"),
+                Style::new().fg(DIM).add_modifier(Modifier::BOLD),
+            )));
+            continue;
+        }
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("   {}", pad_to(key, key_width + 2)),
+                Style::new().fg(BRAND).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(*what, Style::new().fg(TEXT)),
+        ]));
+    }
+    lines.push(Line::default());
+    lines.push(
+        Line::from(Span::styled(
+            "any key closes this help",
+            Style::new().fg(FAINT).add_modifier(Modifier::ITALIC),
+        ))
+        .centered(),
+    );
+
+    let width = (3 + key_width + 2 + text_cols + 3) as u16;
+    let height = lines.len() as u16 + 2;
+    let popup = centered(area, width, height);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::new().fg(BRAND))
+        .title(title("Keys"));
+
+    f.render_widget(Clear, popup);
+    f.render_widget(Paragraph::new(lines).block(block), popup);
 }
 
 fn panel(title: Line<'static>) -> Block<'static> {
@@ -711,7 +1203,13 @@ fn draw_header(f: &mut ratatui::Frame<'_>, area: Rect, app: &App) {
 }
 
 fn draw_process_list(f: &mut ratatui::Frame<'_>, area: Rect, app: &mut App) {
-    let block = panel(title("Processes"));
+    let block = panel(Line::from(vec![
+        Span::styled(
+            " Processes ",
+            Style::new().fg(TEXT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!("by {} ", app.sort.label()), Style::new().fg(DIM)),
+    ]));
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -880,11 +1378,6 @@ fn draw_logs_panel(f: &mut ratatui::Frame<'_>, area: Rect, app: &mut App) {
             .unwrap_or_else(|| "-".to_string())
     };
 
-    let heading = Line::from(vec![
-        Span::styled(" Logs ", Style::new().fg(TEXT).add_modifier(Modifier::BOLD)),
-        Span::styled(format!("{source} "), Style::new().fg(BRAND)),
-    ]);
-
     let height = area.height.saturating_sub(2) as usize;
     let inner_width = area.width.saturating_sub(2) as usize;
     // "│ " gutter on the left, one column of breathing room on the right.
@@ -897,15 +1390,26 @@ fn draw_logs_panel(f: &mut ratatui::Frame<'_>, area: Rect, app: &mut App) {
     let body_width = text_width.saturating_sub(prefix_width).max(1);
 
     let mut rows: Vec<Line<'static>> = Vec::new();
+    // Process lines in the buffer, and how many of them pass the stream view and filter.
+    let (mut total, mut shown) = (0usize, 0usize);
 
     for entry in &app.logs {
-        if entry.notice {
-            rows.push(Line::from(Span::styled(
-                format!("  {}", entry.text),
-                Style::new().fg(DIM).add_modifier(Modifier::ITALIC),
-            )));
+        if !entry.notice {
+            total += 1;
+        }
+        if !app.log_visible(entry) {
             continue;
         }
+        if entry.notice {
+            let style = if entry.stderr {
+                Style::new().fg(RED)
+            } else {
+                Style::new().fg(DIM).add_modifier(Modifier::ITALIC)
+            };
+            rows.push(Line::from(Span::styled(format!("  {}", entry.text), style)));
+            continue;
+        }
+        shown += 1;
 
         let gutter = Span::styled(
             "│ ",
@@ -979,15 +1483,61 @@ fn draw_logs_panel(f: &mut ratatui::Frame<'_>, area: Rect, app: &mut App) {
     }
     .right_aligned();
 
-    let block = panel(heading).title_top(follow);
+    let mut heading = vec![
+        Span::styled(" Logs ", Style::new().fg(TEXT).add_modifier(Modifier::BOLD)),
+        Span::styled(format!("{source} "), Style::new().fg(BRAND)),
+    ];
+    if let Some(view) = app.stream_view.label() {
+        let color = if app.stream_view == StreamView::Stderr {
+            RED
+        } else {
+            GREEN
+        };
+        heading.push(Span::styled(format!("· {view} "), Style::new().fg(color)));
+    }
+    if !app.wrap_logs {
+        heading.push(Span::styled("· no wrap ", Style::new().fg(DIM)));
+    }
+    match (&app.mode, &app.filter) {
+        (Mode::Filter(input), _) => heading.push(Span::styled(
+            format!("· /{input}▏ "),
+            Style::new().fg(CYAN).add_modifier(Modifier::BOLD),
+        )),
+        (_, Some(filter)) => {
+            heading.push(Span::styled(
+                format!("· \"{}\" ", filter.text),
+                Style::new().fg(CYAN).add_modifier(Modifier::BOLD),
+            ));
+            heading.push(Span::styled(
+                format!("{shown}/{total} "),
+                Style::new().fg(DIM),
+            ));
+        }
+        _ if app.stream_view != StreamView::Both => {
+            heading.push(Span::styled(
+                format!("{shown}/{total} "),
+                Style::new().fg(DIM),
+            ));
+        }
+        _ => {}
+    }
+
+    let block = panel(Line::from(heading)).title_top(follow);
 
     let mut visible: Vec<Line<'static>> = rows.drain(start..end).collect();
 
     if visible.is_empty() {
-        let hint = if app.show_all_logs || app.selected_process().is_some() {
-            "  Waiting for output..."
+        let hint = if let Some(filter) = app.filter.as_ref().filter(|_| total > 0) {
+            format!(
+                "  No lines match \"{}\".  Esc clears the filter.",
+                filter.text
+            )
+        } else if total > 0 && app.stream_view != StreamView::Both {
+            "  Nothing on this stream yet.  e switches streams.".to_string()
+        } else if app.show_all_logs || app.selected_process().is_some() {
+            "  Waiting for output...".to_string()
         } else {
-            "  Nothing selected."
+            "  Nothing selected.".to_string()
         };
         visible.push(Line::from(Span::styled(
             hint,
@@ -1150,9 +1700,15 @@ fn text_width(text: &str) -> usize {
 
 /// Pads or cuts `text` to exactly `width` columns, marking a cut with an ellipsis.
 fn pad_to(text: &str, width: usize) -> String {
-    let full = text_width(text);
-    if full <= width {
-        return format!("{text}{}", " ".repeat(width - full));
+    let out = cut_to(text, width);
+    let used = text_width(&out);
+    format!("{out}{}", " ".repeat(width.saturating_sub(used)))
+}
+
+/// Cuts `text` to at most `width` columns, marking a cut with an ellipsis.
+fn cut_to(text: &str, width: usize) -> String {
+    if text_width(text) <= width {
+        return text.to_string();
     }
     if width == 0 {
         return String::new();
@@ -1169,9 +1725,25 @@ fn pad_to(text: &str, width: usize) -> String {
         used += w;
     }
     out.push('…');
-    used += 1;
-    out.push_str(&" ".repeat(width.saturating_sub(used)));
     out
+}
+
+/// The end of `text` that fits in `width` columns, with an ellipsis in front when cut.
+fn tail_to(text: &str, width: usize) -> String {
+    if text_width(text) <= width {
+        return text.to_string();
+    }
+    let mut out: Vec<char> = Vec::new();
+    let mut used = 1;
+    for c in text.chars().rev() {
+        let w = c.width().unwrap_or(0);
+        if used + w > width {
+            break;
+        }
+        out.push(c);
+        used += w;
+    }
+    std::iter::once('…').chain(out.into_iter().rev()).collect()
 }
 
 /// Drops ANSI escape sequences and control characters, and expands tabs.
@@ -1228,7 +1800,14 @@ fn x_axis(min_x: f64, max_x: f64) -> Axis<'static> {
     Axis::default()
         .bounds([min_x, max_x])
         .style(Style::new().fg(FAINT))
-        .labels(["-30s", "-15s", "now"].map(|l| Span::styled(l, Style::new().fg(DIM))))
+        .labels(
+            [
+                format!("-{HISTORY_POINTS}s"),
+                format!("-{}s", HISTORY_POINTS / 2),
+                "now".to_string(),
+            ]
+            .map(|l| Span::styled(l, Style::new().fg(DIM))),
+        )
 }
 
 fn x_bounds(data: &[(f64, f64)]) -> (f64, f64) {
@@ -1299,8 +1878,8 @@ fn draw_mem_chart(f: &mut ratatui::Frame<'_>, area: Rect, app: &App) {
             .data(&data),
     ])
     .block(chart_block(
-        "Memory",
-        current.map(|v| format!("{v:.1} MB")).unwrap_or_default(),
+        "RAM",
+        current.map(fmt_mib).unwrap_or_default(),
         CYAN,
     ))
     .x_axis(x_axis(min_x, max_x))
@@ -1310,8 +1889,8 @@ fn draw_mem_chart(f: &mut ratatui::Frame<'_>, area: Rect, app: &App) {
             .style(Style::new().fg(FAINT))
             .labels([
                 Span::styled("0", Style::new().fg(DIM)),
-                Span::styled(format!("{:.0}", mem_top / 2.0), Style::new().fg(DIM)),
-                Span::styled(format!("{mem_top:.0}MB"), Style::new().fg(DIM)),
+                Span::styled(fmt_mib(mem_top / 2.0), Style::new().fg(DIM)),
+                Span::styled(fmt_mib(mem_top), Style::new().fg(DIM)),
             ]),
     );
 
@@ -1337,59 +1916,92 @@ fn round_axis_top(value: f64) -> f64 {
     rounded * magnitude
 }
 
-fn round_mem_axis(value: f64) -> f64 {
-    if value <= 20.0 {
-        return (value + 2.0).ceil();
-    }
+/// Rounds a memory axis top (MiB) up to a step that reads well in MiB or GiB.
+fn round_mem_axis(mib: f64) -> f64 {
+    let step = if mib <= 50.0 {
+        5.0
+    } else if mib <= 200.0 {
+        10.0
+    } else if mib <= 1024.0 {
+        50.0
+    } else if mib <= 8192.0 {
+        512.0
+    } else {
+        1024.0
+    };
+    ((mib / step).ceil() * step).max(step)
+}
 
-    if value <= 50.0 {
-        return ((value / 5.0).ceil()) * 5.0;
+/// Formats a size given in MiB, switching to GiB from 1 GiB up.
+fn fmt_mib(mib: f64) -> String {
+    if mib >= 1024.0 {
+        let gib = mib / 1024.0;
+        if gib >= 10.0 {
+            format!("{gib:.0} GiB")
+        } else {
+            format!("{gib:.1} GiB")
+        }
+    } else if mib >= 10.0 || mib == 0.0 {
+        format!("{mib:.0} MiB")
+    } else {
+        format!("{mib:.1} MiB")
     }
-
-    ((value / 10.0).ceil()) * 10.0
 }
 
 fn draw_footer(f: &mut ratatui::Frame<'_>, area: Rect, app: &App) {
-    let key =
-        |k: &'static str| Span::styled(k, Style::new().fg(BRAND).add_modifier(Modifier::BOLD));
-    let label = |l: &'static str| Span::styled(l, Style::new().fg(DIM));
+    let width = area.width as usize;
+    let key = |k: String| Span::styled(k, Style::new().fg(BRAND).add_modifier(Modifier::BOLD));
+    let label = |l: String| Span::styled(l, Style::new().fg(DIM));
 
-    let all = if app.show_all_logs {
-        " this process  "
-    } else {
-        " all logs  "
-    };
-    let wrap = if app.wrap_logs {
-        " no wrap  "
-    } else {
-        " wrap  "
-    };
+    match &app.mode {
+        Mode::Filter(input) => {
+            let right = Line::from(vec![
+                key("Enter".into()),
+                label(" apply  ".into()),
+                key("Esc".into()),
+                label(" clear ".into()),
+            ]);
+            let right_width = right.width();
+            // Show the end of a long filter, where the cursor is.
+            let room = width.saturating_sub(4 + right_width + 1).max(1);
+            let tail = tail_to(input, room);
+            f.render_widget(
+                Paragraph::new(Line::from(vec![
+                    key(" / ".into()),
+                    Span::styled(tail.clone(), Style::new().fg(TEXT)),
+                    Span::styled("▏", Style::new().fg(BRAND)),
+                ])),
+                area,
+            );
+            if text_width(&tail) + 4 + right_width < width {
+                f.render_widget(Paragraph::new(right.right_aligned()), area);
+            }
+            return;
+        }
+        Mode::Confirm(action) => {
+            let question = Style::new()
+                .fg(Color::Black)
+                .bg(AMBER)
+                .add_modifier(Modifier::BOLD);
+            let text = cut_to(&action.question(), width.saturating_sub(7).max(1));
+            let mut spans = vec![
+                Span::styled(format!(" {text} "), question),
+                key("y".into()),
+                label("/n".into()),
+            ];
+            if text_width(&text) + 7 + 25 <= width {
+                spans.push(label("   any other key cancels".into()));
+            }
+            f.render_widget(Paragraph::new(Line::from(spans)), area);
+            return;
+        }
+        Mode::Normal | Mode::Help => {}
+    }
 
-    let hints = Line::from(vec![
-        Span::raw(" "),
-        key("↑↓"),
-        label(" select  "),
-        key("PgUp/PgDn"),
-        label(" scroll  "),
-        key("End"),
-        label(" live  "),
-        key("a"),
-        label(all),
-        key("w"),
-        label(wrap),
-        key("c"),
-        label(" clear  "),
-        key("s"),
-        label(" stop  "),
-        key("r"),
-        label(" restart  "),
-        key("q"),
-        label(" quit"),
-    ]);
-
-    f.render_widget(Paragraph::new(hints), area);
-
+    let mut flash_width = 0;
     if let Some((text, ok, _)) = &app.flash {
+        let text = cut_to(first_line(text).as_str(), width.saturating_sub(2).max(1));
+        flash_width = text_width(&text) + 2;
         let flash = Line::from(Span::styled(
             format!(" {text} "),
             Style::new()
@@ -1399,17 +2011,38 @@ fn draw_footer(f: &mut ratatui::Frame<'_>, area: Rect, app: &App) {
         .right_aligned();
         f.render_widget(Paragraph::new(flash), area);
     }
+
+    let room = width.saturating_sub(flash_width + 1);
+    let mut spans = vec![Span::raw(" ")];
+    let mut used = 1;
+    for (k, what) in FOOTER_HINTS {
+        let piece = text_width(k) + 1 + text_width(what) + 2;
+        if used + piece - 2 > room {
+            break;
+        }
+        spans.push(key(k.to_string()));
+        spans.push(label(format!(" {what}  ")));
+        used += piece;
+    }
+    if spans.len() > 1 {
+        f.render_widget(Paragraph::new(Line::from(spans)), area);
+    }
 }
 
-fn fetch_status_snapshot() -> Result<Vec<ProcessInfo>> {
+fn fetch_status_snapshot() -> std::result::Result<Vec<ProcessInfo>, ErrorReport> {
     let reply = send_command(Command::List)?;
     let mut lines = reply.lines();
 
     let first = lines.next().unwrap_or("");
     let mut count_hint = 0usize;
 
-    if let Some(rest) = first.strip_prefix("OK ") {
-        count_hint = rest.trim().parse::<usize>().unwrap_or(0);
+    if let Ok(n) = first
+        .strip_prefix("OK")
+        .unwrap_or(first)
+        .trim()
+        .parse::<usize>()
+    {
+        count_hint = n;
     }
 
     let mut processes = Vec::with_capacity(count_hint);
@@ -1423,7 +2056,10 @@ fn fetch_status_snapshot() -> Result<Vec<ProcessInfo>> {
     Ok(processes)
 }
 
-fn fetch_metric_points(process_id: u64, since: u64) -> Result<Vec<MetricPoint>> {
+fn fetch_metric_points(
+    process_id: u64,
+    since: u64,
+) -> std::result::Result<Vec<MetricPoint>, ErrorReport> {
     send_command(Command::Metrics {
         id: process_id,
         since: since as i64,
@@ -1488,6 +2124,7 @@ fn spawn_logs_stream(selected_id: Option<u64>, tx: Sender<LogEntry>) -> LogStrea
         let (mut reader, key) = match open_command_stream(Command::Logs {
             targets,
             lines: LOG_BACKLOG_LINES,
+            follow: true,
         }) {
             Ok(pair) => pair,
             Err(e) => {
@@ -1686,11 +2323,11 @@ fn fmt_mem(mem: Option<u64>) -> String {
     const GB: f64 = 1024.0 * MB;
 
     if bytes >= GB {
-        format!("{:.2} GB", bytes / GB)
+        format!("{:.2} GiB", bytes / GB)
     } else if bytes >= MB {
-        format!("{:.1} MB", bytes / MB)
+        format!("{:.1} MiB", bytes / MB)
     } else if bytes >= KB {
-        format!("{:.1} KB", bytes / KB)
+        format!("{:.1} KiB", bytes / KB)
     } else {
         format!("{} B", bytes as u64)
     }
@@ -1786,5 +2423,199 @@ mod tests {
     fn pads_and_cuts_names() {
         assert_eq!(pad_to("api", 5), "api  ");
         assert_eq!(pad_to("market_ingestor", 8), "market_…");
+        assert_eq!(cut_to("market_ingestor", 8), "market_…");
+        assert_eq!(cut_to("api", 8), "api");
+        assert_eq!(tail_to("market_ingestor", 8), "…ngestor");
+        assert_eq!(tail_to("api", 8), "api");
+    }
+
+    fn line(text: &str, stderr: bool) -> LogEntry {
+        LogEntry {
+            id: Some(1),
+            stderr,
+            notice: false,
+            text: text.to_string(),
+        }
+    }
+
+    fn process(id: u64, name: &str, running: bool, cpu: f32, mem: u64) -> ProcessInfo {
+        ProcessInfo {
+            id,
+            name: name.to_string(),
+            status: if running {
+                ProcessStatus::Running
+            } else {
+                ProcessStatus::Stopped
+            },
+            pid: None,
+            uptime: None,
+            cpu: Some(cpu),
+            mem: Some(mem),
+            user: None,
+            exit_code: None,
+            restarts: None,
+        }
+    }
+
+    #[test]
+    fn filter_matches_case_insensitively() {
+        assert!(contains_ci("GET /api 500 Internal Error", "error"));
+        assert!(contains_ci("GET /api", ""));
+        assert!(!contains_ci("GET /api", "post"));
+        assert!(!contains_ci("ab", "abc"));
+        assert!(contains_ci("Ошибка соединения", "ошибка"));
+
+        assert!(LogFilter::new("   ").is_none());
+        let filter = LogFilter::new(" Timeout ").unwrap();
+        assert_eq!(filter.text, "Timeout");
+
+        let both = StreamView::Both;
+        assert!(log_visible(
+            &line("db TIMEOUT after 5s", false),
+            both,
+            Some(&filter)
+        ));
+        assert!(!log_visible(&line("all good", false), both, Some(&filter)));
+        assert!(log_visible(&line("all good", false), both, None));
+        // Notices from the monitor are never filtered away.
+        let notice = LogEntry::notice("log stream closed by the daemon");
+        assert!(log_visible(&notice, StreamView::Stderr, Some(&filter)));
+    }
+
+    #[test]
+    fn stream_view_cycles_and_filters() {
+        let view = StreamView::Both;
+        assert_eq!(view.next(), StreamView::Stdout);
+        assert_eq!(view.next().next(), StreamView::Stderr);
+        assert_eq!(view.next().next().next(), StreamView::Both);
+        assert_eq!(StreamView::Both.label(), None);
+
+        let (out, err) = (line("out", false), line("err", true));
+        assert!(log_visible(&out, StreamView::Stdout, None));
+        assert!(!log_visible(&err, StreamView::Stdout, None));
+        assert!(log_visible(&err, StreamView::Stderr, None));
+        assert!(!log_visible(&out, StreamView::Stderr, None));
+
+        let mut app = App::new();
+        app.log_scroll = 7;
+        app.cycle_stream_view();
+        assert_eq!(app.stream_view, StreamView::Stdout);
+        assert_eq!(app.log_scroll, 0);
+    }
+
+    #[test]
+    fn sorts_and_keeps_the_selected_process() {
+        let mut app = App::new();
+        let list = vec![
+            process(3, "web", true, 1.0, 300),
+            process(1, "Worker", true, 50.0, 100),
+            process(2, "api", false, 90.0, 900),
+            process(4, "cron", true, 20.0, 500),
+        ];
+        app.apply_status(Ok(list));
+        let ids = |app: &App| app.processes.iter().map(|p| p.id).collect::<Vec<_>>();
+        assert_eq!(ids(&app), vec![1, 2, 3, 4]);
+
+        app.selected = 2; // web (3)
+        app.cycle_sort();
+        assert_eq!(app.sort, SortKey::Cpu);
+        // Busiest first; the stopped process sinks to the bottom despite its stale cpu.
+        assert_eq!(ids(&app), vec![1, 4, 3, 2]);
+        assert_eq!(app.selected_process_id(), Some(3));
+
+        app.cycle_sort();
+        assert_eq!(app.sort, SortKey::Mem);
+        assert_eq!(ids(&app), vec![4, 3, 1, 2]);
+        assert_eq!(app.selected_process_id(), Some(3));
+
+        app.cycle_sort();
+        assert_eq!(app.sort, SortKey::Name);
+        assert_eq!(ids(&app), vec![2, 4, 3, 1]);
+        assert_eq!(app.selected_process_id(), Some(3));
+
+        // A fresh status keeps the current order and the selection.
+        let changed = app.apply_status(Ok(vec![
+            process(1, "Worker", true, 50.0, 100),
+            process(3, "web", true, 1.0, 300),
+            process(5, "beta", true, 0.0, 10),
+        ]));
+        assert!(!changed);
+        assert_eq!(ids(&app), vec![5, 3, 1]);
+        assert_eq!(app.selected_process_id(), Some(3));
+
+        app.cycle_sort();
+        assert_eq!(app.sort, SortKey::Id);
+        assert_eq!(ids(&app), vec![1, 3, 5]);
+        assert_eq!(app.selected_process_id(), Some(3));
+    }
+
+    #[test]
+    fn actions_describe_themselves() {
+        let action = PendingAction {
+            kind: ActionKind::Delete,
+            id: 3,
+            name: "api".into(),
+        };
+        assert_eq!(action.question(), "Delete api (3)?");
+        assert_eq!(action.done(), "api (3) deleted");
+        assert!(matches!(action.command(), Command::Delete { targets } if targets == ["3"]));
+        assert_eq!(
+            action.failed("not found"),
+            "delete api (3) failed: not found"
+        );
+    }
+
+    #[test]
+    fn finds_errors_in_replies() {
+        let msg = |reply: &str| reply_error(reply).map(|r| r.message);
+
+        assert_eq!(msg("stopped 1"), None);
+        assert_eq!(
+            msg(r#"{"action":"stopped","results":[{"target":"3","id":3,"ms":12}]}"#),
+            None
+        );
+        let failed = reply_error(
+            r#"OK {"action":"stopped","results":[{"target":"1","ms":3},
+            {"target":"3","id":3,"name":"api","ms":5,"error":{"message":"cannot stop api",
+            "details":[["cause","access denied"]],"hints":["run as the owner"]}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(failed.message, "cannot stop api");
+        assert_eq!(failed.to_string(), "cannot stop api; cause: access denied");
+        assert_eq!(
+            report_lines("stop api (3) failed: cannot stop api", &failed),
+            vec![
+                "✗ stop api (3) failed: cannot stop api",
+                "    cause: access denied",
+                "    hint: run as the owner",
+            ]
+        );
+
+        assert_eq!(
+            msg(r#"ERR {"message":"no process 9"}"#),
+            Some("no process 9".into())
+        );
+        assert_eq!(
+            msg("ERR process not found"),
+            Some("process not found".into())
+        );
+        // Some other JSON shape still gives its error away.
+        assert_eq!(msg(r#"{"ok":true,"errors":[]}"#), None);
+        assert_eq!(
+            msg(r#"{"ok":false,"error":"permission denied\nstack"}"#),
+            Some("permission denied".into())
+        );
+    }
+
+    #[test]
+    fn memory_axis_uses_binary_units() {
+        assert_eq!(fmt_mib(340.4), "340 MiB");
+        assert_eq!(fmt_mib(2.5), "2.5 MiB");
+        assert_eq!(fmt_mib(1536.0), "1.5 GiB");
+        assert_eq!(fmt_mib(20480.0), "20 GiB");
+        assert_eq!(round_mem_axis(55.0), 60.0);
+        assert_eq!(round_mem_axis(374.0), 400.0);
+        assert_eq!(round_mem_axis(1100.0), 1536.0);
+        assert_eq!(fmt_mem(Some(340 * 1024 * 1024)), "340.0 MiB");
     }
 }

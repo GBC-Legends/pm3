@@ -15,20 +15,22 @@
 
 <section class="border-y border-ink-600 bg-ink-800/40 py-24">
 	<div class="container-custom">
-		<SectionHeading eyebrow="roadmap" title="Shipped and planned.">
-			0.3.0 brought an isolated .env per process, pm3 describe, editable KDL process files and fixed-size metrics files. Here is what comes next.
+		<SectionHeading eyebrow="roadmap" title={cols.length > 1 ? 'Shipped and planned.' : 'What has shipped.'}>
+			0.4.0 brought errors with hints, one result line per process, strict KDL process files with pm3 check, --json output,
+			shell completions and pm3 import for moving from PM2.
 		</SectionHeading>
-		<div class="grid grid-cols-1 gap-4 {cols.length === 3 ? 'md:grid-cols-3' : 'md:grid-cols-2'}">
+		<div class="grid grid-cols-1 gap-4 {cols.length === 3 ? 'md:grid-cols-3' : cols.length === 2 ? 'md:grid-cols-2' : ''}">
 			{#each cols as col, i (col.status)}
 				{const items = $derived(ROADMAP.filter((r) => r.status === col.status))}
-				{const shown = $derived(col.status === 'shipped' ? items.slice(-5).reverse() : items.slice(0, 5))}
+				{const limit = cols.length === 1 ? 8 : 5}
+				{const shown = $derived(col.status === 'shipped' ? items.slice(-limit).reverse() : items.slice(0, limit))}
 				<div {@attach reveal} data-reveal style="--reveal-delay: {i * 90}ms" class="rounded-2xl border border-ink-600 bg-ink-800/70 p-6">
 					<p class="flex items-center gap-2 font-medium {col.tone}">
 						<col.icon size={17} />
 						{ROADMAP_STATUS[col.status].label}
 						<span class="ml-auto font-mono text-xs text-ink-300">{items.length}</span>
 					</p>
-					<ul class="mt-5 space-y-3 text-sm">
+					<ul class="mt-5 space-y-3 text-sm {cols.length === 1 ? 'md:columns-2 md:gap-8 [&>li]:break-inside-avoid' : ''}">
 						{#each shown as item (item.title)}
 							<li class="flex gap-2.5 text-ink-100">
 								<span class="mt-[7px] h-1.5 w-1.5 shrink-0 rounded-full {col.status === 'shipped'
@@ -39,7 +41,7 @@
 								{item.title}
 							</li>
 						{/each}
-						{#if items.length > 5}<li class="pl-4 text-ink-300">and {items.length - 5} more</li>{/if}
+						{#if items.length > limit}<li class="pl-4 text-ink-300">and {items.length - limit} more</li>{/if}
 					</ul>
 				</div>
 			{/each}

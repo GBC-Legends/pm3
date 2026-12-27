@@ -1,20 +1,14 @@
 use clap::Parser;
-use pm3::{Cli, process_commands};
+use pm3::Cli;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
+    // Asked by the installer to tell which service layout this build expects.
     if args.len() == 2 && args[1] == "--installation-model" {
         println!("per-user-systemd-v1");
         return;
     }
 
-    if args.len() == 2 && (args[1] == "-v" || args[1] == "-V" || args[1] == "--version") {
-        println!("pm3 {}", env!("CARGO_PKG_VERSION"));
-        return;
-    }
-
-    let cli = Cli::parse();
-
-    process_commands(cli.command)
+    pm3::run(Cli::parse())
 }

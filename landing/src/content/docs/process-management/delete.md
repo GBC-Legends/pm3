@@ -12,7 +12,13 @@ pm3 delete api worker
 pm3 delete all
 ```
 
-`pm3 delete` stops the process if it is running and removes it from the daemon's list. `pm3 remove` and `pm3 rm` are aliases.
+`pm3 delete` stops the process if it is running and removes it from the daemon's list, printing one line per process. `pm3 remove` and `pm3 rm` are aliases.
+
+`pm3 delete all` lists the processes it would delete and asks for confirmation. Without a terminal — in a script or a pipe — it refuses unless you pass `--yes` (or `-y`):
+
+```sh
+pm3 delete all --yes
+```
 
 Deleting changes only the live list. If the process was part of your saved list, run `pm3 save` afterwards — otherwise it comes back the next time the saved list is restored.
 

@@ -1,34 +1,32 @@
 use crate::models::process::{PmProcessStatusInfo, ProcessStatus};
-use crate::utils::table::print_process_table;
+use crate::tcp_connector::{Result, send_command};
+use crate::utils::table;
+use pm3_common::protocol::Command;
 
-use std::io::Result;
+/// Every process, as the daemon reports it.
+pub fn fetch() -> Result<Vec<PmProcessStatusInfo>> {
+    let reply = send_command(Command::List)?;
+    // First line: the count; then one `key=value&...` line per process.
+    Ok(reply
+        .lines()
+        .skip(1)
+        .filter_map(|l| parse_process(l.as_bytes()))
+        .collect())
+}
 
-pub fn request_status() -> Result<()> {
-    let reply = crate::tcp_connector::send_command(pm3_common::protocol::Command::List)?;
-
-    let mut lines = reply.lines();
-
-    let first = lines.next().unwrap_or("");
-    let mut count = 0usize;
-
-    if first.starts_with("OK ") {
-        count = first[3..].trim().parse().unwrap_or(0);
+/// `pm3 list`.
+pub fn list() -> Result<()> {
+    let processes = fetch()?;
+    if crate::ui::json() {
+        let rows: Vec<_> = processes.iter().map(table::json_row).collect();
+        println!("{}", serde_json::Value::Array(rows));
+    } else {
+        print!("{}", table::render(&processes, crate::ui::width()));
     }
-
-    let mut processes = Vec::with_capacity(count);
-
-    for line in lines {
-        if let Some(p) = parse_process(line.as_bytes()) {
-            processes.push(p);
-        }
-    }
-
-    print_process_table(&processes);
-
     Ok(())
 }
 
-fn parse_process(line: &[u8]) -> Option<PmProcessStatusInfo> {
+pub(crate) fn parse_process(line: &[u8]) -> Option<PmProcessStatusInfo> {
     let mut id = 0;
     let mut name: Option<String> = None;
     let mut status = ProcessStatus::Stopped;
@@ -112,7 +110,7 @@ fn parse_process(line: &[u8]) -> Option<PmProcessStatusInfo> {
 fn atoi(bytes: &[u8]) -> u64 {
     let mut n = 0u64;
     for &b in bytes {
-        if b < b'0' || b > b'9' {
+        if !b.is_ascii_digit() {
             break;
         }
         n = n * 10 + (b - b'0') as u64;

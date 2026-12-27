@@ -21,10 +21,15 @@ pm3 monit
 
 | Key | Action |
 | --- | --- |
+| `?` | Show the keys; any key closes the help |
 | `↑` / `k` | Select the previous process |
 | `↓` / `j` | Select the next process |
+| `o` | Sort the process list: by id, CPU, memory or name |
 | `s` | Stop the selected process |
 | `r` | Restart the selected process |
+| `d` | Delete the selected process |
+| `/` | Filter the log panel: type text and press `Enter`; matching is case-insensitive. `Esc` clears the filter |
+| `e` | Show stdout and stderr, only stdout, or only stderr |
 | `PageUp` / `PageDown` | Scroll the log panel by a page; new output does not move the view |
 | `End` / `G` | Back to live output |
 | `Home` / `g` | Jump to the oldest loaded line |
@@ -32,6 +37,8 @@ pm3 monit
 | `w` | Turn line wrapping off or on |
 | `c` | Clear the log panel (the log files are not touched) |
 | `q` / `Esc` | Quit |
+
+`s`, `r` and `d` ask first: press `y` to go ahead, any other key to cancel.
 
 ## How it gets its data
 

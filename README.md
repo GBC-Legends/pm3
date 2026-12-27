@@ -42,7 +42,7 @@ Download `install.sh` from a compatible PM3 release and run:
 
 ```sh
 sudo sh install.sh --yes              # installs for the sudo caller
-pm3 start /absolute/path/to/app --name app
+pm3 start --name app /absolute/path/to/app
 pm3 save
 pm3 list
 ```
@@ -112,29 +112,177 @@ stopped. A service stop/restart terminates that user's managed process group.
 Manual daemon launches retain explicit `pm3 revive` behavior unless
 `PM3_RESTORE=1` is set.
 
+### Commands
+
+```sh
+pm3 start [OPTIONS] PROGRAM [ARGS...]   # start and keep running
+pm3 list                                # ls, status
+pm3 stop|restart|delete NAME|ID... | all
+pm3 logs [NAME...]                      # past lines, then follow
+pm3 describe NAME                       # show
+pm3 metrics NAME --since 300
+pm3 monit                               # full-screen monitor
+pm3 save | revive | check               # persistence
+pm3 import                              # move apps from PM2
+pm3 completions bash|zsh|fish|powershell|elvish
+```
+
+Aliases: `ls`/`status` (list), `rm`/`remove` (delete), `reload` (restart),
+`show` (describe), `dump` (save), `resurrect` (revive), `monitor` (monit),
+`clear` (flush). `pm3 --help` and `pm3 COMMAND --help` list every option.
+
+#### Starting
+
+As with PM2, pm3's own options are recognised anywhere before `--`, before or
+after the program (`--name api` and `--name=api` both work). Flags pm3 does not
+know, and everything after `--`, go to the program; use `--` to pass the
+program a flag pm3 also has:
+
+```sh
+pm3 start server.js --name api --port 3000     # server.js gets --port 3000
+pm3 start app.js --name api -- --name x        # app.js gets --name x
+pm3 start --interpreter /opt/venv/bin/python app.py
+pm3 start -n worker --env-file .env.prod -e QUEUE=emails ./bin/worker
+```
+
+| Option | Meaning |
+| --- | --- |
+| `-n`, `--name NAME` | Process name (default: the file name without extension) |
+| `--interpreter PROGRAM` | Run the script with this interpreter |
+| `--cwd DIR` | Working directory (default: the current one) |
+| `-e`, `--env KEY=VALUE` | Set a variable in the process's `.env` (repeatable) |
+| `--env-file FILE` | Add the `KEY=value` lines of a file to the `.env`; `--env` wins |
+| `-m`, `--max-size MB` | Rotate each log file at this size (1 to 65535; default 10) |
+| `--no-autorestart` | Do not restart the program when it exits on its own |
+| `--kill-timeout DURATION` | Wait after SIGTERM before SIGKILL (`10s`, `500ms`; default 5s) |
+| `--no-wait` | Do not watch the first second for a crash |
+
+Script paths are stored as absolute paths. Before sending anything, `pm3 start`
+checks that the program and its interpreter exist; afterwards it watches the
+process for about a second, and a program that exits at once is reported with
+its status, exit code, last stderr lines and log file.
+
+#### Listing
+
+```text
+ ID  NAME     STATUS          ↺  CPU       MEM          UPTIME   PID    USER
+  1  api      ● running       0  ▂  3.1%   ▅  84.0 MB   2h 4m    4121   app
+  2  worker   ✖ errored (1)  15  -         -            -        -      app
+  3  cron     ○ stopped       0  -         -            -        -      -
+1 running · 1 errored · 1 stopped   CPU 3.1%   MEM 84.0 MB
+```
+
+Statuses: `● running`, `○ stopped`, `◌ exited (code)` (automatic restarts
+off), `↻ restarting (code)`, `✖ errored (code)`. `PID` and `USER` are hidden
+on terminals narrower than 96 columns.
+
+#### Batch commands
+
+`start`, `stop`, `restart`, `delete`, `flush` and `revive` print one line per
+process, a summary for three or more targets, and exit with status 1 if any
+target failed:
+
+```text
+✔ api (1) restarted in 412 ms
+✔ web (2) stopped · was not running
+✖ wrker  no process named 'wrker'
+    processes  api (1), web (2), worker (3)
+    hint: did you mean 'worker'?
+```
+
+`pm3 delete all` asks for confirmation on a terminal and needs `--yes`
+otherwise.
+
+#### Errors
+
+Every error is a block: what happened, the details pm3 checked, and hints with
+the command to run next. For example, when the daemon is not running:
+
+```text
+✖ pm3: the pm3 daemon is not running
+  address    127.0.0.1:41235
+  cause      Connection refused (os error 111)
+  port from  /home/app/.pm3/config.proc (written 2h 4m ago)
+  hint: start it: sudo systemctl start pm3-app
+  hint: see why it stopped: systemctl status pm3-app  /  journalctl -u pm3-app -n 50
+```
+
+A command that is not found lists the `PATH` directories searched (and suggests
+`./name` if the file is in the current directory); a missing script interpreter
+suggests `--interpreter`; a file that is not executable or has no `#!` line
+suggests `chmod +x` or `--interpreter`; a CLI and daemon of different versions
+are told to update.
+
+#### Global options
+
+- `--json`: machine-readable output for `list`, `describe`, `metrics`, `check`,
+  `import --dry-run` and the batch commands. Errors become
+  `{"ok":false,"error":{"message":...,"details":...,"hints":...}}` with exit
+  status 1.
+- `--no-color`: no colours. Also off with `NO_COLOR=1`, `TERM=dumb`, or when the
+  output is not a terminal.
+- `--timeout DURATION`: how long to wait for the daemon (`30s`, `2m`). Default
+  10 s, 2 minutes for `stop`, `restart`, `delete` and `revive`.
+
+#### Shell completions
+
+```sh
+pm3 completions bash | sudo tee /etc/bash_completion.d/pm3 > /dev/null
+pm3 completions zsh > ~/.zfunc/_pm3            # any directory in $fpath
+pm3 completions fish > ~/.config/fish/completions/pm3.fish
+```
+
+#### Moving from PM2
+
+`pm3 import` reads `pm2 jlist` (or `--from ~/.pm2/dump.pm2`), prints a plan per
+app (the KDL file it will write, the names of the environment variables, and
+warnings for what pm3 does not have: cluster mode and `instances`, `watch`,
+`max_memory_restart`, `cron_restart`) and asks once (`--yes` skips the
+question). Then, one app at a time, it runs `pm2 stop ID` to free the port,
+starts the app under pm3 with the same interpreter, `node_args`, script,
+arguments, directory, environment (without PM2's own variables) and restart
+settings, and watches the first second. If the app does not stay up, it is
+removed from pm3 and `pm2 restart ID` brings it back, with the reason shown.
+Apps that are not running in PM2 are created stopped.
+
+```sh
+pm3 import --dry-run          # show the plan, change nothing
+pm3 import api worker         # only these apps
+pm3 import --yes --delete-from-pm2
+```
+
+PM2 definitions are left stopped unless `--delete-from-pm2`; `--pm2 PATH` names
+the pm2 binary. At the end pm3 saves its list and prints the next steps
+(`pm2 save`, `pm2 delete NAME`, `pm2 unstartup`).
+
 ### Restarts and stopping
 
 An application that exits on its own is restarted automatically, after a delay
 that starts at 100 ms and doubles up to 15 s. The delay resets after a run lasts
 at least `min_uptime_ms` (1 s). After `max_restarts` (15) consecutive short runs
-PM3 stops trying and `pm3 list` shows `ERRORED`; `pm3 start NAME` or
-`pm3 restart NAME` tries again. The `↺` column counts automatic restarts.
+PM3 stops trying and `pm3 list` shows `✖ errored`; `pm3 start NAME` or
+`pm3 restart NAME` tries again. The `↺` column counts automatic restarts. `pm3 start --no-autorestart`
+turns restarts off; the process then shows `◌ exited (code)`.
 
 `pm3 stop` and `pm3 restart` send SIGTERM to the application's process group,
-wait up to `kill_timeout_ms` (5 s), then SIGKILL whatever remains. On Windows the
+wait up to `kill_timeout_ms` (5 s, `pm3 start --kill-timeout` to change), then
+SIGKILL whatever remains. On Windows the
 process is terminated immediately.
 
-`pm3 save` writes one KDL file per process to `~/.pm3/configs/NAME.kdl` (the
-previous set is kept in `~/.pm3/configs.old`). It stores the state you asked for:
-a process that crashed is still saved as active. Each argument is its own
+### Saved definitions
+
+`pm3 save` writes one KDL file per process to `~/.pm3/configs/NAME.kdl`. The
+file name must be the process name. It stores the state you asked for: a
+process that crashed is still saved as active. Each argument is its own
 string, so spaces inside one argument are preserved. A process keeps its id
-across `pm3 save`, `pm3 revive` and daemon restarts. Settings can be edited
-there, followed by `pm3 revive`; only `exec` and `cwd` are required:
+across `pm3 save`, `pm3 revive` and daemon restarts.
 
 ```kdl
-process "api" id=3 {
+// pm3 process definition. Edit it, then run `pm3 revive`.
+// Environment variables: ~/.pm3/processes/api/.env
+process "api" format=2 id=3 {
     exec "/usr/bin/node"
-    args "server.js" "--motd" "hello world"
+    args "/srv/api/server.js" "--motd" "hello world"
     cwd "/srv/api"
     active #true
     restart autorestart=#true max-restarts=15 min-uptime-ms=1000
@@ -143,8 +291,40 @@ process "api" id=3 {
 }
 ```
 
-A mistake in a file (unknown setting, wrong type, missing `exec`) is reported
-in the daemon log with its line number, and that process is skipped.
+The format is strict. Every setting is required, each exactly once: `exec`,
+`args` (a bare `args` line when there are none), `cwd`, `active`, `restart`
+with all three properties, `kill-timeout-ms` and `max-log-size-mb`. A file that
+lost a line must never silently become a different process, as it would in a
+format where a missing key falls back to a default. A missing or repeated
+setting, an unknown one (with a "did you mean"), a value out of range
+(`kill-timeout-ms` at most 3600000, `max-restarts` at most 10000,
+`min-uptime-ms` at most 86400000, `max-log-size-mb` 1 to 65535) or a process
+name that does not match the file name is an error with its line number.
+
+Files without `format=` were written by pm3 0.3, which left out `args` when
+empty and `max-log-size-mb` at its default: they still load with those two
+defaults, everything else is still required, and the daemon rewrites them as
+`format=2`. A higher format number is refused as written by a newer pm3.
+
+Files are written atomically (temporary file, fsync, rename), and `pm3 save`
+swaps the whole directory at once, keeping the previous set in
+`~/.pm3/configs.old`; an interrupted swap is finished when the daemon next
+reads the directory.
+
+`pm3 check [FILES]` validates the files locally, without the daemon, and exits
+with status 1 if any is invalid:
+
+```text
+✔ api.kdl  /usr/bin/node · active
+✖ worker.kdl
+    line 7: unknown setting 'kill-timout-ms' (did you mean 'kill-timeout-ms'?); settings: exec, args, cwd, active, restart, kill-timeout-ms, max-log-size-mb
+2 checked, 1 invalid · pm3 revive changes nothing while a file is invalid
+```
+
+`pm3 revive` is all or nothing: if any file is invalid, nothing is stopped or
+changed, and the error lists every bad file with its line. At daemon boot,
+valid files are started and invalid ones are skipped with their error in the
+daemon log.
 
 ### Environment
 
@@ -156,8 +336,9 @@ start and restart, so edit it and run `pm3 restart NAME`.
 `pm3 start` creates it (mode 0600) from a small base taken from the daemon's
 environment (`PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LANGUAGE`, `LC_ALL`,
 `TZ`, `TMPDIR`; on Windows the system variables programs need), the app
-defaults from `pm3.env`, `PYTHONUNBUFFERED=1`, and the `--env KEY=VALUE` values
-(repeatable). An existing file is kept, with `--env` values set in it.
+defaults from `pm3.env`, `PYTHONUNBUFFERED=1`, the variables of `--env-file
+FILE`, and the `--env KEY=VALUE` values (repeatable). An existing file is kept,
+with the `--env-file` and `--env` values set in it.
 
 ```sh
 # ~/.pm3/processes/api/.env
@@ -181,9 +362,20 @@ CPU and memory are sampled every second and kept for 24 hours in
 `~/.pm3/processes/NAME/metrics.pm3m`: a fixed-size (864 KiB) columnar ring with
 one column each for timestamps, CPU and memory. A sample overwrites the one from
 the same second a day earlier, so the file never grows and needs no cleanup.
-`pm3 metrics NAME --since 300` prints the last 5 minutes; `pm3 monit` draws them.
+`pm3 metrics NAME --since 300` prints the last 5 minutes as a table with small
+CPU and memory bars and an average/peak footer; `pm3 monit` draws them.
 `pm3 delete` removes the file. Metrics in the SQLite database of 0.2
 (`~/.pm3/metrics.db`) are not carried over; the daemon deletes that file.
+
+#### Metrics store
+
+[`benches/metrics-store`](benches/metrics-store/README.md) measures the ring
+file against the SQLite store of 0.2 on the same workload (WSL2, Debian, ext4).
+Paced like the daemon with 20 processes, the ring file writes 7.7 KB/s to disk
+against 106.6 KB/s for SQLite (652 MB vs 8 996 MB a day, 14× less); replaying a
+day, its batch p99 is 19 µs vs 2 921 µs, and reading the last hour takes 10 µs
+vs 297 µs. It gives up ad-hoc queries, and the 24 h window and 1 s resolution
+are fixed.
 
 ### Logs
 
@@ -192,7 +384,14 @@ file that would grow past `max_log_size` MiB (10 by default, `pm3 start
 --max-size N` to change) is rotated: it becomes `stdout.1.log.gz`, older archives
 move up to `stdout.5.log.gz`, and the oldest is deleted. Read archives with
 `zless`. `pm3 logs` shows past lines from the current file, then follows live
-output line by line.
+output line by line. The daemon flushes its buffers before the past lines are
+read, so recent output appears at once.
+
+Each line is prefixed with `name │` in a stable colour per process; stderr lines
+are marked with a red `┃`. Options: `-n`/`--lines N` (past lines per stream,
+default 25), `--err` or `--out` (one stream), `-t`/`--timestamp` (`HH:MM:SS`
+UTC on live lines), `--nostream` (print the tail and exit) and `--raw` (no
+prefix).
 
 Definitions saved by older versions (`NAME.json` from 0.2, `NAME.proc` from 0.1)
 are converted when the daemon reads them: written as `NAME.kdl`, their
@@ -200,7 +399,8 @@ variables moved into the process's `.env`, the old file removed. A file that can
 in the daemon log. Process names may contain letters, digits, `.`, `_` and `-`.
 
 The CLI and daemon must be the same version. An older `pm3` talking to a newer
-daemon is told to update.
+daemon is told to update; after an update, a daemon that is still the old one
+is reported with a hint to restart it.
 
 On Linux, SIGTERM/SIGINT and `systemctl stop`/`restart` stop the daemon's command
 loop, send SIGTERM to each application's process group, and allow up to 10 seconds

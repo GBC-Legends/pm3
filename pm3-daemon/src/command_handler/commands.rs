@@ -31,6 +31,8 @@ pub enum RunnerCommand {
     Logs {
         lines: u64,
         programs: Vec<String>,
+        /// Keep sending live output after the past lines.
+        follow: bool,
         stream: mpsc::Sender<anyhow::Result<LogChunk>>,
     },
     Restart {
