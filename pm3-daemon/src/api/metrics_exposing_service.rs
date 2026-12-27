@@ -16,7 +16,8 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use tower_http::cors::CorsLayer;
 
 use crate::logging::LogChunk;
-use crate::logging::logging_subscription::LoggingSubscriptionAction;
+use crate::logging::logging_service::LoggingService;
+use crate::logging::logging_subscription::{LoggingSubscriptionAction, SUB_QUEUE_LEN};
 
 #[derive(Clone)]
 pub struct ExposingService {
@@ -141,7 +142,26 @@ impl ExposingService {
         let (tx_stream, rx_stream) = mpsc::unbounded_channel::<Result<Bytes, Infallible>>();
 
         tokio::spawn(async move {
-            let (tx_logs, mut rx_logs) = mpsc::unbounded_channel::<LogChunk>();
+            let ids: Vec<u64> = params.0.iter().filter_map(|p| p.parse().ok()).collect();
+            let lines = params.1.min(pm3_common::protocol::MAX_LOG_LINES) as usize;
+
+            // Past lines first, read in their own task as `pm3 logs` does.
+            let (tail_tx, mut tail_rx) = mpsc::channel(SUB_QUEUE_LEN);
+            let tail_ids = ids.clone();
+            tokio::spawn(async move {
+                for idx in tail_ids {
+                    if !LoggingService::send_tail(idx, lines, &tail_tx).await {
+                        return;
+                    }
+                }
+            });
+            while let Some(Ok(LogChunk::Line(line))) = tail_rx.recv().await {
+                if tx_stream.send(Ok(Bytes::from(line))).is_err() {
+                    return;
+                }
+            }
+
+            let (tx_logs, mut rx_logs) = mpsc::channel::<LogChunk>(SUB_QUEUE_LEN);
 
             let sub_id: String = rand::thread_rng()
                 .sample_iter(&Alphanumeric)
@@ -152,8 +172,7 @@ impl ExposingService {
             let subscription = LoggingSubscriptionAction::Subscribe {
                 id: sub_id.clone(),
                 tx: tx_logs,
-                programs: params.0,
-                lines: params.1,
+                programs: ids.into_iter().collect(),
             };
 
             if shared_logging.send(subscription).await.is_err() {

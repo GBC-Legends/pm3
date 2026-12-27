@@ -1326,16 +1326,16 @@ fn current_since() -> u64 {
         .saturating_sub(HISTORY_POINTS as u64)
 }
 
-/// Parses one `LOG <id> <stream> <text>` message from the daemon. The text can hold
-/// several lines when the process wrote them in one go, so each becomes its own entry.
+/// Parses one `LOG <id> <stream>[@<ms>] <text>` message from the daemon. The text
+/// can hold several lines when the process wrote them in one go, so each becomes
+/// its own entry.
 fn parse_log_message(rest: &str) -> Vec<LogEntry> {
-    let mut parts = rest.splitn(3, ' ');
-    let id = parts.next().and_then(|id| id.parse::<u64>().ok());
-    let stderr = parts.next().unwrap_or("").eq_ignore_ascii_case("stderr");
+    let Some(log) = pm3_common::protocol::parse_log_line(rest) else {
+        return Vec::new();
+    };
+    let (id, stderr) = (Some(log.id), log.stderr);
 
-    parts
-        .next()
-        .unwrap_or("")
+    log.text
         .split('\n')
         .map(sanitize_log_text)
         .filter(|text| !text.trim().is_empty())
@@ -1610,7 +1610,7 @@ mod tests {
         assert_eq!(e.text, "  at main (app.js:1)");
         assert!(parse_log_message("3 stdout ").is_empty());
 
-        let joined = parse_log_message("1 stdout first line\r\nsecond line\n");
+        let joined = parse_log_message("1 stdout@1700000000000 first line\r\nsecond line\n");
         let texts: Vec<_> = joined.iter().map(|e| e.text.as_str()).collect();
         assert_eq!(texts, vec!["first line", "second line"]);
     }

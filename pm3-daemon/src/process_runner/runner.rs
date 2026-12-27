@@ -3,12 +3,15 @@ use crate::logging::LogChunk;
 use crate::logging::logging_service::LoggingService;
 use crate::logging::logging_subscription::{LoggingSubscriptionAction, SUB_QUEUE_LEN};
 use crate::metrics::metrics_service::MetricsService;
+use crate::models::pm3_config::PmProcessConfig;
 use crate::process_runner::idx;
 use crate::process_runner::pm3_process::PmProcess;
 use crate::utils::pm3_safe_dir;
 use anyhow::Result;
+use pm3_common::config::LOG_ARCHIVES;
 use pm3_common::protocol::MAX_LOG_LINES;
 use rand::{Rng, distributions::Alphanumeric};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use sysinfo::System;
 use tokio::sync::{mpsc, oneshot};
@@ -38,6 +41,43 @@ fn capitalize(s: &str) -> String {
     match c.next() {
         Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
         None => String::new(),
+    }
+}
+
+/// Ids for processes created from saved configs: each keeps its saved id
+/// unless another config already took it or, on `revive`, a previous process
+/// with a different name had it (its late log output must not land in the new
+/// process's files). The rest get fresh ids above every saved one.
+fn assign_ids(configs: &[PmProcessConfig], previous: &HashMap<u64, Arc<str>>) -> Vec<u64> {
+    for id in configs.iter().filter_map(|c| c.id) {
+        idx::reserve(id);
+    }
+    let mut used = HashSet::new();
+    configs
+        .iter()
+        .map(|cfg| match cfg.id {
+            Some(id)
+                if id > 0
+                    && previous.get(&id).is_none_or(|n| **n == *cfg.proc_name)
+                    && used.insert(id) =>
+            {
+                id
+            }
+            _ => {
+                let id = idx::alloc_id();
+                used.insert(id);
+                id
+            }
+        })
+        .collect()
+}
+
+/// Drops what the daemon keeps about a removed process: log bookkeeping (its
+/// `pm3 logs` readers get EOF) and its metrics history. Log files stay.
+async fn forget(subs: &mpsc::Sender<LoggingSubscriptionAction>, idx: u64) {
+    let _ = subs.send(LoggingSubscriptionAction::Forget { idx }).await;
+    if let Err(e) = MetricsService::forget(idx).await {
+        eprintln!("[pm3] could not drop metrics of process {idx}: {e}");
     }
 }
 
@@ -116,9 +156,10 @@ impl ProcessRunner {
 
     pub async fn restore(&mut self) -> Result<()> {
         let configs = crate::utils::pm3_safe_cfg_handler::parse_configs()?;
+        let ids = assign_ids(&configs, &HashMap::new());
         let mut metrics = Vec::with_capacity(configs.len());
-        for cfg in configs {
-            let process = PmProcess::new(cfg, idx::alloc_id());
+        for (cfg, id) in configs.into_iter().zip(ids) {
+            let process = PmProcess::new(cfg, id);
             metrics.push((process.idx, process.proc_name.to_string()));
             self.processes.push(Arc::new(process));
         }
@@ -258,6 +299,7 @@ impl ProcessRunner {
                     return Ok(());
                 }
 
+                // Ids are the daemon's to give; one in the request is ignored.
                 let process = PmProcess::new(config, idx::alloc_id());
 
                 if let Err(e) = process.awake().await {
@@ -410,8 +452,14 @@ impl ProcessRunner {
                 for p in &procs {
                     p.set_desired_active(false).await;
                 }
-                Self::spawn_batch(procs, missing, "deleted", reply, |p| async move {
-                    p.terminate(None).await.map(|_| true)
+                let subs = self.subs_sender.clone();
+                Self::spawn_batch(procs, missing, "deleted", reply, move |p| {
+                    let subs = subs.clone();
+                    async move {
+                        p.terminate(None).await?;
+                        forget(&subs, p.idx).await;
+                        Ok(true)
+                    }
                 });
                 Ok(())
             }
@@ -440,6 +488,11 @@ impl ProcessRunner {
 
                 Ok(())
             }
+            RunnerCommand::Describe { target, reply } => {
+                let result = self.describe(&target, system).await;
+                let _ = reply.send(result);
+                Ok(())
+            }
             RunnerCommand::Dump { reply } => {
                 let result = self.dump().await;
                 let _ = reply.send(result);
@@ -451,6 +504,28 @@ impl ProcessRunner {
                 Ok(())
             }
         }
+    }
+
+    /// Status, full definition and log locations of one process, as JSON.
+    async fn describe(&self, target: &str, system: &mut System) -> anyhow::Result<String> {
+        if target.is_empty() || target == "all" {
+            anyhow::bail!("describe takes one process id or name");
+        }
+        let (procs, _) = self.resolve(&[target.to_string()]);
+        let Some(p) = procs.first() else {
+            anyhow::bail!("{target}: not found");
+        };
+        let mut out = p.get_current_status(system).await?.to_json();
+        let config = p.config().await;
+        let (stdout, stderr) = LoggingService::log_paths(&config.proc_name);
+        out["logs"] = serde_json::json!({
+            "stdout": stdout,
+            "stderr": stderr,
+            "rotate_bytes": config.max_log_bytes(),
+            "archives": LOG_ARCHIVES,
+        });
+        out["config"] = serde_json::to_value(&config)?;
+        Ok(out.to_string())
     }
 
     /// Writes every definition into `configs.new`, then swaps it in place:
@@ -484,11 +559,17 @@ impl ProcessRunner {
         ))
     }
 
-    /// Replaces the running set with the saved definitions. Ids keep growing so
-    /// log and metric records of the old processes are never reused.
+    /// Replaces the running set with the saved definitions, which keep their
+    /// saved ids. The previous processes are stopped first; whatever the daemon
+    /// kept about ones that do not come back is dropped.
     async fn revive(&mut self) -> anyhow::Result<String> {
         let configs = crate::utils::pm3_safe_cfg_handler::parse_configs()?;
 
+        let previous: HashMap<u64, Arc<str>> = self
+            .processes
+            .iter()
+            .map(|p| (p.idx, p.proc_name.clone()))
+            .collect();
         let mut stops = JoinSet::new();
         for proc in self.processes.drain(..) {
             stops.spawn(async move { (proc.proc_name.clone(), proc.terminate(None).await) });
@@ -503,9 +584,13 @@ impl ProcessRunner {
         }
 
         let cnt = configs.len();
+        let ids = assign_ids(&configs, &previous);
+        for old in previous.keys().filter(|id| !ids.contains(id)) {
+            forget(&self.subs_sender, *old).await;
+        }
         let mut metrics_processes = Vec::with_capacity(cnt);
-        for cfg in configs {
-            let process = PmProcess::new(cfg, idx::alloc_id());
+        for (cfg, id) in configs.into_iter().zip(ids) {
+            let process = PmProcess::new(cfg, id);
             metrics_processes.push((process.idx, process.proc_name.to_string()));
             self.processes.push(Arc::new(process));
         }
@@ -518,5 +603,46 @@ impl ProcessRunner {
             msg.push_str(&format!("; failed to stop: {}", failed.join("; ")));
         }
         Ok(msg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(name: &str, id: Option<u64>) -> PmProcessConfig {
+        let root = if cfg!(windows) { "C:\\x" } else { "/x" };
+        let mut c = PmProcessConfig::new(name.into(), root.into(), root.into(), vec![]);
+        c.id = id;
+        c
+    }
+
+    #[test]
+    fn saved_ids_are_kept_and_conflicts_get_fresh_ones() {
+        let configs = [
+            cfg("a", Some(5000)),
+            cfg("b", None),
+            cfg("c", Some(5000)),
+            cfg("d", Some(4000)),
+        ];
+        let ids = assign_ids(&configs, &HashMap::new());
+        assert_eq!(ids[0], 5000);
+        assert_eq!(ids[3], 4000);
+        assert!(ids[1] > 5000 && ids[2] > 5000 && ids[1] != ids[2]);
+        // Later allocations never collide with a kept id.
+        assert!(idx::alloc_id() > 5000);
+    }
+
+    #[test]
+    fn revive_does_not_hand_a_previous_processes_id_to_another_name() {
+        let previous = HashMap::from([(7000, Arc::<str>::from("old"))]);
+        let ids = assign_ids(
+            &[cfg("new", Some(7000)), cfg("old2", Some(7001))],
+            &previous,
+        );
+        assert_ne!(ids[0], 7000);
+        assert_eq!(ids[1], 7001);
+        let ids = assign_ids(&[cfg("old", Some(7000))], &previous);
+        assert_eq!(ids, [7000]);
     }
 }

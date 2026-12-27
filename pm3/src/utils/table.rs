@@ -134,7 +134,10 @@ pub fn print_process_table(processes: &[PmProcessStatusInfo]) {
                     Some(code) => format!("EXITED ({})", code),
                     None => "EXITED".into(),
                 },
-                ProcessStatus::Restarting => "RESTARTING".into(),
+                ProcessStatus::Restarting => match p.last_exit {
+                    Some(code) => format!("RESTARTING ({})", code),
+                    None => "RESTARTING".into(),
+                },
                 ProcessStatus::Errored => match p.exit_code {
                     Some(code) => format!("ERRORED ({})", code),
                     None => "ERRORED".into(),

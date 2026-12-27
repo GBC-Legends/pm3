@@ -2,14 +2,14 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::fs::File;
 use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
-use tokio::sync::Mutex as TokioMutex;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 use crate::logging::logging_instance::{LogMsg, LoggingInstance};
 use crate::logging::logging_subscription::{LoggingSubscription, LoggingSubscriptionAction};
@@ -21,7 +21,6 @@ pub struct LoggingService;
 static GLOBAL_TX: OnceLock<Mutex<Option<mpsc::Sender<LogMsg>>>> = OnceLock::new();
 static READERS: OnceLock<Mutex<JoinSet<std::io::Result<()>>>> = OnceLock::new();
 pub static IDX_TO_META: OnceLock<Mutex<HashMap<u64, ProcLogMeta>>> = OnceLock::new();
-static LOGS_SUBSCRIPTIONS: OnceLock<TokioMutex<Vec<LoggingSubscription>>> = OnceLock::new();
 
 /// Chunks of at most 8 KiB read from application pipes and not yet buffered.
 const LOG_QUEUE_LEN: usize = 64;
@@ -32,10 +31,93 @@ const BASE_BUF_CAP: usize = 4096;
 const CHUNK_SIZE: usize = 8192;
 /// `pm3 logs` looks back at most this far into a log file.
 const MAX_TAIL_BYTES: u64 = 16 * 1024 * 1024;
+/// A line still unfinished after this long is sent to readers as it is.
+const PARTIAL_WAIT: Duration = Duration::from_millis(200);
 
 type FileCache = HashMap<u64, (Option<tokio::fs::File>, Option<tokio::fs::File>)>;
 type BufCache = HashMap<u64, (Vec<u8>, Vec<u8>)>;
 type Activity15s = HashMap<u64, (u64, u64)>;
+
+/// Output not yet sent to `pm3 logs` readers because its last line is not
+/// finished, with the time that line started.
+#[derive(Default)]
+struct Partial {
+    bytes: Vec<u8>,
+    since: Option<Instant>,
+}
+type Partials = HashMap<(u64, StreamKind), Partial>;
+
+fn unix_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+/// Sends whole lines (one or more) of process `idx` to its readers as
+/// `<idx> <stream>@<unix_ms> <text>`.
+fn offer_lines(subs: &mut [LoggingSubscription], idx: u64, stream: StreamKind, bytes: &[u8]) {
+    let line = format!(
+        "{idx} {}@{} {}",
+        stream.name(),
+        unix_ms(),
+        String::from_utf8_lossy(bytes)
+    );
+    for sub in subs.iter_mut().filter(|sub| sub.programs.contains(&idx)) {
+        sub.offer(idx, &line);
+    }
+}
+
+/// Adds output to the reader-side buffer and sends every finished line. An
+/// unfinished line waits for the rest, unless it is already a chunk long.
+fn frame_output(
+    subs: &mut [LoggingSubscription],
+    partials: &mut Partials,
+    idx: u64,
+    stream: StreamKind,
+    bytes: &[u8],
+    now: Instant,
+) {
+    let partial = partials.entry((idx, stream)).or_default();
+    partial.bytes.extend_from_slice(bytes);
+    if let Some(pos) = partial.bytes.iter().rposition(|&b| b == b'\n') {
+        let rest = partial.bytes.split_off(pos + 1);
+        let lines = std::mem::replace(&mut partial.bytes, rest);
+        offer_lines(subs, idx, stream, &lines);
+        partial.since = None;
+    }
+    if partial.bytes.len() >= CHUNK_SIZE {
+        offer_lines(subs, idx, stream, &partial.bytes);
+        partial.bytes.clear();
+        partial.since = None;
+    }
+    if !partial.bytes.is_empty() && partial.since.is_none() {
+        partial.since = Some(now);
+    }
+}
+
+/// Sends lines that stayed unfinished for `PARTIAL_WAIT`; returns when the
+/// next one is due.
+fn flush_partials(
+    subs: &mut [LoggingSubscription],
+    partials: &mut Partials,
+    now: Instant,
+) -> Option<Instant> {
+    let mut next: Option<Instant> = None;
+    for (&(idx, stream), partial) in partials.iter_mut() {
+        let Some(since) = partial.since else { continue };
+        if since + PARTIAL_WAIT <= now {
+            offer_lines(subs, idx, stream, &partial.bytes);
+            partial.bytes.clear();
+            partial.since = None;
+        } else {
+            let due = since + PARTIAL_WAIT;
+            next = Some(next.map_or(due, |n| n.min(due)));
+        }
+    }
+    partials.retain(|_, p| !p.bytes.is_empty());
+    next
+}
 
 impl LoggingService {
     pub fn init() -> (
@@ -52,7 +134,6 @@ impl LoggingService {
         let _ = GLOBAL_TX.set(Mutex::new(Some(tx)));
         let _ = READERS.set(Mutex::new(JoinSet::new()));
         let _ = IDX_TO_META.set(Mutex::new(HashMap::new()));
-        let _ = LOGS_SUBSCRIPTIONS.set(TokioMutex::new(Vec::new()));
 
         (rx, logs_tx, logs_rx)
     }
@@ -64,14 +145,26 @@ impl LoggingService {
         }
     }
 
-    fn init_paths(idx: u64, proc_name: &str, max_log_size: Option<u64>) -> (PathBuf, PathBuf) {
-        let map = IDX_TO_META.get().expect("IDX_TO_META not initialized");
-        let mut map = map.lock().expect("IDX_TO_META poisoned");
+    /// Where a process's current stdout and stderr logs are.
+    pub fn log_paths(proc_name: &str) -> (PathBuf, PathBuf) {
+        let logs_dir = pm3_safe_dir::pm3_home_dir_safe()
+            .join("processes")
+            .join(proc_name);
+        (logs_dir.join("stdout.log"), logs_dir.join("stderr.log"))
+    }
 
-        let pm3_home_dir = pm3_safe_dir::pm3_home_dir_safe();
-        let logs_dir = pm3_home_dir.join("processes").join(&proc_name);
-        let stdout_path = logs_dir.join("stdout.log");
-        let stderr_path = logs_dir.join("stderr.log");
+    fn init_paths(
+        idx: u64,
+        proc_name: &str,
+        max_log_size: Option<u64>,
+    ) -> std::io::Result<(PathBuf, PathBuf)> {
+        let mut map = IDX_TO_META
+            .get()
+            .ok_or_else(|| std::io::Error::other("log service is not initialized"))?
+            .lock()
+            .map_err(|_| std::io::Error::other("log path registry poisoned"))?;
+
+        let (stdout_path, stderr_path) = Self::log_paths(proc_name);
 
         map.insert(
             idx,
@@ -82,17 +175,19 @@ impl LoggingService {
                 max_log_size,
             },
         );
-        (stdout_path, stderr_path)
+        Ok((stdout_path, stderr_path))
     }
 
     fn ensure_paths(idx: u64) -> Option<(PathBuf, PathBuf)> {
-        let map = IDX_TO_META.get().expect("PATH_MAP not initialized");
-        let map = map.lock().expect("PATH_MAP poisoned");
+        let map = IDX_TO_META.get()?.lock().ok()?;
+        map.get(&idx)
+            .map(|meta| (meta.stdout_path.clone(), meta.stderr_path.clone()))
+    }
 
-        return match map.get(&idx) {
-            Some(meta) => Some((meta.stdout_path.clone(), meta.stderr_path.clone())),
-            None => None,
-        };
+    fn forget_paths(idx: u64) {
+        if let Some(mut map) = IDX_TO_META.get().and_then(|m| m.lock().ok()) {
+            map.remove(&idx);
+        }
     }
 
     async fn ensure_exists_or_reopen(
@@ -182,8 +277,9 @@ impl LoggingService {
         }
 
         let Some((stdout_path, stderr_path)) = Self::ensure_paths(idx) else {
+            // Late output of a deleted process.
             buf_cache.remove(&idx);
-            anyhow::bail!("no log paths registered for process {idx}; dropped its buffered output");
+            return Ok(());
         };
 
         Self::ensure_exists_or_reopen(idx, &stdout_path, &stderr_path, file_cache).await;
@@ -370,6 +466,9 @@ impl LoggingService {
         let mut file_cache: FileCache = HashMap::new();
         let mut buf_cache: BufCache = HashMap::new();
         let mut activity_15s: Activity15s = HashMap::new();
+        let mut subs: Vec<LoggingSubscription> = Vec::new();
+        let mut partials: Partials = HashMap::new();
+        let mut partial_due: Option<Instant> = None;
 
         loop {
             tokio::select! {
@@ -404,19 +503,15 @@ impl LoggingService {
                                 }
                             }
 
-                            let mut subs = LOGS_SUBSCRIPTIONS.get().expect("LoggingService::init() must be called before subscribing to logs").lock()
-                                .await;
-
-                            // Format the line only when someone is following this process.
+                            // Frame lines only while someone follows this process.
                             if subs.iter().any(|sub| sub.programs.contains(&msg.idx)) {
-                                let stream = match msg.stream {
-                                    StreamKind::Stdout => "stdout",
-                                    StreamKind::Stderr => "stderr",
-                                };
-                                let line = format!("{} {} {}", msg.idx, stream, String::from_utf8_lossy(&msg.bytes));
-                                for sub in subs.iter_mut().filter(|sub| sub.programs.contains(&msg.idx)) {
-                                    sub.offer(msg.idx, &line);
+                                let now = Instant::now();
+                                frame_output(&mut subs, &mut partials, msg.idx, msg.stream, &msg.bytes, now);
+                                if partial_due.is_none() && partials.get(&(msg.idx, msg.stream)).is_some_and(|p| !p.bytes.is_empty()) {
+                                    partial_due = Some(now + PARTIAL_WAIT);
                                 }
+                            } else if !partials.is_empty() {
+                                partials.remove(&(msg.idx, msg.stream));
                             }
                         }
                         None => {
@@ -440,13 +535,23 @@ impl LoggingService {
                     match sub {
                         LoggingSubscriptionAction::Subscribe { id, tx, programs } => {
                             println!("Subscription: id={}, programs={:?}", id, programs);
-                            LOGS_SUBSCRIPTIONS.get().expect("LoggingService::init() must be called before subscribing to logs").lock()
-                                .await.push(LoggingSubscription { id, tx, programs, dropped: 0 });
+                            subs.push(LoggingSubscription { id, tx, programs, dropped: 0 });
                         }
                         LoggingSubscriptionAction::Unsubscribe { id } => {
                             println!("Unsubscribe: id={}", id);
-                            LOGS_SUBSCRIPTIONS.get().expect("LoggingService::init() must be called before subscribing to logs").lock()
-                                .await.retain(|sub| sub.id != id);
+                            subs.retain(|sub| sub.id != id);
+                        }
+                        LoggingSubscriptionAction::Forget { idx } => {
+                            if let Err(error) = Self::flush_proc(idx, &mut buf_cache, &mut file_cache).await {
+                                eprintln!("[pm3] log flush failed for {idx}: {error:#}");
+                            }
+                            buf_cache.remove(&idx);
+                            file_cache.remove(&idx);
+                            activity_15s.remove(&idx);
+                            partials.retain(|(i, _), _| *i != idx);
+                            Self::forget_paths(idx);
+                            // Dropping a reader's sender ends its stream.
+                            subs.retain_mut(|sub| !(sub.programs.remove(&idx) && sub.programs.is_empty()));
                         }
                         LoggingSubscriptionAction::Truncate { id, programs, oneshot_tx } => {
                             println!("Truncate: id={}", id);
@@ -491,6 +596,10 @@ impl LoggingService {
                             }
                         }
                     }
+                }
+
+                _ = async { tokio::time::sleep_until(partial_due.unwrap_or_else(Instant::now)).await }, if partial_due.is_some() => {
+                    partial_due = flush_partials(&mut subs, &mut partials, Instant::now());
                 }
 
                 _ = tick.tick() => {
@@ -550,7 +659,10 @@ impl LoggingService {
             .and_then(|tx| tx.lock().ok().and_then(|tx| tx.clone()))
             .ok_or_else(|| std::io::Error::other("log service is not running"))?;
 
-        let _ = Self::init_paths(idx, proc_name, max_log_size);
+        let (stdout_path, stderr_path) = Self::init_paths(idx, proc_name, max_log_size)?;
+        // Finish any rotation a previous daemon left half-done.
+        crate::logging::logging_rotator::queue_archive(&stdout_path);
+        crate::logging::logging_rotator::queue_archive(&stderr_path);
 
         let mut readers = READERS
             .get()
@@ -603,6 +715,57 @@ mod tests {
             ["7 stdout a\n", "7 stdout b\n"]
         );
         assert!(tail_of(b"", 3).await.is_empty());
+    }
+
+    fn reader() -> (Vec<LoggingSubscription>, mpsc::Receiver<LogChunk>) {
+        let (tx, rx) = mpsc::channel(64);
+        let sub = LoggingSubscription {
+            id: "t".into(),
+            tx,
+            programs: HashSet::from([1]),
+            dropped: 0,
+        };
+        (vec![sub], rx)
+    }
+
+    fn texts(rx: &mut mpsc::Receiver<LogChunk>) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(LogChunk::Line(l)) = rx.try_recv() {
+            let (head, text) = l.split_once(' ').unwrap().1.split_once(' ').unwrap();
+            assert!(head.starts_with("stdout@"), "{l}");
+            out.push(text.to_string());
+        }
+        out
+    }
+
+    #[test]
+    fn readers_get_whole_lines_and_unfinished_ones_after_a_pause() {
+        let (mut subs, mut rx) = reader();
+        let mut partials = Partials::new();
+        let t0 = Instant::now();
+        let out = StreamKind::Stdout;
+        frame_output(&mut subs, &mut partials, 1, out, b"hel", t0);
+        assert!(texts(&mut rx).is_empty());
+        frame_output(&mut subs, &mut partials, 1, out, b"lo\nwor", t0);
+        frame_output(&mut subs, &mut partials, 1, out, b"ld\nx\ny\n", t0);
+        assert_eq!(texts(&mut rx), ["hello\n", "world\nx\ny\n"]);
+
+        frame_output(&mut subs, &mut partials, 1, out, b"prompt> ", t0);
+        assert_eq!(
+            flush_partials(&mut subs, &mut partials, t0),
+            Some(t0 + PARTIAL_WAIT)
+        );
+        assert!(texts(&mut rx).is_empty());
+        assert_eq!(
+            flush_partials(&mut subs, &mut partials, t0 + PARTIAL_WAIT),
+            None
+        );
+        assert_eq!(texts(&mut rx), ["prompt> "]);
+        assert!(partials.is_empty());
+
+        let long = vec![b'x'; CHUNK_SIZE + 1];
+        frame_output(&mut subs, &mut partials, 1, out, &long, t0);
+        assert_eq!(texts(&mut rx)[0].len(), CHUNK_SIZE + 1);
     }
 
     #[tokio::test]

@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """End-to-end Linux process lifecycle checks against real CLI/daemon binaries:
 argument passing, SIGTERM-then-SIGKILL stops, automatic restarts, save/restore,
-and the limits of the CLI port."""
+stable ids, per-process env/cwd, log rotation and framing, and the limits of
+the CLI port."""
 import argparse
+import gzip
 import json
 import os
 from pathlib import Path
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -27,6 +30,7 @@ mode = sys.argv[1]
 runs = home/'runs'
 runs.write_text(str(int(runs.read_text() or 0) + 1) if runs.exists() else '1')
 (home/'argv.json').write_text(json.dumps(sys.argv[2:]))
+(home/'env.json').write_text(json.dumps({'greeting': os.environ.get('GREETING'), 'cwd': os.getcwd()}))
 if mode == 'spam':
     for i in range(15000):
         print(f'line {i:06d} ' + 'x' * 88)
@@ -36,6 +40,12 @@ def term(*_):
     sys.exit(0)
 signal.signal(signal.SIGTERM, signal.SIG_IGN if mode == 'stubborn' else term)
 (home/'pid').write_text(str(os.getpid()))
+if mode == 'chunky':
+    while not (home/'go').exists(): time.sleep(.05)
+    for i in range(20):
+        sys.stdout.write(f'part{i}-'); sys.stdout.flush(); time.sleep(.03)
+        sys.stdout.write(f'end{i}\n'); sys.stdout.flush()
+    sys.stdout.write('prompt> '); sys.stdout.flush()
 while True: time.sleep(.05)
 '''
 
@@ -232,6 +242,89 @@ class Lifecycle(unittest.TestCase):
         # 64 KiB blocks), which counts as one of the 10 000.
         self.assertIn(len(shown), (9999, 10000), out[-2000:])
         self.cli('ping')
+
+    def describe(self, target='probe'):
+        rows = {}
+        for line in self.cli('describe', target).splitlines():
+            key, _, value = line.strip().partition('  ')
+            rows[key] = value.strip()
+        return rows
+
+    def test_ids_survive_save_and_daemon_restart(self):
+        self.cli('start', '/bin/sleep', '--name', 'first', '--', '1000')
+        self.start_app()
+        probe_id = self.describe()['id']
+        self.cli('delete', 'first')
+        self.cli('save')
+        self.stop_daemon()
+        self.start_daemon()
+        self.wait_for(lambda: self.runs() == 2)
+        self.assertEqual(self.describe()['id'], probe_id)
+        self.assertEqual(json.loads((self.home/'.pm3/configs/probe.json').read_text())['id'], int(probe_id))
+        self.cli('start', '/bin/sleep', '--name', 'later', '--', '1000')
+        self.assertGreater(int(self.describe('later')['id']), int(probe_id))
+        self.cli('delete', 'later')
+
+    def test_env_cwd_and_describe(self):
+        (self.home/'work dir').mkdir()
+        self.cli('start', sys.executable, '--name', 'probe', '--env', 'GREETING=hi there',
+                 '--cwd', 'work dir', '--', '-u', str(self.app), 'normal')
+        self.wait_for(lambda: (self.home/'env.json').exists())
+        seen = json.loads((self.home/'env.json').read_text())
+        self.assertEqual(seen, {'greeting': 'hi there', 'cwd': str(self.home/'work dir')})
+        info = self.describe()
+        self.assertEqual(info['status'], 'running')
+        self.assertEqual(info['env'], 'GREETING')
+        self.assertNotIn('hi there', self.cli('describe', 'probe'))
+        self.assertEqual(info['cwd'], str(self.home/'work dir'))
+        self.assertTrue(info['stdout log'].endswith('.pm3/processes/probe/stdout.log'))
+        self.assertNotEqual(self.run_cli('describe', 'nope').returncode, 0)
+
+    def test_delete_ends_log_readers_and_drops_metrics(self):
+        self.start_app()
+        db = self.home/'.pm3/metrics.db'
+        def stored():
+            with sqlite3.connect(db) as conn:
+                return conn.execute("SELECT count(*) FROM processes WHERE name='probe'").fetchone()[0]
+        self.wait_for(lambda: db.exists() and stored() == 1)
+        with (self.home/'logs.out').open('w') as sink:
+            logs = subprocess.Popen([CLI, 'logs', 'probe'], env=self.env, cwd=self.home,
+                                    stdout=sink, stderr=subprocess.STDOUT)
+            time.sleep(1)
+            self.cli('delete', 'probe')
+            self.assertEqual(logs.wait(timeout=10), 0)
+        self.wait_for(lambda: stored() == 0)
+        self.cli('ping')
+
+    def test_logs_rotate_into_gzip_archives(self):
+        self.cli('start', sys.executable, '--name', 'probe', '--max-size', '1', '--',
+                 '-u', str(self.app), 'spam')
+        logs = self.home/'.pm3/processes/probe'
+        first = logs/'stdout.1.log.gz'
+        self.wait_for(lambda: first.exists(), timeout=30)
+        self.wait_for(lambda: not list(logs.glob('*.rotating')), timeout=30)
+        with gzip.open(first, 'rt') as f:
+            archived = f.read()
+        self.assertTrue(archived.startswith('line 000000 '), archived[:100])
+        self.assertLessEqual(len(archived), 1024 * 1024)
+        self.assertLessEqual((logs/'stdout.log').stat().st_size, 1024 * 1024)
+        self.assertIn('max 15 quick restarts', self.cli('describe', 'probe'))
+
+    def test_live_logs_arrive_as_whole_lines(self):
+        self.start_app('chunky')
+        with (self.home/'logs.out').open('w') as sink:
+            logs = subprocess.Popen([CLI, 'logs', 'probe'], env=self.env, cwd=self.home,
+                                    stdout=sink, stderr=subprocess.STDOUT)
+            time.sleep(1)
+            (self.home/'go').touch()
+            time.sleep(3)
+            logs.terminate()
+            logs.wait(timeout=10)
+        out = (self.home/'logs.out').read_text()
+        for i in range(20):
+            self.assertIn(f'part{i}-end{i}', out)
+        self.assertNotIn('part0-\n', out)
+        self.assertIn('prompt>', out)
 
 
 if __name__ == '__main__':

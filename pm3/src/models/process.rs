@@ -12,6 +12,8 @@ pub struct PmProcessStatusInfo {
     pub exit_code: Option<i32>,
     /// Automatic restarts since the process was started by hand.
     pub restarts: u32,
+    /// Exit code of the previous run (also while the process runs again).
+    pub last_exit: Option<i32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

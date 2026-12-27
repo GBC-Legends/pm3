@@ -1,5 +1,5 @@
 use crate::tcp_connector::{decode_reply_line, open_command_stream, send_command};
-use pm3_common::protocol::Command;
+use pm3_common::protocol::{Command, parse_log_line};
 use std::collections::HashMap;
 
 use crossterm::style::{Color, Stylize};
@@ -53,40 +53,25 @@ pub fn request_logs(lines: Option<u64>, mut programs: Vec<String>) -> Result<()>
                 }
 
                 if let Some(rest) = msg.strip_prefix("LOG ") {
-                    let parts: Vec<&str> = rest.splitn(3, ' ').collect();
-
-                    if parts.len() < 3 {
+                    let Some(log) = parse_log_line(rest) else {
                         continue;
-                    }
+                    };
+                    let pid = log.id.to_string();
+                    let name = process_names.get(&pid).map(|s| s.as_str()).unwrap_or("?");
+                    let color = if log.stderr { Color::Red } else { Color::Green };
 
-                    let pid = parts[0];
-                    let stream = parts[1];
-                    let text = parts[2].trim();
-
-                    if text.is_empty() {
-                        continue;
-                    }
-
-                    let name = process_names.get(pid).map(|s| s.as_str()).unwrap_or("?");
-
-                    match stream {
-                        "stdout" => {
-                            println!(
-                                "[{}:{}] {}",
-                                pid.with(Color::Blue),
-                                name.with(Color::Cyan),
-                                text.with(Color::Green)
-                            );
+                    // Live output arrives as whole lines, possibly several at once.
+                    for text in log.text.lines() {
+                        let text = text.trim_end();
+                        if text.is_empty() {
+                            continue;
                         }
-                        "stderr" => {
-                            println!(
-                                "[{}:{}] {}",
-                                pid.with(Color::Blue),
-                                name.with(Color::Cyan),
-                                text.with(Color::Red)
-                            );
-                        }
-                        _ => {}
+                        println!(
+                            "[{}:{}] {}",
+                            pid.as_str().with(Color::Blue),
+                            name.with(Color::Cyan),
+                            text.with(color)
+                        );
                     }
 
                     continue;

@@ -23,6 +23,8 @@ zstd = { version = "0.13", default-features = false, optional = true }
 bytes = { version = "1.0", optional = true }
 tokio-stream = { version = "0.1", optional = true }
 dotenvy = "0.15"
+# Gzip for rotated logs; the pure-Rust backend keeps cross builds free of C.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [features]
 default = []
