@@ -28,7 +28,7 @@
 			pain: 'Log rotation as an add-on',
 			painText: 'Logs grow until you install and configure a separate rotation module for the manager.',
 			fix: 'Rotation built in',
-			fixText: 'Pass --max-size and stdout.log and stderr.log roll over on their own. Plain files, so grep and tail still work.'
+			fixText: 'stdout.log and stderr.log roll over into gzip archives at 10 MiB, or at the --max-size you set. Plain files, so grep and tail still work.'
 		}
 	];
 </script>

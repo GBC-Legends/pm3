@@ -41,4 +41,4 @@ The monitor talks only to **your** daemon, over the same local, encrypted channe
 sudo -H -u ubuntu pm3 monit
 ```
 
-The daemon keeps one CPU and memory sample per second for each process for 24 hours. To read that history without the full-screen view, use [`pm3 metrics`](/docs/reference/cli/#metrics).
+The daemon keeps one CPU and memory sample per second for each process for 24 hours, in a fixed-size file per process (`~/.pm3/processes/NAME/metrics.pm3m`). To read that history without the full-screen view, use [`pm3 metrics`](/docs/reference/cli/#metrics).

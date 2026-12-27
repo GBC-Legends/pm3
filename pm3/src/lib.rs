@@ -64,7 +64,7 @@ pub struct StartArgs {
     /// Rotate each log file at this size (whole MiB, at least 1; default 10)
     #[arg(long, short, value_name = "MB", value_parser = clap::value_parser!(u16).range(1..))]
     max_size: Option<u16>,
-    /// Set an environment variable for the process (repeatable)
+    /// Set a variable in the process's .env file, its whole environment (repeatable)
     #[arg(long = "env", short = 'e', value_name = "KEY=VALUE", value_parser = parse_env)]
     env: Vec<(String, String)>,
     /// Working directory for the process (default: the current one)

@@ -15,11 +15,13 @@ ${INSTALL_COMMAND}
 \`\`\`
 
 Key facts:
-- The CLI verbs follow PM2: start, stop, restart, delete, list, logs, flush, save, revive, monit.
-- Processes run in the directory pm3 start was run from. Known script extensions pick an interpreter (.js node, .py python3, .sh bash); anything else runs directly.
-- pm3 save writes the list to ~/.pm3/configs; the pm3-USER systemd service restores it at boot.
-- Logs are plain files in ~/.pm3/processes/NAME/{stdout,stderr}.log, rotated with --max-size MB.
-- A process that exits on its own is restarted with exponential back-off (100 ms doubling to 15 s). After 15 exits within a second of starting it is marked ERRORED until pm3 restart. Limits are in ~/.pm3/configs/NAME.json.
+- The CLI verbs follow PM2: start, stop, restart, delete, list, logs, flush, save, revive, monit. pm3 describe NAME shows one process in detail.
+- Processes run in the directory pm3 start was run from, or --cwd DIR. Known script extensions pick an interpreter (.js node, .py python3, .sh bash); anything else runs directly.
+- Each process gets only the variables in its own ~/.pm3/processes/NAME/.env (no daemon environment, nothing from pm3.env or other processes). pm3 start creates it from PATH, HOME and a few other base variables, the defaults in ~/.pm3/pm3.env, PYTHONUNBUFFERED=1 and --env KEY=VALUE values. It is read at every start and restart; there is no $VAR expansion.
+- pm3 save writes one KDL file per process to ~/.pm3/configs/NAME.kdl; the pm3-USER systemd service restores them at boot. Older NAME.json (0.2) and NAME.proc (0.1) files are converted automatically.
+- Logs are plain files in ~/.pm3/processes/NAME/{stdout,stderr}.log, rotated at 10 MiB (or --max-size MB) into gzip archives stdout.1.log.gz to stdout.5.log.gz.
+- CPU and memory are sampled every second and kept for 24 hours in ~/.pm3/processes/NAME/metrics.pm3m, a fixed-size (864 KiB) columnar file. pm3 metrics NAME --since SECS prints them.
+- A process that exits on its own is restarted with exponential back-off (100 ms doubling to 15 s). After 15 exits within a second of starting it is marked ERRORED until pm3 restart. Limits are in ~/.pm3/configs/NAME.kdl.
 - Every docs page is also available as Markdown: append .md to the page path without the trailing slash, e.g. ${SITE_URL}/docs/process-management/start.md
 `;
 

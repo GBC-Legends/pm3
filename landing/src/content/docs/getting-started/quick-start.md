@@ -29,7 +29,7 @@ pm3 start ./bin/worker --name worker
 pm3 list
 ```
 
-The table shows each process's ID, name, PID, status, CPU, memory, user and uptime.
+The table shows each process's ID, name, PID, status, restarts, CPU, memory, user and uptime. `pm3 describe api` shows the details of one process.
 
 ## 3. Read its logs
 
@@ -57,5 +57,5 @@ pm3 save
 
 ## What next
 
-- [Starting processes](/docs/process-management/start/) covers interpreters, arguments and log size limits.
-- [The pm3.env file](/docs/configuration/pm3-env/) explains how to set environment variables for your apps.
+- [Starting processes](/docs/process-management/start/) covers interpreters, arguments, working directories and log size limits.
+- [Environment variables](/docs/configuration/environment/) explains how each app gets its own `.env` file.

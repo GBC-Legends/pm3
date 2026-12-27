@@ -81,18 +81,19 @@ fn render(info: &Value) -> String {
     rows.push(("command", command.join(" ")));
     rows.push(("cwd", text(&cfg["exec_dir"])));
     // Values can be secrets; show only the names.
-    let env: Vec<&str> = cfg["env"]
-        .as_object()
-        .map(|m| m.keys().map(String::as_str).collect())
+    let env: Vec<&str> = info["env_keys"]
+        .as_array()
+        .map(|keys| keys.iter().filter_map(|k| k.as_str()).collect())
         .unwrap_or_default();
     rows.push((
         "env",
         if env.is_empty() {
-            "-".into()
+            "- (empty environment)".into()
         } else {
             env.join(", ")
         },
     ));
+    rows.push(("env file", text(&info["env_file"])));
     rows.push((
         "autorestart",
         format!(
@@ -136,9 +137,10 @@ mod tests {
             "id": 3, "name": "api", "status": "running", "exit_code": null,
             "restarts": 1, "last_exit": 1, "started_at": null, "pid": 42,
             "cpu": 1.5, "mem": 10485760, "user": "app",
+            "env_keys": ["PATH", "TOKEN"], "env_file": "/h/.pm3/processes/api/.env",
             "logs": {"stdout": "/h/stdout.log", "stderr": "/h/stderr.log", "rotate_bytes": 10485760, "archives": 5},
             "config": {"exec_name": "/usr/bin/node", "exec_args": ["server.js", "a b"],
-                       "exec_dir": "/srv", "env": {"TOKEN": "secret"},
+                       "exec_dir": "/srv",
                        "restart": {"autorestart": true, "max_restarts": 15, "min_uptime_ms": 1000},
                        "kill_timeout_ms": 5000}
         });
@@ -148,7 +150,8 @@ mod tests {
             "{out}"
         );
         assert!(
-            out.contains("env  TOKEN") && !out.contains("secret"),
+            out.contains("env  PATH, TOKEN")
+                && out.contains("env file  /h/.pm3/processes/api/.env"),
             "{out}"
         );
         assert!(out.contains("at 10 MiB, keeps 5 gzip archives"), "{out}");

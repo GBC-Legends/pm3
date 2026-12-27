@@ -1,7 +1,7 @@
 ---
 title: systemd and multiple users
 description: How PM3 runs one daemon per Unix account as a systemd service, and how to manage several.
-order: 2
+order: 3
 ---
 
 # systemd and multiple users
@@ -60,7 +60,7 @@ Use a drop-in override rather than editing the unit file, so updates do not over
 sudo systemctl edit pm3-ubuntu
 ```
 
-This is the place for `Environment=` lines such as `PATH`, or resource limits. See [The pm3.env file](/docs/configuration/pm3-env/) for per-account settings and app environment.
+This is the place for resource limits. `Environment=` lines here change the daemon's environment, not your processes': each process gets only the variables in its own `.env` file. The daemon's `PATH`, `HOME`, locale and a few other variables are copied into the `.env` of processes created afterwards. See [Environment variables](/docs/configuration/environment/) and [The pm3.env file](/docs/configuration/pm3-env/).
 
 ## Running without systemd
 

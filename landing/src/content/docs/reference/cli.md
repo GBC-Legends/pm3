@@ -19,6 +19,7 @@ In the commands below, `TARGET` is a process name, a process ID, or `all`.
 | `pm3 restart TARGET...` | `reload` | Restart processes, or start stopped ones. |
 | `pm3 delete TARGET...` | `remove`, `rm` | Stop processes and remove them from the list. |
 | `pm3 list` | `ls`, `status` | Show all processes. |
+| `pm3 describe NAME` | `show` | Show the details of one process. See [below](#pm3-describe). |
 
 ### pm3 start options
 
@@ -26,8 +27,19 @@ In the commands below, `TARGET` is a process name, a process ID, or `all`.
 | --- | --- |
 | `--name NAME` | Process name. Defaults to the file name without its extension. |
 | `--interpreter PATH` | Run the program with this interpreter instead of the one picked from the extension. |
-| `-m`, `--max-size MB` | Rotate each log file when it grows past this many megabytes. |
+| `-m`, `--max-size MB` | Rotate each log file when it would grow past this many megabytes (whole number, at least 1; default 10). |
+| `-e`, `--env KEY=VALUE` | Set a variable in the process's `.env` file, its whole environment. Repeatable. See [Environment variables](/docs/configuration/environment/). |
+| `--cwd DIR` | Working directory for the process. Defaults to the current directory. |
 | `--` | Ends `pm3` options; everything after it goes to the program. |
+
+### pm3 describe
+
+```sh
+pm3 describe api
+pm3 show 3
+```
+
+`pm3 describe` takes one process name or ID and prints its name, ID, status, PID, start time, restart count, last exit code, CPU and memory, user, command line, working directory, the names of its environment variables (not their values), the path of its `.env` file, its restart settings and kill timeout, and its log files with the rotation size.
 
 ## Logs and monitoring
 
@@ -47,6 +59,10 @@ pm3 metrics 2 --since 3600
 
 `pm3 metrics` takes one process name or ID and prints the samples from the last `--since` seconds (default 60), oldest first. The daemon records one sample per second and keeps 24 hours of history.
 
+The samples are stored in `~/.pm3/processes/NAME/metrics.pm3m`, a fixed-size (864 KiB) columnar ring file with one column each for timestamps, CPU and memory. A new sample overwrites the one from the same second a day earlier, so the file never grows and needs no cleanup. `pm3 delete` removes it.
+
+> Metrics in the SQLite database of 0.2 (`~/.pm3/metrics.db`) are not carried over; the daemon deletes that file.
+
 ```text
 TIME(unix)  CPU%    MEM(MiB)
 1766400000     0.7       38.4
@@ -59,7 +75,7 @@ TIME(unix)  CPU%    MEM(MiB)
 
 | Command | Aliases | Description |
 | --- | --- | --- |
-| `pm3 save` | `dump` | Save the current process list to `~/.pm3/configs`. |
+| `pm3 save` | `dump` | Save each process to `~/.pm3/configs/NAME.kdl`. |
 | `pm3 revive` | `resurrect` | Replace the current list with the saved one. |
 
 ## Daemon

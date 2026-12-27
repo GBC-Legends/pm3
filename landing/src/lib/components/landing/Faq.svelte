@@ -5,7 +5,7 @@
 	const faqs = [
 		{
 			q: 'Is PM3 a drop-in replacement for PM2?',
-			a: 'The everyday verbs are the same — start, stop, restart, delete, list, logs, save, monit — so muscle memory carries over. It is not a clone: there is no cluster mode, no watch mode and no per-process environment yet. Check the comparison table above before you migrate.'
+			a: 'The everyday verbs are the same — start, stop, restart, delete, list, logs, save, monit — so muscle memory carries over. It is not a clone: there is no cluster mode, no watch mode and no ecosystem file yet. Check the comparison table above before you migrate.'
 		},
 		{
 			q: 'Does it only run Node.js apps?',
@@ -17,7 +17,11 @@
 		},
 		{
 			q: 'Where do logs go?',
-			a: 'Plain files in ~/.pm3/processes/NAME/stdout.log and stderr.log, so grep, tail and logrotate work. pm3 logs follows them, and --max-size rotates them by size.'
+			a: 'Plain files in ~/.pm3/processes/NAME/stdout.log and stderr.log, so grep and tail work. pm3 logs follows them. At 10 MiB, or the size set with --max-size, they are rotated into up to five gzip archives.'
+		},
+		{
+			q: 'How do I set environment variables?',
+			a: 'Each process has its own ~/.pm3/processes/NAME/.env and gets only the variables in it — nothing from the daemon or other processes. Pass --env KEY=VALUE to pm3 start, or edit the file and run pm3 restart NAME.'
 		},
 		{
 			q: 'Can several people share one server?',

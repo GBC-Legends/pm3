@@ -2,5 +2,6 @@
 
 pub mod config;
 pub mod crypto;
+pub mod kdl_config;
 pub mod paths;
 pub mod protocol;

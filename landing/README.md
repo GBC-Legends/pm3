@@ -21,7 +21,7 @@ npm run preview   # serves build/
 
 Cloudflare clones the repository and builds the site itself. No Cloudflare secrets are needed in GitHub. One-time setup:
 
-1. In the Cloudflare dashboard: **Workers & Pages → Create → Pages → Connect to Git**, and pick `GBC-Legends/pm3`.
+1. In the Cloudflare dashboard: **Workers & Pages → Create → Pages → Connect to Git**, and pick `StegailoDev/pm3`.
    The project must be created this way: a Direct Upload project cannot be switched to Git later.
 2. Project name `pm3`, production branch `master`, and these build settings:
 

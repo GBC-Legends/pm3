@@ -4,6 +4,7 @@ use crate::logging::logging_service::LoggingService;
 use crate::logging::logging_subscription::{LoggingSubscriptionAction, SUB_QUEUE_LEN};
 use crate::metrics::metrics_service::MetricsService;
 use crate::models::pm3_config::PmProcessConfig;
+use crate::process_runner::env_file;
 use crate::process_runner::idx;
 use crate::process_runner::pm3_process::PmProcess;
 use crate::utils::pm3_safe_dir;
@@ -278,9 +279,16 @@ impl ProcessRunner {
                 let _ = reply.send(Ok("pong".to_string()));
                 Ok(())
             }
-            RunnerCommand::Start { config, reply } => {
+            RunnerCommand::Start { mut config, reply } => {
                 if let Err(e) = config.validate() {
                     let _ = reply.send(Err(anyhow::anyhow!(e)));
+                    return Ok(());
+                }
+                // `--env` values go into the process's `.env` file (created
+                // here for a new process), not into its definition.
+                let overrides = std::mem::take(&mut config.env);
+                if let Err(e) = env_file::prepare(&config.proc_name, &overrides) {
+                    let _ = reply.send(Err(e));
                     return Ok(());
                 }
                 if let Some(existing) = self
@@ -469,6 +477,7 @@ impl ProcessRunner {
                     async move {
                         p.terminate(None).await?;
                         forget(&subs, p.idx).await;
+                        env_file::remove(&p.proc_name);
                         Ok(true)
                     }
                 });
@@ -537,6 +546,16 @@ impl ProcessRunner {
             "archives": LOG_ARCHIVES,
         });
         out["config"] = serde_json::to_value(&config)?;
+        // Names only: values can be secrets.
+        let env_path = env_file::path(&config.proc_name);
+        let keys: Vec<String> = match std::fs::read_to_string(&env_path) {
+            Ok(text) => env_file::parse(&text)
+                .map(|v| v.into_keys().collect())
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        out["env_file"] = serde_json::json!(env_path);
+        out["env_keys"] = serde_json::json!(keys);
         Ok(out.to_string())
     }
 
@@ -592,7 +611,7 @@ impl ProcessRunner {
             .iter()
             .map(|p| (p.idx, p.proc_name.clone()))
             .collect();
-        let old: Vec<Arc<PmProcess>> = self.processes.drain(..).collect();
+        let old: Vec<Arc<PmProcess>> = std::mem::take(&mut self.processes);
         for p in &old {
             p.set_desired_active(false).await;
         }

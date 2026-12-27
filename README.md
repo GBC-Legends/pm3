@@ -8,7 +8,7 @@ PM3 is a process manager consisting of a command-line interface (CLI), a daemon 
 
 - `pm3-common/` - Shared Rust crate: wire encryption and PM3 state paths used by the CLI and daemon.
 - `pm3/` - Main CLI application built with Rust. Provides a terminal user interface for managing processes.
-- `pm3-daemon/` - Background daemon service built with Rust. Runs as a server to monitor and control processes, using SQLite for 24h metrics history. An optional loopback HTTP API is compiled out by default (`--features http-api`).
+- `pm3-daemon/` - Background daemon service built with Rust. Runs as a server to monitor and control processes, keeping 24h of per-second metrics in a fixed-size columnar file per process. An optional loopback HTTP API is compiled out by default (`--features http-api`).
 - `.github/workflows/` - CI/CD pipelines for building and releasing the project.
 - `install.sh` - Installation script for deploying PM3 on Linux systems.
 
@@ -98,10 +98,13 @@ metrics and logs over the same encrypted, per-user channel, so different users'
 data never mix and no extra port is opened.
 
 Daemons built with `--features http-api` additionally serve an unauthenticated
-HTTP API on `PM3_IP`/`PM3_API_PORT`; release builds do not include it. App environment defaults in `pm3.env` are
-preserved, with the service environment taking precedence. systemd does not source
-login shell files such as `.bashrc` or nvm setup. Use absolute interpreter paths
-and `sudo systemctl edit pm3-USER` for service environment/PATH overrides.
+HTTP API on `PM3_IP`/`PM3_API_PORT`; release builds do not include it.
+
+Settings in `pm3.env` other than `PM3_*` are app defaults: they are copied into
+the `.env` file of each process created afterwards (see below), and do not reach
+existing processes. systemd does not source login shell files such as `.bashrc`
+or nvm setup; use absolute interpreter paths, or set `PATH` in the process's
+`.env`.
 
 Run `pm3 save` after changing processes. Installed services set `PM3_RESTORE=1`
 and restore saved definitions at startup/boot. Saved stopped processes remain
@@ -121,34 +124,66 @@ PM3 stops trying and `pm3 list` shows `ERRORED`; `pm3 start NAME` or
 wait up to `kill_timeout_ms` (5 s), then SIGKILL whatever remains. On Windows the
 process is terminated immediately.
 
-`pm3 save` writes one JSON file per process to `~/.pm3/configs/NAME.json` (the
+`pm3 save` writes one KDL file per process to `~/.pm3/configs/NAME.kdl` (the
 previous set is kept in `~/.pm3/configs.old`). It stores the state you asked for:
-a process that crashed is still saved as active. Arguments are stored as a list,
-so spaces inside one argument are preserved. A process keeps its id across
-`pm3 save`, `pm3 revive` and daemon restarts. Restart and stop settings can be
-edited there, followed by `pm3 revive`:
+a process that crashed is still saved as active. Each argument is its own
+string, so spaces inside one argument are preserved. A process keeps its id
+across `pm3 save`, `pm3 revive` and daemon restarts. Settings can be edited
+there, followed by `pm3 revive`; only `exec` and `cwd` are required:
 
-```json
-{
-  "id": 3,
-  "proc_name": "api",
-  "exec_dir": "/srv/api",
-  "exec_name": "/usr/bin/node",
-  "exec_args": ["server.js", "--motd", "hello world"],
-  "env": { "PORT": "3000" },
-  "active": true,
-  "max_log_size": 10,
-  "restart": { "autorestart": true, "max_restarts": 15, "min_uptime_ms": 1000 },
-  "kill_timeout_ms": 5000
+```kdl
+process "api" id=3 {
+    exec "/usr/bin/node"
+    args "server.js" "--motd" "hello world"
+    cwd "/srv/api"
+    active #true
+    restart autorestart=#true max-restarts=15 min-uptime-ms=1000
+    kill-timeout-ms 5000
+    max-log-size-mb 10
 }
 ```
 
-`pm3 start` takes `--env KEY=VALUE` (repeatable) and `--cwd DIR` for the
-process; its variables apply on top of the defaults from `pm3.env`.
-`pm3 describe NAME` shows the status, last exit code, command line, working
-directory, the names of its variables (not their values) and its log files.
-`pm3 delete` also drops the process's metrics history and ends `pm3 logs`
-sessions that follow only that process; its log files stay on disk.
+A mistake in a file (unknown setting, wrong type, missing `exec`) is reported
+in the daemon log with its line number, and that process is skipped.
+
+### Environment
+
+A process gets exactly the variables in its own file,
+`~/.pm3/processes/NAME/.env`, and nothing else: not the daemon's environment,
+not `pm3.env`, not another process's variables. The file is read at every
+start and restart, so edit it and run `pm3 restart NAME`.
+
+`pm3 start` creates it (mode 0600) from a small base taken from the daemon's
+environment (`PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LANGUAGE`, `LC_ALL`,
+`TZ`, `TMPDIR`; on Windows the system variables programs need), the app
+defaults from `pm3.env`, `PYTHONUNBUFFERED=1`, and the `--env KEY=VALUE` values
+(repeatable). An existing file is kept, with `--env` values set in it.
+
+```sh
+# ~/.pm3/processes/api/.env
+PATH=/usr/local/bin:/usr/bin:/bin
+HOME=/home/app
+PORT=3000
+GREETING="hello world"   # double quotes: \n \t \" \\ \$ escapes
+RAW='$NOT_EXPANDED'      # single quotes: literal
+```
+
+There is no `$VAR` expansion: the process gets what is written. `pm3 delete`
+removes the file.
+
+`pm3 start` also takes `--cwd DIR`. `pm3 describe NAME` shows the status, last
+exit code, command line, working directory, the names of its variables (not
+their values), its `.env` and log files.
+
+### Metrics
+
+CPU and memory are sampled every second and kept for 24 hours in
+`~/.pm3/processes/NAME/metrics.pm3m`: a fixed-size (864 KiB) columnar ring with
+one column each for timestamps, CPU and memory. A sample overwrites the one from
+the same second a day earlier, so the file never grows and needs no cleanup.
+`pm3 metrics NAME --since 300` prints the last 5 minutes; `pm3 monit` draws them.
+`pm3 delete` removes the file. Metrics in the SQLite database of 0.2
+(`~/.pm3/metrics.db`) are not carried over; the daemon deletes that file.
 
 ### Logs
 
@@ -159,8 +194,9 @@ move up to `stdout.5.log.gz`, and the oldest is deleted. Read archives with
 `zless`. `pm3 logs` shows past lines from the current file, then follows live
 output line by line.
 
-Files saved by older versions (`NAME.proc`) are still read and are converted to
-JSON by the next `pm3 save`. A file that cannot be read is skipped with a message
+Definitions saved by older versions (`NAME.json` from 0.2, `NAME.proc` from 0.1)
+are converted when the daemon reads them: written as `NAME.kdl`, their
+variables moved into the process's `.env`, the old file removed. A file that cannot be read is skipped with a message
 in the daemon log. Process names may contain letters, digits, `.`, `_` and `-`.
 
 The CLI and daemon must be the same version. An older `pm3` talking to a newer

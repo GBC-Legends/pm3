@@ -96,13 +96,13 @@
 			<article class="card lg:col-span-2">
 				{@render heading(ScrollText, 'Logs that stay small')}
 				<p class="text-sm leading-relaxed text-ink-200">
-					stdout and stderr are kept per process, followed live with <code class="inline-code">pm3 logs</code>, and rotated at the
-					size you set with <code class="inline-code">--max-size</code>.
+					stdout and stderr are kept per process, followed live with <code class="inline-code">pm3 logs</code>, and rotated into
+					gzip archives at 10 MiB or the size you set with <code class="inline-code">--max-size</code>.
 				</p>
 				<pre class="mt-6 font-mono text-[13px] leading-relaxed text-ink-200">~/.pm3/processes/api/
 ├─ <span class="text-ink-50">stdout.log</span>
 ├─ <span class="text-ink-50">stderr.log</span>
-└─ stdout.old.log</pre>
+└─ stdout.1.log.gz</pre>
 			</article>
 
 			<!-- Monitor -->

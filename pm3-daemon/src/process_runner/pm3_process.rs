@@ -290,13 +290,15 @@ impl PmProcess {
         let (stdout, stderr) =
             LoggingService::get_logging_pair(self.idx, &cfg.proc_name, cfg.max_log_size)?;
 
+        // The process's whole environment is its `.env` file.
+        let env = super::env_file::load(&cfg.proc_name)?;
+
         let mut command = Command::new(&filename_abs);
         command
-            .envs(crate::daemon_config::process_environment())
-            .envs(&cfg.env)
+            .env_clear()
+            .envs(&env)
             .current_dir(&cfg.exec_dir)
             .args(&cfg.exec_args)
-            .env("PYTHONUNBUFFERED", "1")
             .stdout(stdout)
             .stderr(stderr);
         #[cfg(unix)]

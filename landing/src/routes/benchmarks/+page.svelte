@@ -73,8 +73,8 @@
 				report online, <code>pm3 start</code> returns as soon as the daemon has spawned it.
 			</li>
 			<li class="note">
-				<strong class="text-white">Features.</strong> PM2 has cluster mode, watch mode and per-process environment
-				variables; PM3 has none of them yet. See the <a href="/roadmap/" class="link">roadmap</a>.
+				<strong class="text-white">Features.</strong> PM2 has cluster mode, watch mode and an ecosystem file; PM3 has
+				none of them yet. See the <a href="/roadmap/" class="link">roadmap</a>.
 			</li>
 			<li class="note">
 				<strong class="text-white">Environment.</strong> WSL2 is a virtual machine. Absolute numbers on a bare-metal server

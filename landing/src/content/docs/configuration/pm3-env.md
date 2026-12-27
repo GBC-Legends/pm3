@@ -1,12 +1,12 @@
 ---
 title: The pm3.env file
-description: Daemon settings and default environment variables in ~/.pm3/pm3.env.
-order: 1
+description: Daemon settings and default variables for new processes in ~/.pm3/pm3.env.
+order: 2
 ---
 
 # The pm3.env file
 
-Each account's daemon reads `~/.pm3/pm3.env` when it starts, if the file exists. It can hold one daemon setting, `PM3_PORT`; every other variable in it becomes a default environment variable for that account's processes.
+Each account's daemon reads `~/.pm3/pm3.env` when it starts, if the file exists. It can hold one daemon setting, `PM3_PORT`. Every other variable in it is an app default: it is copied into the `.env` file of each process created afterwards.
 
 ## Location and format
 
@@ -30,7 +30,7 @@ nano ~/.pm3/pm3.env
 sudo systemctl restart pm3-ubuntu
 ```
 
-Restarting the service restores your [saved processes](/docs/process-management/save-and-revive/), so they pick up the new environment. Run `pm3 save` before restarting if you have unsaved changes.
+Restarting the service restores your [saved processes](/docs/process-management/save-and-revive/). Run `pm3 save` before restarting if you have unsaved changes.
 
 ## Daemon setting
 
@@ -44,29 +44,24 @@ The daemon opens no other network port. Everything — commands, logs and the me
 
 > Older releases also used `PM3_IP` and `PM3_API_PORT` for a local HTTP metrics endpoint. Release builds no longer include it and ignore both settings; they only take effect in a daemon built from source with the `http-api` feature. You can delete them from existing files.
 
-## Environment for your processes
+## App defaults
 
-Every other variable in `pm3.env` is passed to the processes the daemon starts. Variables set on the systemd service take precedence over the same names in `pm3.env`.
+Variables other than `PM3_*` are not passed to processes directly. Each process gets only the variables in its own `~/.pm3/processes/NAME/.env`. When `pm3 start` creates that file, it copies the variables of `pm3.env` into it.
 
-systemd does not read login shell files such as `.bashrc`, `.profile` or nvm's setup. If your apps need a particular `PATH`, either use absolute interpreter paths with [`--interpreter`](/docs/process-management/start/#scripts-and-interpreters), or set it here or in a service override:
+So a change to `pm3.env` reaches processes started after the daemon has read it, and not existing ones. To change a variable of an existing process, edit its `.env` and run `pm3 restart NAME`. See [Environment variables](/docs/configuration/environment/).
 
-```sh
-sudo systemctl edit pm3-ubuntu
-```
-
-```ini
-[Service]
-Environment=PATH=/home/ubuntu/.local/bin:/usr/local/bin:/usr/bin:/bin
-```
+systemd does not read login shell files such as `.bashrc`, `.profile` or nvm's setup. If your apps need a particular `PATH`, use absolute interpreter paths with [`--interpreter`](/docs/process-management/start/#scripts-and-interpreters), or set `PATH` in the process's `.env`.
 
 ## Other files in ~/.pm3
 
 | Path | Contents |
 | --- | --- |
 | `pm3.env` | This file. |
-| `configs/` | The saved process list written by `pm3 save`. |
-| `configs.old/` | The previous saved list. |
-| `processes/NAME/` | Log files for each process. |
+| `configs/NAME.kdl` | The saved definition of each process, written by `pm3 save`. See [Save and revive](/docs/process-management/save-and-revive/#the-saved-files). |
+| `configs.old/` | The previous saved set. |
+| `processes/NAME/.env` | The process's environment, all of it. Private (mode 0600). |
+| `processes/NAME/stdout.log`, `stderr.log` | The process's [logs](/docs/monitoring/logs/), with rotated archives `stdout.1.log.gz` … `stdout.5.log.gz` next to them. |
+| `processes/NAME/metrics.pm3m` | 24 hours of per-second CPU and memory samples, in a fixed-size file of 864 KiB. |
 | `config.proc` | The daemon's port and the key the CLI uses to reach it. Private (mode 0600); do not edit or share it. |
 
 The `.pm3` directory itself is private to its owner (mode 0700).

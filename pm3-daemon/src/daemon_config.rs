@@ -10,11 +10,11 @@ use std::{
     sync::OnceLock,
 };
 
-// dotenv defaults for managed applications, without mutating the environment of
-// a multithreaded Tokio runtime. Existing process environment takes precedence.
-static PROCESS_ENV: OnceLock<HashMap<String, String>> = OnceLock::new();
-pub(crate) fn process_environment() -> &'static HashMap<String, String> {
-    PROCESS_ENV.get_or_init(HashMap::new)
+// Settings of `pm3.env` that are not the daemon's own (`PM3_*`). They go into
+// the `.env` file of each process created afterwards, and nowhere else.
+static APP_ENV_DEFAULTS: OnceLock<HashMap<String, String>> = OnceLock::new();
+pub(crate) fn app_env_defaults() -> &'static HashMap<String, String> {
+    APP_ENV_DEFAULTS.get_or_init(HashMap::new)
 }
 
 #[derive(Clone, Debug)]
@@ -81,9 +81,9 @@ impl DaemonConfig {
         }
         let defaults = settings
             .into_iter()
-            .filter(|(name, _)| std::env::var_os(name).is_none())
+            .filter(|(name, _)| !name.starts_with("PM3_"))
             .collect();
-        PROCESS_ENV
+        APP_ENV_DEFAULTS
             .set(defaults)
             .map_err(|_| anyhow::anyhow!("daemon configuration initialized twice"))?;
         let mut key = [0u8; 32];

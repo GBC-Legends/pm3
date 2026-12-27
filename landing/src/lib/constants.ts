@@ -1,5 +1,5 @@
 export const SITE_URL = 'https://pm3.stegailo.com';
-export const GITHUB_URL = 'https://github.com/GBC-Legends/pm3';
+export const GITHUB_URL = 'https://github.com/StegailoDev/pm3';
 export const RELEASES_URL = `${GITHUB_URL}/releases`;
 export const ISSUES_URL = `${GITHUB_URL}/issues`;
 export const INSTALL_COMMAND = 'curl -fsSL https://pm3.stegailo.com/install.sh | sudo sh -s -- --yes';
