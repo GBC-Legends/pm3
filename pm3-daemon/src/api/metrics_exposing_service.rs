@@ -1,7 +1,7 @@
 use std::convert::Infallible;
 use std::io::{self, Write};
-use std::path::PathBuf;
 
+use crate::metrics::metrics_service::MetricsService;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
@@ -9,7 +9,6 @@ use axum::http::{HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::Response;
 use axum::routing::get;
 use rand::{Rng, distributions::Alphanumeric};
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use tokio::sync::mpsc;
 use tokio::time::{Duration, interval};
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -23,7 +22,6 @@ use crate::logging::logging_subscription::{LoggingSubscriptionAction, SUB_QUEUE_
 pub struct ExposingService {
     address: String,
     port: u16,
-    db_path: PathBuf,
     shared_logging: mpsc::Sender<LoggingSubscriptionAction>,
 }
 
@@ -31,13 +29,11 @@ impl ExposingService {
     pub fn init(
         address: impl Into<String>,
         port: u16,
-        db_path: PathBuf,
         shared_logging: mpsc::Sender<LoggingSubscriptionAction>,
     ) -> Self {
         Self {
             address: address.into(),
             port,
-            db_path,
             shared_logging,
         }
     }
@@ -72,56 +68,24 @@ impl ExposingService {
         "ok"
     }
 
-    async fn list(State(state): State<ExposingService>) -> Response {
-        let db_path = state.db_path.clone();
+    fn text(status: StatusCode, body: String) -> Response {
+        Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .body(body.into())
+            .unwrap()
+    }
 
-        let result = tokio::task::spawn_blocking(move || {
-            let conn = Connection::open_with_flags(
-                db_path,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )
-            .map_err(|e| format!("db open error: {}", e))?;
-
-            let mut stmt = conn
-                .prepare("SELECT external_id, name FROM processes ORDER BY id ASC")
-                .map_err(|e| format!("prepare error: {}", e))?;
-
-            let mut rows = stmt.query([]).map_err(|e| format!("query error: {}", e))?;
-
-            let mut body = String::with_capacity(1024);
-
-            while let Some(row) = rows.next().map_err(|e| format!("rows next error: {}", e))? {
-                let id: i64 = row.get(0).map_err(|e| format!("row id error: {}", e))?;
-                let name: String = row.get(1).map_err(|e| format!("row name error: {}", e))?;
-
-                body.push_str(&id.to_string());
-                body.push_str(": ");
-                body.push_str(&name);
-                body.push('\n');
+    async fn list(State(_state): State<ExposingService>) -> Response {
+        match MetricsService::processes().await {
+            Ok(all) => {
+                let body: String = all
+                    .into_iter()
+                    .map(|(id, name)| format!("{id}: {name}\n"))
+                    .collect();
+                Self::text(StatusCode::OK, body)
             }
-
-            Ok::<String, String>(body)
-        })
-        .await;
-
-        match result {
-            Ok(Ok(body)) => Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-                .body(body.into())
-                .unwrap(),
-
-            Ok(Err(err)) => Response::builder()
-                .status(StatusCode::INTERNAL_SERVER_ERROR)
-                .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-                .body(err.into())
-                .unwrap(),
-
-            Err(err) => Response::builder()
-                .status(StatusCode::INTERNAL_SERVER_ERROR)
-                .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-                .body(format!("join error: {}", err).into())
-                .unwrap(),
+            Err(e) => Self::text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         }
     }
 
@@ -281,109 +245,23 @@ impl ExposingService {
     }
 
     async fn get_metrics(
-        State(state): State<ExposingService>,
+        State(_state): State<ExposingService>,
         Path(external_id): Path<u64>,
         uri: Uri,
     ) -> Response {
-        let db_path = state.db_path.clone();
-
         let since = uri
             .query()
             .and_then(Self::parse_since_from_query)
             .unwrap_or(0);
-
-        let result = tokio::task::spawn_blocking(move || {
-            let conn = Connection::open_with_flags(
-                db_path,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )
-            .map_err(|e| format!("db open error: {}", e))?;
-
-            let process_id: Option<i64> = conn
-                .query_row(
-                    "SELECT id FROM processes WHERE external_id = ?1 LIMIT 1",
-                    [external_id as i64],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|e| format!("failed to resolve process id: {}", e))?;
-
-            let process_id = match process_id {
-                Some(v) => v,
-                None => {
-                    return Err(format!(
-                        "process with external_id={} not found",
-                        external_id
-                    ));
-                }
-            };
-
-            let mut stmt = conn
-                .prepare(
-                    r#"
-                    SELECT ts, cpu_x10, mem_kib
-                    FROM metrics
-                    WHERE process_id = ?1 AND ts >= ?2
-                    ORDER BY ts ASC
-                    "#,
-                )
-                .map_err(|e| format!("prepare error: {}", e))?;
-
-            let mut rows = stmt
-                .query([process_id, since])
-                .map_err(|e| format!("query error: {}", e))?;
-
-            let mut body = String::with_capacity(4096);
-
-            while let Some(row) = rows.next().map_err(|e| format!("rows next error: {}", e))? {
-                let ts: i64 = row.get(0).map_err(|e| format!("row ts error: {}", e))?;
-                let cpu_x10: i64 = row
-                    .get(1)
-                    .map_err(|e| format!("row cpu_x10 error: {}", e))?;
-                let mem_kib: i64 = row
-                    .get(2)
-                    .map_err(|e| format!("row mem_kib error: {}", e))?;
-
-                let cpu = cpu_x10 / 10;
-
-                body.push_str(&ts.to_string());
-                body.push_str(": ");
-                body.push_str(&format!("{cpu}"));
-                body.push_str(", ");
-                body.push_str(&mem_kib.to_string());
-                body.push('\n');
+        match MetricsService::history(external_id, since).await {
+            Ok(points) => {
+                let body: String = points
+                    .into_iter()
+                    .map(|p| format!("{}: {:.1}, {}\n", p.ts, p.cpu_x10 as f64 / 10.0, p.mem_kib))
+                    .collect();
+                Self::text(StatusCode::OK, body)
             }
-
-            Ok::<String, String>(body)
-        })
-        .await;
-
-        match result {
-            Ok(Ok(body)) => Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-                .body(body.into())
-                .unwrap(),
-
-            Ok(Err(err)) => {
-                let status = if err.contains("not found") {
-                    StatusCode::NOT_FOUND
-                } else {
-                    StatusCode::INTERNAL_SERVER_ERROR
-                };
-
-                Response::builder()
-                    .status(status)
-                    .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-                    .body(err.into())
-                    .unwrap()
-            }
-
-            Err(err) => Response::builder()
-                .status(StatusCode::INTERNAL_SERVER_ERROR)
-                .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-                .body(format!("join error: {}", err).into())
-                .unwrap(),
+            Err(e) => Self::text(StatusCode::NOT_FOUND, e.to_string()),
         }
     }
 
@@ -401,7 +279,7 @@ impl ExposingService {
     }
 
     async fn get_metrics_compressed(
-        State(state): State<ExposingService>,
+        State(_state): State<ExposingService>,
         Path(external_id): Path<u64>,
         uri: Uri,
     ) -> Response {
@@ -410,12 +288,15 @@ impl ExposingService {
             .and_then(Self::parse_since_from_query)
             .unwrap_or(0);
 
-        let db_path = state.db_path.clone();
+        let points = match MetricsService::history(external_id, since).await {
+            Ok(points) => points,
+            Err(e) => return Self::text(StatusCode::NOT_FOUND, e.to_string()),
+        };
 
         let (tx, rx) = mpsc::unbounded_channel::<Result<Bytes, Infallible>>();
 
         tokio::task::spawn_blocking(move || {
-            if let Err(err) = Self::stream_metrics_zstd(db_path, external_id, since, tx) {
+            if let Err(err) = Self::stream_metrics_zstd(points, tx) {
                 eprintln!("get_metrics_bin error: {}", err);
             }
         });
@@ -433,80 +314,21 @@ impl ExposingService {
     }
 
     fn stream_metrics_zstd(
-        db_path: PathBuf,
-        external_id: u64,
-        since: i64,
+        points: Vec<crate::metrics::metrics_service::MetricsPoint>,
         tx: mpsc::UnboundedSender<Result<Bytes, Infallible>>,
     ) -> Result<(), String> {
-        let conn = Connection::open_with_flags(
-            db_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(|e| format!("db open error: {}", e))?;
-
-        let process_id: Option<i64> = conn
-            .query_row(
-                "SELECT id FROM processes WHERE external_id = ?1 LIMIT 1",
-                [external_id as i64],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| format!("failed to resolve process id: {}", e))?;
-
-        let process_id = match process_id {
-            Some(v) => v,
-            None => {
-                return Err(format!(
-                    "process with external_id={} not found",
-                    external_id
-                ));
-            }
-        };
-
-        let mut stmt = conn
-            .prepare(
-                r#"
-                    SELECT ts, cpu_x10, mem_kib
-                    FROM metrics
-                    WHERE process_id = ?1 AND ts >= ?2
-                    ORDER BY ts ASC
-                    "#,
-            )
-            .map_err(|e| format!("prepare error: {}", e))?;
-
-        let mut rows = stmt
-            .query([process_id, since])
-            .map_err(|e| format!("query error: {}", e))?;
-
         let writer = ChunkedBytesWriter::new(tx, 32 * 1024);
         let mut encoder = zstd::stream::write::Encoder::new(writer, 3)
             .map_err(|e| format!("zstd encoder init error: {}", e))?;
 
-        // stream header:
-        // magic[4] = PM3M
-        // version[1] = 1
-        // record_size[1] = 14
+        // stream header: magic[4] = PM3M, version[1] = 1, record_size[1] = 14
         encoder
             .write_all(b"PM3M\x01\x0E")
             .map_err(|e| format!("zstd write header error: {}", e))?;
 
         let mut rec = [0u8; 14];
-
-        while let Some(row) = rows.next().map_err(|e| format!("rows next error: {}", e))? {
-            let ts: i64 = row.get(0).map_err(|e| format!("row ts error: {}", e))?;
-            let cpu_x10_i64: i64 = row
-                .get(1)
-                .map_err(|e| format!("row cpu_x10 error: {}", e))?;
-            let mem_kib_i64: i64 = row
-                .get(2)
-                .map_err(|e| format!("row mem_kib error: {}", e))?;
-
-            let ts_u64 = ts.max(0) as u64;
-            let cpu_x10 = cpu_x10_i64.clamp(0, u16::MAX as i64) as u16;
-            let mem_kib = mem_kib_i64.clamp(0, u32::MAX as i64) as u32;
-
-            Self::encode_metric_record(ts_u64, cpu_x10, mem_kib, &mut rec);
-
+        for p in points {
+            Self::encode_metric_record(p.ts.max(0) as u64, p.cpu_x10, p.mem_kib, &mut rec);
             encoder
                 .write_all(&rec)
                 .map_err(|e| format!("zstd write record error: {}", e))?;
@@ -515,11 +337,9 @@ impl ExposingService {
         let mut writer = encoder
             .finish()
             .map_err(|e| format!("zstd finish error: {}", e))?;
-
         writer
             .finish()
             .map_err(|e| format!("chunk writer finish error: {}", e))?;
-
         Ok(())
     }
 

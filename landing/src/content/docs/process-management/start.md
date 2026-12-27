@@ -1,6 +1,6 @@
 ---
 title: Starting processes
-description: Start executables and scripts with pm3 start, name them, pass arguments and limit log size.
+description: Start executables and scripts with pm3 start, name them, pass arguments, set their environment and limit log size.
 order: 1
 ---
 
@@ -8,6 +8,7 @@ order: 1
 
 ```sh
 pm3 start PROGRAM [ARGS...] [--name NAME] [--interpreter INTERPRETER] [--max-size MB]
+          [--env KEY=VALUE]... [--cwd DIR]
 ```
 
 `pm3 start` asks your daemon to launch a program and keep track of it. The process starts in the background and appears in `pm3 list`.
@@ -21,9 +22,15 @@ cd /srv/api
 pm3 start server.js
 ```
 
+`--cwd DIR` runs it in another directory instead. A relative `DIR` is resolved from the current directory, and it must exist:
+
+```sh
+pm3 start server.js --cwd /srv/api
+```
+
 ## Naming processes
 
-Without `--name`, the process is named after the file without its extension — `server.js` becomes `server`. Names must be unique: starting a second process with a name that already exists is refused.
+Without `--name`, the process is named after the file without its extension — `server.js` becomes `server`. Names must be unique: starting a process under the name of one that is running is refused. If that process is stopped, `pm3 start` starts it again with its existing definition.
 
 ```sh
 pm3 start server.js --name api
@@ -74,17 +81,21 @@ pm3 start server.js --name api -- --port 3000
 
 ## Limiting log size
 
-`--max-size` (or `-m`) sets the maximum size of each log file in megabytes. When a log grows past it, PM3 rotates the file. See [Logs](/docs/monitoring/logs/#log-rotation).
+`--max-size` (or `-m`) sets the maximum size of each log file in whole megabytes, at least 1. When a log would grow past it, PM3 rotates the file into a gzip archive. The default is 10. See [Logs](/docs/monitoring/logs/#log-rotation).
 
 ```sh
 pm3 start server.js --name api --max-size 50
 ```
 
-Without `--max-size`, logs are not rotated.
-
 ## Environment variables
 
-Processes inherit the daemon's environment. To give every process of an account the same variables, add them to [`~/.pm3/pm3.env`](/docs/configuration/pm3-env/).
+Each process gets only the variables in its own file, `~/.pm3/processes/NAME/.env`. `pm3 start` creates it from a small base (`PATH`, `HOME`, `USER`, locale and a few more), the app defaults in [`~/.pm3/pm3.env`](/docs/configuration/pm3-env/), `PYTHONUNBUFFERED=1` and the `--env` values:
+
+```sh
+pm3 start server.js --name api --env PORT=3000 -e NODE_ENV=production
+```
+
+To change a variable later, edit the file and run `pm3 restart api`. See [Environment variables](/docs/configuration/environment/).
 
 ## Keeping processes across reboots
 
@@ -94,4 +105,12 @@ Starting a process does not save it. Run [`pm3 save`](/docs/process-management/s
 
 When a process exits on its own, PM3 starts it again. The first restart waits 100 ms and the wait doubles after each quick exit, up to 15 seconds. A run that lasts longer than a second resets the count. After 15 quick exits in a row the process is marked `ERRORED` and left alone until you run `pm3 restart`. `pm3 list` shows the number of restarts in the `↺` column.
 
-The limits live in the process's saved definition, `~/.pm3/configs/NAME.json`, under `restart` (`autorestart`, `max_restarts`, `min_uptime_ms`) and `kill_timeout_ms`. Edit the file after `pm3 save` and run `pm3 revive` to apply it.
+The limits live in the process's saved definition, `~/.pm3/configs/NAME.kdl`, on the `restart` line (`autorestart`, `max-restarts`, `min-uptime-ms`) and the `kill-timeout-ms` line. Edit the file after `pm3 save` and run `pm3 revive` to apply it. See [Save and revive](/docs/process-management/save-and-revive/#the-saved-files).
+
+## Inspecting a process
+
+```sh
+pm3 describe api
+```
+
+`pm3 describe` (alias `show`) prints one process's status, last exit code, command line, working directory, the names of its environment variables (not their values), its `.env` file and its log files.

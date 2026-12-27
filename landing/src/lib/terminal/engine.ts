@@ -19,6 +19,8 @@ type Proc = {
 	args: string[];
 	interpreter?: string;
 	maxSize?: number;
+	cwd: string;
+	env: Record<string, string>;
 	running: boolean;
 	pid: number;
 	startedAt: number;
@@ -89,7 +91,15 @@ export class Pm3Sim {
 		}
 	}
 
-	private spawn(program: string, args: string[], name: string, interpreter?: string, maxSize?: number) {
+	private spawn(
+		program: string,
+		args: string[],
+		name: string,
+		interpreter?: string,
+		maxSize?: number,
+		cwd = this.cwd,
+		env: Record<string, string> = {}
+	) {
 		const p: Proc = {
 			id: this.nextId++,
 			name,
@@ -97,6 +107,8 @@ export class Pm3Sim {
 			args,
 			interpreter: interpreter ?? interpreterFor(program),
 			maxSize,
+			cwd,
+			env: { ...this.baseEnv(), ...env },
 			running: true,
 			pid: (this.nextPid += 3 + Math.floor(Math.random() * 9)),
 			startedAt: Date.now(),
@@ -105,6 +117,18 @@ export class Pm3Sim {
 		};
 		this.procs.push(p);
 		return p;
+	}
+
+	/** What pm3 start writes into a new .env file before the --env values. */
+	private baseEnv(): Record<string, string> {
+		return {
+			HOME: `/home/${this.user}`,
+			LANG: 'C.UTF-8',
+			LOGNAME: this.user,
+			PATH: '/usr/local/bin:/usr/bin:/bin',
+			PYTHONUNBUFFERED: '1',
+			USER: this.user
+		};
 	}
 
 	private resolve(words: string[]): Proc[] | Line[] {
@@ -173,6 +197,8 @@ export class Pm3Sim {
 				return this.start(args);
 			case 'list':
 				return this.list();
+			case 'describe':
+				return this.describe(args);
 			case 'stop':
 			case 'restart':
 			case 'delete': {
@@ -199,12 +225,14 @@ export class Pm3Sim {
 				return [line(t('OK', 'ok'), ` Flushed ${found.length} log entries`)];
 			}
 			case 'save': {
-				this.saved = this.procs.map(({ name, program, args, interpreter, maxSize, running, mem }) => ({
+				this.saved = this.procs.map(({ name, program, args, interpreter, maxSize, cwd, env, running, mem }) => ({
 					name,
 					program,
 					args,
 					interpreter,
 					maxSize,
+					cwd,
+					env,
 					running,
 					mem
 				}));
@@ -217,7 +245,7 @@ export class Pm3Sim {
 				this.procs = [];
 				this.nextId = 1;
 				for (const s of this.saved) {
-					const p = this.spawn(s.program, s.args, s.name, s.interpreter, s.maxSize);
+					const p = this.spawn(s.program, s.args, s.name, s.interpreter, s.maxSize, s.cwd, s.env);
 					p.running = s.running;
 				}
 				return [line(t('OK', 'ok'), ` PM3 has started ${this.saved.length} processes from ~/.pm3/configs`)];
@@ -235,6 +263,8 @@ export class Pm3Sim {
 		let name: string | undefined;
 		let interpreter: string | undefined;
 		let maxSize: number | undefined;
+		let cwd: string | undefined;
+		const env: Record<string, string> = {};
 		const positional: string[] = [];
 		for (let i = 0; i < args.length; i++) {
 			const a = args[i];
@@ -242,15 +272,29 @@ export class Pm3Sim {
 				positional.push(...args.slice(i + 1));
 				break;
 			}
-			if (a === '--name' || a === '--interpreter' || a === '--max-size' || a === '-m') {
+			const valueName: Record<string, string> = {
+				'--name': 'NAME',
+				'--interpreter': 'INTERPRETER',
+				'--max-size': 'MB',
+				'-m': 'MB',
+				'--env': 'KEY=VALUE',
+				'-e': 'KEY=VALUE',
+				'--cwd': 'DIR'
+			};
+			if (a in valueName) {
 				const v = args[++i];
-				if (v === undefined) return [line(t('error:', 'err'), ` a value is required for '${a} <${a === '--name' ? 'NAME' : a === '--interpreter' ? 'INTERPRETER' : 'MB'}>' but none was supplied`)];
+				if (v === undefined) return [line(t('error:', 'err'), ` a value is required for '${a} <${valueName[a]}>' but none was supplied`)];
 				if (a === '--name') name = v;
 				else if (a === '--interpreter') interpreter = v;
-				else {
+				else if (a === '--cwd') cwd = v.startsWith('/') || v.startsWith('~') ? v : `${this.cwd}/${v}`;
+				else if (a === '--env' || a === '-e') {
+					const eq = v.indexOf('=');
+					if (eq <= 0) return [line(t('error:', 'err'), ` invalid value '${v}' for '--env <KEY=VALUE>': expected KEY=VALUE`)];
+					env[v.slice(0, eq)] = v.slice(eq + 1);
+				} else {
 					maxSize = Number(v);
-					if (!Number.isInteger(maxSize) || maxSize < 0 || maxSize > 65535)
-						return [line(t('error:', 'err'), ` invalid value '${v}' for '--max-size <MB>': invalid digit found in string`)];
+					if (!Number.isInteger(maxSize) || maxSize < 1 || maxSize > 65535)
+						return [line(t('error:', 'err'), ` invalid value '${v}' for '--max-size <MB>': must be a whole number of at least 1`)];
 				}
 				continue;
 			}
@@ -273,15 +317,54 @@ export class Pm3Sim {
 			];
 		}
 		const finalName = name ?? baseName(program);
-		if (this.procs.some((p) => p.name === finalName)) {
-			return [line(t('OK', 'ok'), ' Process already exists'), line(t(`Pick another --name, or run pm3 restart ${finalName}.`, 'dim'))];
+		const existing = this.procs.find((p) => p.name === finalName);
+		if (existing) {
+			Object.assign(existing.env, env);
+			if (existing.running) {
+				return [line(t(`pm3: process '${finalName}' already exists (${existing.id}); use \`pm3 restart ${finalName}\``, 'err'))];
+			}
+			existing.running = true;
+			existing.pid = this.nextPid += 5;
+			existing.startedAt = Date.now();
+			return [line(t('OK', 'ok'), ` Started existing process ${finalName} (${existing.id})`)];
 		}
-		const p = this.spawn(program, programArgs, finalName, interpreter, maxSize);
+		const p = this.spawn(program, programArgs, finalName, interpreter, maxSize, cwd, env);
 		const how = p.interpreter ? `${p.interpreter} ${program}` : program;
 		return [
 			line(t('OK', 'ok'), ' Started successfully'),
-			line(t(`# ${finalName} (id ${p.id}) runs \`${[how, ...programArgs].join(' ')}\` in ${this.cwd}`, 'dim'))
+			line(t(`# ${finalName} (id ${p.id}) runs \`${[how, ...programArgs].join(' ')}\` in ${p.cwd}`, 'dim'))
 		];
+	}
+
+	private describe(args: string[]): Line[] {
+		if (args.length !== 1 || args[0] === 'all') return [line(t('pm3: describe takes one process id or name', 'err'))];
+		const found = this.resolve(args);
+		if (!isProcs(found)) return [line(t(`pm3: ${args[0]}: not found`, 'err'))];
+		const p = found[0];
+		const dir = `~/.pm3/processes/${p.name}`;
+		const command = [p.interpreter ? `/usr/bin/${p.interpreter}` : p.program, ...(p.interpreter ? [p.program] : []), ...p.args].join(' ');
+		const mb = p.maxSize ?? 10;
+		const rows: [string, string][] = [
+			['name', p.name],
+			['id', String(p.id)],
+			['status', p.running ? 'running' : 'stopped'],
+			['pid', p.running ? String(p.pid) : '-'],
+			['restarts', '0'],
+			['last exit code', '-'],
+			['memory', p.running ? `${p.mem.toFixed(1)} MiB` : '-'],
+			['user', this.user],
+			['command', command],
+			['cwd', p.cwd],
+			['env', Object.keys(p.env).sort().join(', ') || '- (empty environment)'],
+			['env file', `${dir}/.env`],
+			['autorestart', 'true (max 15 quick restarts, min uptime 1000 ms)'],
+			['kill timeout', '5000 ms'],
+			['stdout log', `${dir}/stdout.log`],
+			['stderr log', `${dir}/stderr.log`],
+			['log rotation', `at ${mb} MiB, keeps 5 gzip archives`]
+		];
+		const width = Math.max(...rows.map(([k]) => k.length));
+		return rows.map(([k, v]) => line(t(k.padStart(width), 'cyan'), `  ${v}`));
 	}
 
 	list(): Line[] {
@@ -360,6 +443,7 @@ export class Pm3Sim {
 			line('  ', t('pm3 list', 'brand'), '                 see what is running'),
 			line('  ', t('pm3 start app.py', 'brand'), '         start something (python3 is picked for .py)'),
 			line('  ', t('pm3 logs api', 'brand'), '             read logs'),
+			line('  ', t('pm3 describe api', 'brand'), '         command, cwd, env names and log files'),
 			line('  ', t('pm3 help <command>', 'brand'), '       options and examples'),
 			line('  ', t('clear', 'brand'), ', ', t('reset', 'brand'), '             clear the screen / reset the demo'),
 			line(''),

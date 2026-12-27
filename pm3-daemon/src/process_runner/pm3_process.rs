@@ -290,13 +290,15 @@ impl PmProcess {
         let (stdout, stderr) =
             LoggingService::get_logging_pair(self.idx, &cfg.proc_name, cfg.max_log_size)?;
 
+        // The process's whole environment is its `.env` file.
+        let env = super::env_file::load(&cfg.proc_name)?;
+
         let mut command = Command::new(&filename_abs);
         command
-            .envs(crate::daemon_config::process_environment())
-            .envs(&cfg.env)
+            .env_clear()
+            .envs(&env)
             .current_dir(&cfg.exec_dir)
             .args(&cfg.exec_args)
-            .env("PYTHONUNBUFFERED", "1")
             .stdout(stdout)
             .stderr(stderr);
         #[cfg(unix)]
@@ -405,14 +407,12 @@ impl PmProcess {
 
         let pid = Pid::from_u32(pid_u32);
 
-        // Refresh this one process, owner included; never rescan all of /proc.
-        sys.refresh_process_specifics(
-            pid,
-            ProcessRefreshKind::new()
-                .with_cpu()
-                .with_memory()
-                .with_user(UpdateKind::OnlyIfNotSet),
-        );
+        // The runner refreshes every process each second; reuse that sample
+        // (its CPU figure covers the last full second). Only a process started
+        // since the last tick is read here.
+        if sys.process(pid).is_none() {
+            refresh_one(sys, pid);
+        }
 
         let Some(p) = sys.process(pid) else {
             return Ok(PmProcessStatusInfo {
@@ -495,7 +495,7 @@ impl PmProcess {
         drop(guard);
 
         let pid = Pid::from_u32(pid_u32);
-        sys.refresh_process(pid);
+        refresh_one(sys, pid);
 
         if let Some(proc_) = sys.process(pid) {
             let metrics_log = MetricsLog {
@@ -531,6 +531,18 @@ impl PmProcess {
     pub async fn not_initialized(&self) {
         self.set_status(PmProcessStatus::InitializingFailed).await;
     }
+}
+
+/// Reads CPU, memory and (once) the owner of one process: `/proc/PID/stat`,
+/// `statm` and `status`, not `io` or the executable path.
+fn refresh_one(sys: &mut System, pid: Pid) {
+    sys.refresh_process_specifics(
+        pid,
+        ProcessRefreshKind::new()
+            .with_cpu()
+            .with_memory()
+            .with_user(UpdateKind::OnlyIfNotSet),
+    );
 }
 
 fn unix_now() -> u64 {

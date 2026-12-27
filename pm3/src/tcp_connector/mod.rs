@@ -62,7 +62,7 @@ pub fn send_command(cmd: Command) -> Result<String> {
 pub fn open_command_stream(cmd: Command) -> Result<(BufReader<TcpStream>, [u8; 32])> {
     let config = Config::load()?;
     let key = config.key();
-    let mut stream = init_stream()?;
+    let mut stream = connect(config.port)?;
     stream.set_read_timeout(reply_timeout(&cmd))?;
 
     let line = Request::new(cmd).to_wire_line(&key);
@@ -116,9 +116,9 @@ pub fn decode_reply_line(key: &[u8; 32], line: &str) -> Result<String> {
     }
 }
 
-pub fn init_stream() -> Result<TcpStream> {
-    let config = Config::load()?;
-    let address = format!("127.0.0.1:{}", config.port);
+/// Connects to this user's daemon (port from the config already read).
+fn connect(port: u16) -> Result<TcpStream> {
+    let address = format!("127.0.0.1:{port}");
 
     let stream = match TcpStream::connect(&address) {
         Ok(s) => s,

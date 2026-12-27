@@ -17,7 +17,7 @@ Each process has its own directory under your PM3 home:
 ~/.pm3/processes/NAME/stderr.log
 ```
 
-They are plain text files, so `tail`, `grep` and `less` work on them directly.
+They are plain text files, so `tail`, `grep` and `less` work on them directly. Rotated output is kept next to them as gzip archives; see [Log rotation](#log-rotation).
 
 ## Streaming logs
 
@@ -28,7 +28,9 @@ pm3 logs api worker   # several processes
 pm3 logs api --lines 100
 ```
 
-`pm3 logs` prints the most recent lines — 25 by default, or the number given with `--lines` — and then keeps following new output until you press `Ctrl+C`. `pm3 logs all` is the same as `pm3 logs` with no names.
+`pm3 logs` prints the most recent lines of the current log files — 25 by default, or the number given with `--lines`, up to 10 000 per stream — and then keeps following new output, as whole lines, until you press `Ctrl+C`. `pm3 logs all` is the same as `pm3 logs` with no names.
+
+If you [delete](/docs/process-management/delete/) the only process a `pm3 logs` session follows, the session ends.
 
 Each line is prefixed with the process ID and name. Standard output is shown in green and standard error in red:
 
@@ -48,15 +50,25 @@ pm3 flush             # every process
 
 ## Log rotation
 
-Start a process with `--max-size` to cap each log file, in megabytes:
+Logs are rotated by size. When `stdout.log` or `stderr.log` would grow past the limit — 10 MiB by default — PM3 compresses it into `stdout.1.log.gz` (or `stderr.1.log.gz`) and starts a fresh file. Older archives move up to `stdout.5.log.gz`, and the oldest is deleted.
+
+```text
+~/.pm3/processes/api/
+├─ stdout.log
+├─ stdout.1.log.gz     newest archive
+├─ …
+└─ stdout.5.log.gz     oldest archive
+```
+
+Read archives with `zless` or `zcat`. `pm3 logs` reads only the current files.
+
+Set another limit, in whole megabytes, with `--max-size` when you start the process:
 
 ```sh
 pm3 start server.js --name api --max-size 50
 ```
 
-When `stdout.log` or `stderr.log` grows past the limit, PM3 renames it to `stdout.old.log` or `stderr.old.log` — replacing any previous `.old.log` — and starts a fresh file. At most about twice the limit is kept per stream.
-
-Without `--max-size`, log files grow without limit; use `pm3 flush` or an external tool such as `logrotate` to keep them in check.
+For a saved process you can also change `max-log-size-mb` in its [saved file](/docs/process-management/save-and-revive/#the-saved-files) and run `pm3 revive`.
 
 ## Shutdown and buffered output
 

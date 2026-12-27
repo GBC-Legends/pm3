@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """End-to-end Linux process lifecycle checks against real CLI/daemon binaries:
 argument passing, SIGTERM-then-SIGKILL stops, automatic restarts, save/restore,
-stable ids, per-process env/cwd, log rotation and framing, and the limits of
-the CLI port."""
+stable ids, KDL configs and their migration, isolated per-process .env files,
+per-process metrics files, log rotation and framing, and the limits of the
+CLI port."""
 import argparse
 import gzip
 import json
@@ -10,7 +11,6 @@ import os
 from pathlib import Path
 import signal
 import socket
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -30,7 +30,8 @@ mode = sys.argv[1]
 runs = home/'runs'
 runs.write_text(str(int(runs.read_text() or 0) + 1) if runs.exists() else '1')
 (home/'argv.json').write_text(json.dumps(sys.argv[2:]))
-(home/'env.json').write_text(json.dumps({'greeting': os.environ.get('GREETING'), 'cwd': os.getcwd()}))
+(home/'env.json').write_text(json.dumps({'greeting': os.environ.get('GREETING'), 'cwd': os.getcwd(),
+                                         'leak': os.environ.get('LEAK_FROM_DAEMON'), 'keys': sorted(os.environ)}))
 if mode == 'spam':
     for i in range(15000):
         print(f'line {i:06d} ' + 'x' * 88)
@@ -57,6 +58,7 @@ class Lifecycle(unittest.TestCase):
         self.env = {k: v for k, v in os.environ.items() if not k.startswith('PM3_')}
         self.env['HOME'] = str(self.home)
         self.env['PM3_RESTORE'] = '1'  # as the systemd unit does: revive saved configs at boot
+        self.env['LEAK_FROM_DAEMON'] = 'x'  # must not reach managed processes
         self.app = self.home/'app.py'
         self.app.write_text(APP)
         self.output = (self.home/'daemon.log').open('a')
@@ -164,9 +166,10 @@ class Lifecycle(unittest.TestCase):
         os.kill(self.app_pid(), signal.SIGKILL)  # a crash must not mark it stopped
         self.wait_for(lambda: self.runs() == 2)
         self.cli('save')
-        saved = json.loads((self.home/'.pm3/configs/probe.json').read_text())
-        self.assertTrue(saved['active'])
-        self.assertEqual(saved['exec_args'][-1], 'normal')
+        saved = (self.home/'.pm3/configs/probe.kdl').read_text()
+        self.assertIn('process "probe"', saved)
+        self.assertIn('active #true', saved)
+        self.assertIn(f'args "-u" "{self.app}" "normal"', saved)
 
         self.stop_daemon()
         self.start_daemon()
@@ -260,7 +263,7 @@ class Lifecycle(unittest.TestCase):
         self.start_daemon()
         self.wait_for(lambda: self.runs() == 2)
         self.assertEqual(self.describe()['id'], probe_id)
-        self.assertEqual(json.loads((self.home/'.pm3/configs/probe.json').read_text())['id'], int(probe_id))
+        self.assertIn(f'process "probe" id={probe_id} {{', (self.home/'.pm3/configs/probe.kdl').read_text())
         self.cli('start', '/bin/sleep', '--name', 'later', '--', '1000')
         self.assertGreater(int(self.describe('later')['id']), int(probe_id))
         self.cli('delete', 'later')
@@ -271,29 +274,70 @@ class Lifecycle(unittest.TestCase):
                  '--cwd', 'work dir', '--', '-u', str(self.app), 'normal')
         self.wait_for(lambda: (self.home/'env.json').exists())
         seen = json.loads((self.home/'env.json').read_text())
-        self.assertEqual(seen, {'greeting': 'hi there', 'cwd': str(self.home/'work dir')})
+        self.assertEqual(seen['greeting'], 'hi there')
+        self.assertEqual(seen['cwd'], str(self.home/'work dir'))
+        # Only what the .env file holds: no daemon variables.
+        self.assertIsNone(seen['leak'])
+        env_file = self.home/'.pm3/processes/probe/.env'
+        self.assertEqual(oct(env_file.stat().st_mode & 0o777), '0o600')
+        lines = [l for l in env_file.read_text().splitlines() if l and not l.startswith('#')]
+        self.assertEqual(sorted(l.split('=', 1)[0] for l in lines), seen['keys'])
+        self.assertIn('GREETING="hi there"', lines)
+        self.assertIn('PYTHONUNBUFFERED=1', lines)
         info = self.describe()
         self.assertEqual(info['status'], 'running')
-        self.assertEqual(info['env'], 'GREETING')
+        self.assertIn('GREETING', info['env'].split(', '))
+        self.assertEqual(info['env file'], str(env_file))
         self.assertNotIn('hi there', self.cli('describe', 'probe'))
         self.assertEqual(info['cwd'], str(self.home/'work dir'))
         self.assertTrue(info['stdout log'].endswith('.pm3/processes/probe/stdout.log'))
         self.assertNotEqual(self.run_cli('describe', 'nope').returncode, 0)
 
+        # Edits to the file apply at the next start.
+        env_file.write_text(env_file.read_text() + "GREETING='edited $HOME'\n")
+        (self.home/'env.json').unlink()
+        self.cli('restart', 'probe')
+        self.wait_for(lambda: (self.home/'env.json').exists())
+        self.assertEqual(json.loads((self.home/'env.json').read_text())['greeting'], 'edited $HOME')
+
+        # A broken file stops the start with its line number.
+        env_file.write_text('OK=1\nBROKEN\n')
+        out = self.run_cli('restart', 'probe')
+        self.assertIn('line 2', out.stdout+out.stderr+self.daemon_log())
+
+    def test_older_configs_migrate_to_kdl_and_env_files(self):
+        self.stop_daemon()
+        configs = self.home/'.pm3/configs'
+        (configs/'probe.json').write_text(json.dumps({
+            'proc_name': 'probe', 'id': 7, 'exec_dir': str(self.home), 'exec_name': sys.executable,
+            'exec_args': ['-u', str(self.app), 'normal'], 'env': {'GREETING': 'from json'},
+            'active': True}))
+        (self.home/'.pm3/metrics.db').write_text('old sqlite file')
+        self.start_daemon()
+        self.wait_for(lambda: (self.home/'env.json').exists())
+        self.assertEqual(json.loads((self.home/'env.json').read_text())['greeting'], 'from json')
+        self.assertFalse((configs/'probe.json').exists())
+        self.assertIn('process "probe" id=7 {', (configs/'probe.kdl').read_text())
+        self.assertNotIn('GREETING', (configs/'probe.kdl').read_text())
+        self.assertFalse((self.home/'.pm3/metrics.db').exists())
+        self.assertEqual(self.describe()['id'], '7')
+
     def test_delete_ends_log_readers_and_drops_metrics(self):
         self.start_app()
-        db = self.home/'.pm3/metrics.db'
-        def stored():
-            with sqlite3.connect(db) as conn:
-                return conn.execute("SELECT count(*) FROM processes WHERE name='probe'").fetchone()[0]
-        self.wait_for(lambda: db.exists() and stored() == 1)
+        metrics = self.home/'.pm3/processes/probe/metrics.pm3m'
+        self.wait_for(lambda: metrics.exists())
+        # A fixed-size columnar ring: 16-byte header + 24 h of (u32, u16, u32).
+        self.assertEqual(metrics.stat().st_size, 16 + 86400 * 10)
+        self.assertEqual(metrics.read_bytes()[:5], b'PM3M\x01')
+        self.wait_for(lambda: len(self.cli('metrics', 'probe').strip().splitlines()) >= 2, timeout=10)
         with (self.home/'logs.out').open('w') as sink:
             logs = subprocess.Popen([CLI, 'logs', 'probe'], env=self.env, cwd=self.home,
                                     stdout=sink, stderr=subprocess.STDOUT)
             time.sleep(1)
             self.cli('delete', 'probe')
             self.assertEqual(logs.wait(timeout=10), 0)
-        self.wait_for(lambda: stored() == 0)
+        self.wait_for(lambda: not metrics.exists())
+        self.assertFalse((self.home/'.pm3/processes/probe/.env').exists())
         self.cli('ping')
 
     def test_logs_rotate_into_gzip_archives(self):

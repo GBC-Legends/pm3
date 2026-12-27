@@ -2,7 +2,7 @@
 # One daemon per Unix account, supervised by the system systemd manager.
 set -eu
 umask 022
-REPO=GBC-Legends/pm3
+REPO=StegailoDev/pm3
 # minisign public key that signs each release's SHA256SUMS. Empty until the
 # project's signing key is published; then signatures are required.
 MINISIGN_PUBKEY=

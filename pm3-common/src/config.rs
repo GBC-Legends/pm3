@@ -29,7 +29,9 @@ pub struct ProcessConfig {
     /// Arguments, passed verbatim: spaces and empty strings are preserved.
     #[serde(default)]
     pub exec_args: Vec<String>,
-    /// Extra environment variables, applied over the daemon's `pm3.env`.
+    /// Variables for the process's `.env` file (`pm3 start --env`). The
+    /// daemon moves them into that file; they are not part of the saved
+    /// definition.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
     /// Desired state. Only `start`/`stop` change it; a crash does not.

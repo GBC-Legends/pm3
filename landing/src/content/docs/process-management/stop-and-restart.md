@@ -18,7 +18,7 @@ pm3 stop all
 
 ### How a process is stopped
 
-On Linux, PM3 sends `SIGTERM` to the process's whole **process group**, so child processes are signalled too. It waits up to **5 seconds** (`kill_timeout_ms` in the [saved definition](/docs/process-management/start/#automatic-restarts)) for them to exit, then kills whatever is left. Other commands keep working while it waits. Remaining output is drained into the log files.
+On Linux, PM3 sends `SIGTERM` to the process's whole **process group**, so child processes are signalled too. It waits up to **5 seconds** (`kill-timeout-ms` in the [saved definition](/docs/process-management/save-and-revive/#the-saved-files)) for them to exit, then kills whatever is left. Other commands keep working while it waits. Remaining output is drained into the log files.
 
 Handle `SIGTERM` in your app to close connections and flush buffers cleanly.
 
@@ -29,7 +29,7 @@ pm3 restart api
 pm3 restart all
 ```
 
-`pm3 restart` stops the process if it is running and starts it again with the same command, arguments and working directory. It also starts processes that are `STOPPED` or `EXITED`.
+`pm3 restart` stops the process if it is running and starts it again with the same command, arguments and working directory. Its [`.env`](/docs/configuration/environment/) file is read again, so edits to it take effect. It also starts processes that are `STOPPED`, `EXITED` or `ERRORED`.
 
 `pm3 reload` is an alias of `pm3 restart`. It does not provide a zero-downtime reload.
 

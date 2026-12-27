@@ -44,8 +44,7 @@ pub async fn start_application() -> anyhow::Result<()> {
 
     let (mut pm3_runner, processes) = runner::ProcessRunner::init(logging_subs_tx.clone());
 
-    #[cfg_attr(not(feature = "http-api"), allow(unused_variables))]
-    let (metrics_rx, db_path) = MetricsService::init(processes);
+    let metrics_rx = MetricsService::init(processes);
 
     let (tx, mut rx) = mpsc::channel::<RunnerCommand>(5);
     let tcp = TcpCommandHandler::new(&pm3_cfg, tx, cli_listener).await?;
@@ -55,7 +54,6 @@ pub async fn start_application() -> anyhow::Result<()> {
             ExposingService::init(
                 &pm3_cfg.metrics_api_addr,
                 pm3_cfg.metrics_api_port,
-                db_path,
                 logging_subs_tx.clone(),
             ),
             tokio::net::TcpListener::from_std(listener)?,
@@ -145,7 +143,9 @@ pub async fn start_application() -> anyhow::Result<()> {
 }
 
 #[cfg(feature = "http-api")]
-async fn serve_http_api(api: Option<(ExposingService, tokio::net::TcpListener)>) -> anyhow::Result<()> {
+async fn serve_http_api(
+    api: Option<(ExposingService, tokio::net::TcpListener)>,
+) -> anyhow::Result<()> {
     match api {
         Some((service, listener)) => service.dispatch(listener).await,
         None => std::future::pending().await,

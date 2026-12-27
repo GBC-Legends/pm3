@@ -16,13 +16,14 @@ PM3 has two parts:
 ## What you can do today
 
 - Start any executable or script and give it a name — see [Starting processes](/docs/process-management/start/).
-- List, stop, restart and delete processes by name or ID.
-- Stream logs live, clear them, and rotate them by size — see [Logs](/docs/monitoring/logs/).
-- Watch CPU, memory and logs in a terminal dashboard with [`pm3 monit`](/docs/monitoring/monit/).
+- List, stop, restart and delete processes by name or ID, and inspect one with `pm3 describe`.
+- Give each process its own, isolated set of environment variables — see [Environment variables](/docs/configuration/environment/).
+- Stream logs live and clear them; they are rotated into gzip archives by size — see [Logs](/docs/monitoring/logs/).
+- Watch CPU, memory and logs in a terminal dashboard with [`pm3 monit`](/docs/monitoring/monit/), and read 24 hours of per-second CPU and memory history with [`pm3 metrics`](/docs/reference/cli/#metrics).
 - Save your process list and have it restored at boot — see [Save and revive](/docs/process-management/save-and-revive/).
 - Run separate, isolated daemons for several accounts on one host — see [systemd and multiple users](/docs/configuration/systemd/).
 
-Some features you may know from other process managers, such as restart policies and a config file, are still being built. The [Coming soon](/docs/reference/roadmap/) page lists them.
+Some features you may know from other process managers, such as an ecosystem config file and JSON output, are still being built. The [Coming soon](/docs/reference/roadmap/) page lists them.
 
 ## Requirements
 

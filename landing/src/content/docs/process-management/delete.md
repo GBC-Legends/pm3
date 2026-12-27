@@ -21,4 +21,6 @@ pm3 delete old-worker
 pm3 save
 ```
 
-Deleting a process does not remove its log files from `~/.pm3/processes/NAME/`. Delete that directory yourself if you no longer need them.
+Deleting a process also removes its [`.env`](/docs/configuration/environment/) file and its metrics file, `metrics.pm3m`, and ends any `pm3 logs` session that follows only that process. If the saved list brings the process back later, it starts with a new `.env` built from the defaults.
+
+Its log files stay in `~/.pm3/processes/NAME/`. Delete that directory yourself if you no longer need them.

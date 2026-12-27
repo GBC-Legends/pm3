@@ -50,7 +50,7 @@ export const COMMANDS: CommandSpec[] = [
 		group: 'Processes',
 		summary: 'Start a program and keep track of it.',
 		details:
-			'The daemon launches the program in the background, in the directory you ran pm3 start from, and captures its output. Known script extensions get the matching interpreter: .js runs with node, .py with python3, .sh with bash.',
+			'The daemon launches the program in the background, in the directory you ran pm3 start from (or --cwd), and captures its output. Known script extensions get the matching interpreter: .js runs with node, .py with python3, .sh with bash. The process gets only the variables in its own ~/.pm3/processes/NAME/.env, which pm3 start creates.',
 		args: [
 			{
 				name: 'PROGRAM',
@@ -88,13 +88,29 @@ export const COMMANDS: CommandSpec[] = [
 				value: 'MB',
 				kind: 'number',
 				placeholder: '50',
-				help: 'Rotate stdout.log and stderr.log when one grows past this many megabytes.'
+				help: 'Rotate stdout.log and stderr.log into gzip archives when one would grow past this many megabytes. Default 10.'
+			},
+			{
+				flag: '--env',
+				short: '-e',
+				value: 'KEY=VALUE',
+				kind: 'text',
+				placeholder: 'PORT=3000',
+				help: "Set a variable in the process's .env file, its whole environment. Repeat the option for more variables."
+			},
+			{
+				flag: '--cwd',
+				value: 'DIR',
+				kind: 'text',
+				placeholder: '/srv/api',
+				help: 'Working directory for the process. Defaults to the current directory; it must exist.'
 			}
 		],
 		examples: [
 			{ command: 'pm3 start server.js --name api', note: 'Node app, runs with node' },
 			{ command: 'pm3 start ./bin/worker --name worker -- --queue emails', note: 'Binary with its own flags' },
-			{ command: 'pm3 start app.py --interpreter /opt/venv/bin/python', note: 'Python from a virtualenv' }
+			{ command: 'pm3 start app.py --interpreter /opt/venv/bin/python', note: 'Python from a virtualenv' },
+			{ command: 'pm3 start server.js --name api --env PORT=3000 --cwd /srv/api', note: 'With a variable and a working directory' }
 		],
 		docs: '/docs/process-management/start/'
 	},
@@ -104,7 +120,7 @@ export const COMMANDS: CommandSpec[] = [
 		group: 'Processes',
 		summary: 'Stop processes and keep them in the list.',
 		details:
-			'PM3 sends SIGTERM to the whole process group, waits up to 10 seconds, then kills what is left. The process stays in pm3 list as STOPPED.',
+			'PM3 sends SIGTERM to the whole process group, waits up to 5 seconds (kill-timeout-ms), then kills what is left. The process stays in pm3 list as STOPPED.',
 		args: [targets('Names, IDs, or all.')],
 		options: [],
 		examples: [
@@ -119,7 +135,7 @@ export const COMMANDS: CommandSpec[] = [
 		group: 'Processes',
 		summary: 'Restart processes, or start stopped ones.',
 		details:
-			'Stops the process if it is running and starts it again with the same command, arguments and working directory. reload is an alias, not a zero-downtime reload.',
+			'Stops the process if it is running and starts it again with the same command, arguments and working directory, reading its .env file again. reload is an alias, not a zero-downtime reload.',
 		args: [targets('Names, IDs, or all.')],
 		options: [],
 		examples: [
@@ -134,7 +150,7 @@ export const COMMANDS: CommandSpec[] = [
 		group: 'Processes',
 		summary: 'Stop processes and remove them from the list.',
 		details:
-			'Only the live list changes. Run pm3 save afterwards, or the process comes back when the saved list is restored. Log files stay in ~/.pm3/processes/NAME/.',
+			'Only the live list changes. Run pm3 save afterwards, or the process comes back when the saved list is restored. Its .env and metrics files are removed; log files stay in ~/.pm3/processes/NAME/.',
 		args: [targets('Names, IDs, or all.')],
 		options: [],
 		examples: [{ command: 'pm3 delete old-worker', note: 'Then run pm3 save' }],
@@ -146,11 +162,31 @@ export const COMMANDS: CommandSpec[] = [
 		group: 'Processes',
 		summary: 'Show every process with its state, CPU and memory.',
 		details:
-			'Prints a table with ID, NAME, PID, STATUS, CPU%, MEM, USER and UPTIME. STATUS is RUNNING, STOPPED, or EXITED (code) when the process ended by itself.',
+			'Prints a table with ID, NAME, PID, STATUS, restarts, CPU%, MEM, USER and UPTIME. STATUS is RUNNING, STOPPED, RESTARTING, ERRORED or EXITED, with the last exit code in parentheses where there is one.',
 		args: [],
 		options: [],
 		examples: [{ command: 'pm3 list', note: 'Same as pm3 ls' }],
 		docs: '/docs/process-management/list/'
+	},
+	{
+		name: 'describe',
+		aliases: ['show'],
+		group: 'Processes',
+		summary: 'Show the details of one process.',
+		details:
+			'Prints status, PID, restarts, last exit code, CPU and memory, the command line, working directory, the names of its environment variables (not their values), its .env file, restart settings and log files.',
+		args: [
+			{
+				name: 'TARGET',
+				kind: 'target',
+				required: true,
+				placeholder: 'api',
+				help: 'One process name or ID.'
+			}
+		],
+		options: [],
+		examples: [{ command: 'pm3 describe api', note: 'Same as pm3 show api' }],
+		docs: '/docs/reference/cli/#pm3-describe'
 	},
 	{
 		name: 'logs',
@@ -203,7 +239,7 @@ export const COMMANDS: CommandSpec[] = [
 		group: 'Logs and monitoring',
 		summary: 'Print recent CPU and memory samples for one process.',
 		details:
-			'The daemon records one sample per second and keeps 24 hours of history. Output is TIME(unix), CPU% and MEM(MiB), oldest first.',
+			'The daemon records one sample per second and keeps 24 hours of history in a fixed-size file per process, ~/.pm3/processes/NAME/metrics.pm3m. Output is TIME(unix), CPU% and MEM(MiB), oldest first.',
 		args: [
 			{
 				name: 'TARGET',
@@ -231,7 +267,7 @@ export const COMMANDS: CommandSpec[] = [
 		group: 'Persistence',
 		summary: 'Save the current process list.',
 		details:
-			'Writes every process definition to ~/.pm3/configs/, keeping the previous snapshot in configs.old/. The systemd service restores this list at boot.',
+			'Writes each process definition to ~/.pm3/configs/NAME.kdl, keeping the previous set in configs.old/. The files can be edited and applied with pm3 revive. The systemd service restores this list at boot.',
 		args: [],
 		options: [],
 		examples: [{ command: 'pm3 save', note: 'Run after changing the list' }],

@@ -1,11 +1,31 @@
+//! Per-second CPU and memory samples, kept for 24 hours per process in a
+//! columnar ring file next to the process's logs:
+//! `~/.pm3/processes/NAME/metrics.pm3m`.
+//!
+//! Layout, little endian:
+//!
+//! ```text
+//! header   16 bytes   b"PM3M", version (1), 3 reserved, slots (u32), step seconds (u32)
+//! ts       u32 x slots   unix second of the sample in this slot, 0 = empty
+//! cpu_x10  u16 x slots   CPU % x 10
+//! mem_kib  u32 x slots   resident memory, KiB
+//! ```
+//!
+//! A sample taken at second `t` goes to slot `t % slots` and is valid while
+//! that slot's `ts` is `t`. Old samples are overwritten in place, so a file
+//! never grows past 864 KiB (sparse until filled) and needs no cleanup.
+//! One thread owns all files; reads go through it too.
+
 use crate::utils::pm3_safe_dir::pm3_home_dir_safe;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::select;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 pub struct MetricsService;
 
@@ -24,64 +44,63 @@ pub struct MetricsPoint {
     pub mem_kib: u32,
 }
 
-#[derive(Debug, Clone)]
-struct ProcessSeed {
-    external_id: u64,
-    name: String,
-}
-
-impl From<(u64, String)> for ProcessSeed {
-    fn from((external_id, name): (u64, String)) -> Self {
-        Self { external_id, name }
-    }
-}
-
-#[derive(Debug, Clone)]
-struct MetricsRow {
-    external_id: u64,
-    ts: i64,
-    cpu_x10: u16,
-    mem_kib: u32,
-}
+/// Seconds of history kept.
+pub const SLOTS: u32 = 86_400;
+const MAGIC: &[u8; 4] = b"PM3M";
+const VERSION: u8 = 1;
+const HEADER_LEN: u64 = 16;
+const TS_COL: u64 = HEADER_LEN;
+const CPU_COL: u64 = TS_COL + SLOTS as u64 * 4;
+const MEM_COL: u64 = CPU_COL + SLOTS as u64 * 2;
+const FILE_LEN: u64 = MEM_COL + SLOTS as u64 * 4;
+pub const FILE_NAME: &str = "metrics.pm3m";
 
 #[derive(Debug)]
-enum DbMsg {
-    Batch(Vec<MetricsRow>),
-    SyncNewProcess((u64, String)),
-    SyncProcesses(Vec<ProcessSeed>),
-    /// A deleted process: drop its row and, by cascade, its samples.
+enum StoreMsg {
+    Batch(Vec<Sample>),
+    /// `full`: these are all the processes now (after restore/revive).
+    Sync {
+        processes: Vec<(u64, String)>,
+        full: bool,
+    },
+    /// A deleted process: its file is removed.
     Forget(u64),
+    History {
+        id: u64,
+        since: i64,
+        reply: oneshot::Sender<anyhow::Result<Vec<MetricsPoint>>>,
+    },
+    #[cfg_attr(not(feature = "http-api"), allow(dead_code))]
+    List {
+        reply: oneshot::Sender<Vec<(u64, String)>>,
+    },
     Shutdown,
-    CleanDb,
+}
+
+/// A sample on its way to the store.
+#[derive(Debug, Clone, Copy)]
+struct Sample {
+    id: u64,
+    point: MetricsPoint,
 }
 
 static GLOBAL_TX: OnceLock<mpsc::Sender<MetricsLog>> = OnceLock::new();
-static GLOBAL_DB_PATH: OnceLock<PathBuf> = OnceLock::new();
-static GLOBAL_DB_TX: OnceLock<mpsc::Sender<DbMsg>> = OnceLock::new();
+static STORE_TX: OnceLock<mpsc::Sender<StoreMsg>> = OnceLock::new();
+
+fn store_tx() -> anyhow::Result<&'static mpsc::Sender<StoreMsg>> {
+    STORE_TX
+        .get()
+        .ok_or_else(|| anyhow::anyhow!("metrics service not initialized"))
+}
 
 impl MetricsService {
-    pub fn init(processes: Vec<(u64, String)>) -> (mpsc::Receiver<MetricsLog>, PathBuf) {
-        if GLOBAL_TX.get().is_some() {
-            panic!("MetricsService::init() called more than once");
-        }
-
+    pub fn init(processes: Vec<(u64, String)>) -> mpsc::Receiver<MetricsLog> {
         let (tx, rx) = mpsc::channel(256);
-        GLOBAL_TX.set(tx).expect("Failed to set GLOBAL_TX");
-
-        let db_path = pm3_home_dir_safe().join("metrics.db");
-        GLOBAL_DB_PATH
-            .set(db_path.clone())
-            .expect("Failed to set GLOBAL_DB_PATH");
-
-        let seeded = processes
-            .into_iter()
-            .map(|(external_id, name)| ProcessSeed { external_id, name })
-            .collect::<Vec<_>>();
-
-        let db_tx = spawn_db_worker(&db_path, seeded);
-        GLOBAL_DB_TX.set(db_tx).expect("Failed to set GLOBAL_DB_TX");
-
-        (rx, db_path)
+        let _ = GLOBAL_TX.set(tx);
+        let home = pm3_home_dir_safe();
+        remove_legacy_database(&home);
+        let _ = STORE_TX.set(spawn_store(home.join("processes"), processes));
+        rx
     }
 
     pub fn get_metrics_handle() -> mpsc::Sender<MetricsLog> {
@@ -91,118 +110,84 @@ impl MetricsService {
             .clone()
     }
 
-    pub async fn sync_new_process(process: (u64, String)) -> anyhow::Result<(), anyhow::Error> {
-        let db_tx = GLOBAL_DB_TX
-            .get()
-            .expect("MetricsService::init() not called");
-
-        db_tx
-            .send(DbMsg::SyncNewProcess(process))
+    async fn send(msg: StoreMsg) -> anyhow::Result<()> {
+        store_tx()?
+            .send(msg)
             .await
-            .map_err(|e| anyhow::anyhow!("failed to send SyncProcesses to db worker: {}", e))
+            .map_err(|_| anyhow::anyhow!("metrics store stopped"))
     }
 
-    pub async fn sync_processes(
-        processes: Vec<(u64, String)>,
-    ) -> anyhow::Result<(), anyhow::Error> {
-        let db_tx = GLOBAL_DB_TX
-            .get()
-            .expect("MetricsService::init() not called");
+    pub async fn sync_new_process(process: (u64, String)) -> anyhow::Result<()> {
+        Self::send(StoreMsg::Sync {
+            processes: vec![process],
+            full: false,
+        })
+        .await
+    }
 
-        let seeded = processes
-            .into_iter()
-            .map(ProcessSeed::from)
-            .collect::<Vec<_>>();
-
-        db_tx
-            .send(DbMsg::SyncProcesses(seeded))
-            .await
-            .map_err(|e| anyhow::anyhow!("failed to send SyncProcesses to db worker: {}", e))
+    pub async fn sync_processes(processes: Vec<(u64, String)>) -> anyhow::Result<()> {
+        Self::send(StoreMsg::Sync {
+            processes,
+            full: true,
+        })
+        .await
     }
 
     pub async fn forget(external_id: u64) -> anyhow::Result<()> {
-        let db_tx = GLOBAL_DB_TX
-            .get()
-            .ok_or_else(|| anyhow::anyhow!("metrics service not initialized"))?;
-        db_tx
-            .send(DbMsg::Forget(external_id))
-            .await
-            .map_err(|e| anyhow::anyhow!("failed to send Forget to db worker: {}", e))
+        Self::send(StoreMsg::Forget(external_id)).await
     }
 
     /// Samples for one process (by runner id) with `ts >= since`, oldest first.
-    /// Reads through a separate read-only connection so the writer is not blocked.
     pub async fn history(external_id: u64, since: i64) -> anyhow::Result<Vec<MetricsPoint>> {
-        let db_path = GLOBAL_DB_PATH
-            .get()
-            .ok_or_else(|| anyhow::anyhow!("metrics service not initialized"))?
-            .clone();
-        tokio::task::spawn_blocking(move || read_history(&db_path, external_id, since)).await?
+        let (reply, rx) = oneshot::channel();
+        Self::send(StoreMsg::History {
+            id: external_id,
+            since,
+            reply,
+        })
+        .await?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("metrics store stopped"))?
+    }
+
+    /// Every process the store knows, as (id, name).
+    #[cfg_attr(not(feature = "http-api"), allow(dead_code))]
+    pub async fn processes() -> anyhow::Result<Vec<(u64, String)>> {
+        let (reply, rx) = oneshot::channel();
+        Self::send(StoreMsg::List { reply }).await?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("metrics store stopped"))
     }
 
     pub async fn dispatch(mut rx: mpsc::Receiver<MetricsLog>) {
-        let db_tx = GLOBAL_DB_TX
-            .get()
-            .expect("MetricsService::init() not called")
-            .clone();
-
-        const FLUSH_SECS: u64 = 1;
-        const MAX_BATCH: usize = 256;
-
-        let mut tick = tokio::time::interval(Duration::from_secs(FLUSH_SECS));
+        let Ok(store) = store_tx().cloned() else {
+            return;
+        };
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-        let mut tick_clean_db = tokio::time::interval(Duration::from_secs(30 * 60));
-        tick_clean_db.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-        let mut batch: Vec<MetricsRow> = Vec::with_capacity(MAX_BATCH);
+        let mut batch: Vec<Sample> = Vec::with_capacity(64);
 
         loop {
             select! {
                 _ = tick.tick() => {
                     if !batch.is_empty() {
-                        let _ = db_tx.send(DbMsg::Batch(std::mem::take(&mut batch))).await;
+                        let _ = store.send(StoreMsg::Batch(std::mem::take(&mut batch))).await;
                     }
                 }
-
-                _ = tick_clean_db.tick() => {
-                    let _ = db_tx.send(DbMsg::CleanDb).await;
-                }
-
                 msg = rx.recv() => match msg {
-                    Some(log) => {
-                        let ts = now_unix_secs();
-
-                        let cpu_x10 = {
-                            let v = (log.cpu_usage * 10.0).round().clamp(0.0, 65535.0);
-                            v as u16
-                        };
-
-                        let mem_kib = {
-                            let kib = (log.memory_usage + 512) / 1024;
-                            if kib > u32::MAX as u64 {
-                                u32::MAX
-                            } else {
-                                kib as u32
-                            }
-                        };
-
-                        batch.push(MetricsRow {
-                            external_id: log.external_id,
-                            ts,
-                            cpu_x10,
-                            mem_kib,
-                        });
-
-                        if batch.len() >= MAX_BATCH {
-                            let _ = db_tx.send(DbMsg::Batch(std::mem::take(&mut batch))).await;
-                        }
-                    }
+                    Some(log) => batch.push(Sample {
+                        id: log.external_id,
+                        point: MetricsPoint {
+                            ts: now_unix_secs(),
+                            cpu_x10: (log.cpu_usage * 10.0).round().clamp(0.0, 65535.0) as u16,
+                            mem_kib: ((log.memory_usage + 512) / 1024).min(u32::MAX as u64) as u32,
+                        },
+                    }),
                     None => {
                         if !batch.is_empty() {
-                            let _ = db_tx.send(DbMsg::Batch(std::mem::take(&mut batch))).await;
+                            let _ = store.send(StoreMsg::Batch(std::mem::take(&mut batch))).await;
                         }
-                        let _ = db_tx.send(DbMsg::Shutdown).await;
+                        let _ = store.send(StoreMsg::Shutdown).await;
                         break;
                     }
                 }
@@ -211,347 +196,267 @@ impl MetricsService {
     }
 }
 
-fn spawn_db_worker(db_path: &PathBuf, initial_processes: Vec<ProcessSeed>) -> mpsc::Sender<DbMsg> {
-    let (tx, mut rx) = mpsc::channel::<DbMsg>(64);
-    let db_path = db_path.clone();
+/// Metrics history before 0.3.0 lived in SQLite; it is not carried over.
+fn remove_legacy_database(home: &Path) {
+    let mut removed = false;
+    for name in [
+        "metrics.db",
+        "metrics.db-wal",
+        "metrics.db-shm",
+        "metrics.db-journal",
+    ] {
+        removed |= std::fs::remove_file(home.join(name)).is_ok();
+    }
+    if removed {
+        println!(
+            "[pm3] removed the old SQLite metrics database (metrics now live in processes/NAME/{FILE_NAME})"
+        );
+    }
+}
 
-    std::thread::Builder::new()
-        .name("pm3-metrics-sqlite".into())
+/// One process's ring file.
+pub struct RingFile {
+    file: File,
+}
+
+#[cfg(unix)]
+fn write_at(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::write_all_at(file, buf, offset)
+}
+
+#[cfg(windows)]
+fn write_at(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
+    while !buf.is_empty() {
+        let n = std::os::windows::fs::FileExt::seek_write(file, buf, offset)?;
+        buf = &buf[n..];
+        offset += n as u64;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
+}
+
+#[cfg(windows)]
+fn read_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+    while !buf.is_empty() {
+        let n = std::os::windows::fs::FileExt::seek_read(file, buf, offset)?;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        buf = &mut buf[n..];
+        offset += n as u64;
+    }
+    Ok(())
+}
+
+fn header() -> [u8; HEADER_LEN as usize] {
+    let mut h = [0u8; HEADER_LEN as usize];
+    h[..4].copy_from_slice(MAGIC);
+    h[4] = VERSION;
+    h[8..12].copy_from_slice(&SLOTS.to_le_bytes());
+    h[12..16].copy_from_slice(&1u32.to_le_bytes());
+    h
+}
+
+impl RingFile {
+    /// Opens the file for writing, creating it (or replacing one with another
+    /// layout) as needed.
+    pub fn open_or_create(path: &Path) -> io::Result<Self> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        let mut current = [0u8; HEADER_LEN as usize];
+        let valid = file.metadata()?.len() == FILE_LEN
+            && read_at(&file, &mut current, 0).is_ok()
+            && current == header();
+        if !valid {
+            file.set_len(0)?;
+            // Sparse: only written pages take disk space.
+            file.set_len(FILE_LEN)?;
+            write_at(&file, &header(), 0)?;
+        }
+        Ok(Self { file })
+    }
+
+    /// Opens an existing file for reading; `None` if there is none (yet).
+    pub fn open_existing(path: &Path) -> io::Result<Option<Self>> {
+        let file = match File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut current = [0u8; HEADER_LEN as usize];
+        if file.metadata()?.len() != FILE_LEN
+            || read_at(&file, &mut current, 0).is_err()
+            || current != header()
+        {
+            return Ok(None);
+        }
+        Ok(Some(Self { file }))
+    }
+
+    pub fn write(&self, p: &MetricsPoint) -> io::Result<()> {
+        let Ok(ts) = u32::try_from(p.ts) else {
+            return Ok(());
+        };
+        let slot = (ts % SLOTS) as u64;
+        write_at(&self.file, &p.cpu_x10.to_le_bytes(), CPU_COL + slot * 2)?;
+        write_at(&self.file, &p.mem_kib.to_le_bytes(), MEM_COL + slot * 4)?;
+        // Written last: a slot counts only once its values are in place.
+        write_at(&self.file, &ts.to_le_bytes(), TS_COL + slot * 4)
+    }
+
+    /// Reads `count` consecutive slots of one column starting at slot
+    /// `first`, wrapping around the end of the ring.
+    fn read_column(&self, col: u64, width: u64, first: u32, count: u32) -> io::Result<Vec<u8>> {
+        let mut out = vec![0u8; (count as u64 * width) as usize];
+        let head = count.min(SLOTS - first);
+        let (a, b) = out.split_at_mut((head as u64 * width) as usize);
+        read_at(&self.file, a, col + first as u64 * width)?;
+        if !b.is_empty() {
+            read_at(&self.file, b, col)?;
+        }
+        Ok(out)
+    }
+
+    /// Samples with `since <= ts <= now`, oldest first.
+    pub fn read(&self, since: i64, now: i64) -> io::Result<Vec<MetricsPoint>> {
+        let since = since.max(now - SLOTS as i64 + 1).max(1);
+        if since > now || now > u32::MAX as i64 {
+            return Ok(Vec::new());
+        }
+        let count = (now - since + 1) as u32;
+        let first = (since as u32) % SLOTS;
+        let ts = self.read_column(TS_COL, 4, first, count)?;
+        let cpu = self.read_column(CPU_COL, 2, first, count)?;
+        let mem = self.read_column(MEM_COL, 4, first, count)?;
+        let mut points = Vec::new();
+        for i in 0..count as usize {
+            let expected = since as u32 + i as u32;
+            let at = u32::from_le_bytes([ts[i * 4], ts[i * 4 + 1], ts[i * 4 + 2], ts[i * 4 + 3]]);
+            if at != expected {
+                continue;
+            }
+            points.push(MetricsPoint {
+                ts: at as i64,
+                cpu_x10: u16::from_le_bytes([cpu[i * 2], cpu[i * 2 + 1]]),
+                mem_kib: u32::from_le_bytes([
+                    mem[i * 4],
+                    mem[i * 4 + 1],
+                    mem[i * 4 + 2],
+                    mem[i * 4 + 3],
+                ]),
+            });
+        }
+        Ok(points)
+    }
+}
+
+struct Store {
+    name: String,
+    path: PathBuf,
+    ring: Option<RingFile>,
+}
+
+fn spawn_store(dir: PathBuf, initial: Vec<(u64, String)>) -> mpsc::Sender<StoreMsg> {
+    let (tx, mut rx) = mpsc::channel::<StoreMsg>(64);
+    let spawned = std::thread::Builder::new()
+        .name("pm3-metrics".into())
         .spawn(move || {
-            use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
-
-            let mut conn = match Connection::open(&db_path) {
-                Ok(c) => c,
-                Err(e) => {
-                    eprintln!("metrics sqlite open error ({}): {}", db_path.display(), e);
-                    return;
-                }
+            let path_of = |name: &str| dir.join(name).join(FILE_NAME);
+            let store = |name: String| Store {
+                path: path_of(&name),
+                name,
+                ring: None,
             };
-
-            let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
-
-            let init_db = |conn: &Connection| -> Result<(), String> {
-                conn.execute_batch(
-                    r#"
-                    PRAGMA journal_mode = DELETE;
-                    PRAGMA synchronous = NORMAL;
-                    PRAGMA temp_store = MEMORY;
-                    PRAGMA busy_timeout = 5000;
-                    PRAGMA foreign_keys = ON;
-
-                    CREATE TABLE IF NOT EXISTS processes (
-                        id           INTEGER PRIMARY KEY AUTOINCREMENT,
-                        external_id  INTEGER NOT NULL UNIQUE,
-                        name         TEXT NOT NULL UNIQUE
-                    );
-
-                    CREATE UNIQUE INDEX IF NOT EXISTS idx_processes_external_id
-                        ON processes(external_id);
-
-                    CREATE UNIQUE INDEX IF NOT EXISTS idx_processes_name
-                        ON processes(name);
-
-                    CREATE TABLE IF NOT EXISTS metrics (
-                        process_id INTEGER NOT NULL,
-                        ts         INTEGER NOT NULL,
-                        cpu_x10    INTEGER NOT NULL,
-                        mem_kib    INTEGER NOT NULL,
-                        PRIMARY KEY (process_id, ts),
-                        FOREIGN KEY (process_id) REFERENCES processes(id) ON DELETE CASCADE
-                    ) WITHOUT ROWID;
-                    "#,
-                )
-                .map_err(|e| format!("metrics sqlite init error: {}", e))
-            };
-
-            let sync_processes = |conn: &mut Connection,
-                                  processes: &[ProcessSeed],
-                                  full_sync: bool|
-             -> Result<(), String> {
-                let tx = conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(|e| format!("metrics sqlite begin sync tx error: {}", e))?;
-
-                (|| -> Result<(), String> {
-                    if full_sync {
-                        tx.execute("UPDATE processes SET external_id = -id", [])
-                            .map_err(|e| format!("metrics sqlite free external ids error: {}", e))?;
-                    }
-
-                    let mut upsert_proc_stmt = tx
-                        .prepare_cached(
-                            r#"
-                            INSERT INTO processes(external_id, name)
-                            VALUES (?1, ?2)
-                            ON CONFLICT(name) DO UPDATE SET
-                                external_id = excluded.external_id
-                            "#,
-                        )
-                        .map_err(|e| format!("metrics sqlite prepare sync stmt error: {}", e))?;
-
-                    for proc in processes {
-                        upsert_proc_stmt
-                            .execute(params![proc.external_id as i64, &proc.name])
-                            .map_err(|e| {
-                                format!(
-                                    "metrics sqlite sync process error name={} external_id={}: {}",
-                                    proc.name, proc.external_id, e
-                                )
-                            })?;
-                    }
-
-                    Ok(())
-                })()?;
-
-                tx.commit()
-                    .map_err(|e| format!("metrics sqlite sync commit error: {}", e))
-            };
-
-            let warm_proc_cache = |conn: &Connection| -> Result<HashMap<u64, i64>, String> {
-                let mut stmt = conn
-                    .prepare("SELECT id, external_id FROM processes")
-                    .map_err(|e| format!("metrics sqlite prepare cache warmup error: {}", e))?;
-
-                let rows = stmt
-                    .query_map([], |row| {
-                        let id: i64 = row.get(0)?;
-                        let external_id_i64: i64 = row.get(1)?;
-                        Ok((id, external_id_i64))
-                    })
-                    .map_err(|e| format!("metrics sqlite query cache warmup error: {}", e))?;
-
-                let mut proc_cache = HashMap::new();
-
-                for row in rows {
-                    let (id, external_id_i64) =
-                        row.map_err(|e| format!("metrics sqlite cache warmup row error: {}", e))?;
-
-                    if external_id_i64 >= 0 {
-                        proc_cache.insert(external_id_i64 as u64, id);
-                    }
-                }
-
-                Ok(proc_cache)
-            };
-
-            let flush_batch = |conn: &mut Connection,
-                               proc_cache: &mut HashMap<u64, i64>,
-                               rows: Vec<MetricsRow>|
-             -> Result<(), String> {
-                if rows.is_empty() {
-                    return Ok(());
-                }
-
-                let tx = conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(|e| format!("metrics sqlite begin tx error: {}", e))?;
-
-                (|| -> Result<(), String> {
-                    let mut get_id_stmt = tx
-                        .prepare_cached("SELECT id FROM processes WHERE external_id = ?1")
-                        .map_err(|e| format!("metrics sqlite prepare get_id error: {}", e))?;
-
-                    let mut ins_metrics_stmt = tx
-                        .prepare_cached(
-                            "INSERT OR REPLACE INTO metrics(process_id, ts, cpu_x10, mem_kib) VALUES (?1, ?2, ?3, ?4)"
-                        )
-                        .map_err(|e| format!("metrics sqlite prepare ins_metrics error: {}", e))?;
-
-                    for r in rows {
-                        let pid = if let Some(&id) = proc_cache.get(&r.external_id) {
-                            id
-                        } else {
-                            let id = get_id_stmt
-                                .query_row(params![r.external_id as i64], |row| row.get(0))
-                                .optional()
-                                .map_err(|e| {
-                                    format!(
-                                        "metrics sqlite select process id error external_id={}: {}",
-                                        r.external_id, e
-                                    )
-                                })?;
-
-                            let id = match id {
-                                Some(v) => v,
-                                None => {
-                                    return Err(format!(
-                                        "metrics sqlite missing process for external_id={}",
-                                        r.external_id
-                                    ));
-                                }
-                            };
-
-                            proc_cache.insert(r.external_id, id);
-                            id
-                        };
-
-                        ins_metrics_stmt
-                            .execute(params![pid, r.ts, r.cpu_x10 as i64, r.mem_kib as i64])
-                            .map_err(|e| {
-                                format!(
-                                    "metrics sqlite insert metrics error external_id={}: {}",
-                                    r.external_id, e
-                                )
-                            })?;
-                    }
-
-                    Ok(())
-                })()?;
-
-                tx.commit()
-                    .map_err(|e| format!("metrics sqlite commit error: {}", e))
-            };
-
-            let clean_db = |conn: &mut Connection| -> Result<Option<(usize, i64)>, String> {
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_err(|e| format!("metrics sqlite time error: {}", e))?
-                    .as_secs() as i64;
-
-                let cutoff = now - 86_400;
-
-                let tx = conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(|e| format!("metrics sqlite begin clean tx error: {}", e))?;
-
-                let deleted = (|| -> Result<usize, String> {
-                    tx.execute("DELETE FROM metrics WHERE ts < ?1", params![cutoff])
-                        .map_err(|e| format!("metrics sqlite clean delete error: {}", e))
-                })()?;
-
-                tx.commit()
-                    .map_err(|e| format!("metrics sqlite clean commit error: {}", e))?;
-
-                if deleted > 0 {
-                    Ok(Some((deleted, cutoff)))
-                } else {
-                    Ok(None)
-                }
-            };
-
-            if let Err(e) = init_db(&conn) {
-                eprintln!("{e}");
-                return;
-            }
-
-            if let Err(e) = sync_processes(&mut conn, &initial_processes, true) {
-                eprintln!("{e}");
-                return;
-            }
-
-            let mut proc_cache = match warm_proc_cache(&conn) {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("{e}");
-                    return;
-                }
-            };
+            let mut stores: HashMap<u64, Store> = initial
+                .into_iter()
+                .map(|(id, name)| (id, store(name)))
+                .collect();
 
             while let Some(msg) = rx.blocking_recv() {
                 match msg {
-                    DbMsg::Batch(rows) => {
-                        if let Err(e) = flush_batch(&mut conn, &mut proc_cache, rows) {
-                            eprintln!("{e}");
-                        }
-                    }
-
-                    DbMsg::SyncNewProcess(process) => {
-                        if let Err(e) = sync_processes(&mut conn, &[process.into()], false) {
-                            eprintln!("{e}");
-                            continue;
-                        }
-
-                        proc_cache = match warm_proc_cache(&conn) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                eprintln!("{e}");
-                                HashMap::new()
+                    StoreMsg::Batch(rows) => {
+                        for row in rows {
+                            let Some(s) = stores.get_mut(&row.id) else {
+                                // A sample of a process deleted meanwhile.
+                                continue;
+                            };
+                            if s.ring.is_none() {
+                                match RingFile::open_or_create(&s.path) {
+                                    Ok(ring) => s.ring = Some(ring),
+                                    Err(e) => {
+                                        eprintln!("[pm3] metrics file {}: {e}", s.path.display());
+                                        continue;
+                                    }
+                                }
                             }
-                        };
-                    }
-
-                    DbMsg::SyncProcesses(processes) => {
-                        if let Err(e) = sync_processes(&mut conn, &processes, true) {
-                            eprintln!("{e}");
-                            continue;
-                        }
-
-                        proc_cache = match warm_proc_cache(&conn) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                eprintln!("{e}");
-                                HashMap::new()
+                            if let Some(ring) = &s.ring
+                                && let Err(e) = ring.write(&row.point)
+                            {
+                                eprintln!("[pm3] metrics write for {}: {e}", s.name);
+                                s.ring = None;
                             }
+                        }
+                    }
+                    StoreMsg::Sync { processes, full } => {
+                        if full {
+                            stores.clear();
+                        }
+                        for (id, name) in processes {
+                            let same = stores.get(&id).is_some_and(|s| s.name == name);
+                            if !same {
+                                stores.insert(id, store(name));
+                            }
+                        }
+                    }
+                    StoreMsg::Forget(id) => {
+                        if let Some(s) = stores.remove(&id) {
+                            drop(s.ring);
+                            match std::fs::remove_file(&s.path) {
+                                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                                    eprintln!("[pm3] cannot remove {}: {e}", s.path.display());
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    StoreMsg::History { id, since, reply } => {
+                        let result = match stores.get(&id) {
+                            None => Err(anyhow::anyhow!("no metrics for process {id}")),
+                            Some(s) => match RingFile::open_existing(&s.path) {
+                                Ok(Some(ring)) => ring
+                                    .read(since, now_unix_secs())
+                                    .map_err(anyhow::Error::from),
+                                Ok(None) => Ok(Vec::new()),
+                                Err(e) => Err(e.into()),
+                            },
                         };
+                        let _ = reply.send(result);
                     }
-
-                    DbMsg::Forget(external_id) => {
-                        proc_cache.remove(&external_id);
-                        if let Err(e) = conn.execute(
-                            "DELETE FROM processes WHERE external_id = ?1",
-                            params![external_id as i64],
-                        ) {
-                            eprintln!("metrics sqlite forget error external_id={external_id}: {e}");
-                        }
+                    StoreMsg::List { reply } => {
+                        let mut all: Vec<(u64, String)> =
+                            stores.iter().map(|(id, s)| (*id, s.name.clone())).collect();
+                        all.sort();
+                        let _ = reply.send(all);
                     }
-
-                    DbMsg::CleanDb => match clean_db(&mut conn) {
-                        Ok(Some((deleted, cutoff))) => {
-                            println!(
-                                "metrics sqlite cleanup: deleted {} rows older than {} (cutoff_ts={})",
-                                deleted, 86_400, cutoff
-                            );
-                        }
-                        Ok(None) => {}
-                        Err(e) => eprintln!("{e}"),
-                    },
-
-                    DbMsg::Shutdown => break,
+                    StoreMsg::Shutdown => break,
                 }
             }
-        })
-        .expect("failed to spawn pm3-metrics-sqlite thread");
-
+        });
+    if let Err(e) = spawned {
+        eprintln!("[pm3] cannot start the metrics thread: {e}");
+    }
     tx
-}
-
-fn read_history(
-    db_path: &std::path::Path,
-    external_id: u64,
-    since: i64,
-) -> anyhow::Result<Vec<MetricsPoint>> {
-    use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
-
-    let conn = Connection::open_with_flags(
-        db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    conn.busy_timeout(Duration::from_secs(2))?;
-    let process_id: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM processes WHERE external_id = ?1",
-            params![external_id as i64],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let Some(process_id) = process_id else {
-        anyhow::bail!("no metrics for process {external_id}");
-    };
-    // Retention is 24h, so never scan further back than that.
-    let since = since.max(now_unix_secs() - 86_400);
-    let mut stmt = conn.prepare_cached(
-        "SELECT ts, cpu_x10, mem_kib FROM metrics WHERE process_id = ?1 AND ts >= ?2 ORDER BY ts ASC",
-    )?;
-    let rows = stmt.query_map(params![process_id, since], |row| {
-        let cpu: i64 = row.get(1)?;
-        let mem: i64 = row.get(2)?;
-        Ok(MetricsPoint {
-            ts: row.get(0)?,
-            cpu_x10: cpu.clamp(0, u16::MAX as i64) as u16,
-            mem_kib: mem.clamp(0, u32::MAX as i64) as u32,
-        })
-    })?;
-    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 fn now_unix_secs() -> i64 {
@@ -559,4 +464,78 @@ fn now_unix_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_else(|_| Duration::from_secs(0))
         .as_secs() as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_file() -> PathBuf {
+        std::env::temp_dir()
+            .join(format!(
+                "pm3-metrics-{}-{}",
+                std::process::id(),
+                rand::random::<u64>()
+            ))
+            .join(FILE_NAME)
+    }
+
+    fn p(ts: i64, cpu: u16, mem: u32) -> MetricsPoint {
+        MetricsPoint {
+            ts,
+            cpu_x10: cpu,
+            mem_kib: mem,
+        }
+    }
+
+    #[test]
+    fn samples_round_trip_and_gaps_are_skipped() {
+        let path = temp_file();
+        let ring = RingFile::open_or_create(&path).unwrap();
+        let now = 1_700_000_000;
+        ring.write(&p(now - 2, 125, 2048)).unwrap();
+        ring.write(&p(now, 7, 1024)).unwrap();
+        assert_eq!(
+            ring.read(now - 10, now).unwrap(),
+            [p(now - 2, 125, 2048), p(now, 7, 1024)]
+        );
+        assert_eq!(ring.read(now - 1, now).unwrap(), [p(now, 7, 1024)]);
+        // Reopening keeps the data; the file has its fixed size.
+        drop(ring);
+        let ring = RingFile::open_existing(&path).unwrap().unwrap();
+        assert_eq!(ring.read(now - 2, now).unwrap().len(), 2);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), FILE_LEN);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn old_samples_are_overwritten_and_reads_wrap_around() {
+        let path = temp_file();
+        let ring = RingFile::open_or_create(&path).unwrap();
+        let day = SLOTS as i64;
+        // Slot of `base` is the last one, so a read across it wraps.
+        let base = day * 20_000 - 1;
+        ring.write(&p(base - day, 1, 1)).unwrap(); // same slot, a day older
+        ring.write(&p(base, 2, 2)).unwrap();
+        ring.write(&p(base + 1, 3, 3)).unwrap();
+        assert_eq!(
+            ring.read(base - 5, base + 1).unwrap(),
+            [p(base, 2, 2), p(base + 1, 3, 3)]
+        );
+        // A day-old sample in a slot that was not overwritten is not returned.
+        ring.write(&p(base + 5 - day, 9, 9)).unwrap();
+        assert!(ring.read(base + 5, base + 5).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_file_with_another_layout_is_replaced() {
+        let path = temp_file();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"not a metrics file").unwrap();
+        assert!(RingFile::open_existing(&path).unwrap().is_none());
+        let ring = RingFile::open_or_create(&path).unwrap();
+        assert!(ring.read(1, 100).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
 }

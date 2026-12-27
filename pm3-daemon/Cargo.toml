@@ -10,8 +10,6 @@ sysinfo = { version = "0.30", default-features = false }
 anyhow = "1.0"
 rand = "0.8"
 os_pipe = "1.0"
-rusqlite = "0.38"
-libsqlite3-sys = { version = "*", features = ["bundled"] }
 pm3-common.workspace = true
 base64.workspace = true
 rand_core.workspace = true

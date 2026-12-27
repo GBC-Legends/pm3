@@ -20,7 +20,7 @@
 
 <Seo
 	title="Roadmap — PM3"
-	description="What PM3 does today, what shipped in 0.2.0 and what is planned: pm3.toml, per-process environment, JSON output."
+	description="What PM3 does today, what shipped in 0.3.0 and what is planned: a pm3.toml ecosystem file and JSON output."
 	path="/roadmap/"
 />
 

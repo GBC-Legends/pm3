@@ -23,13 +23,13 @@ export const ROADMAP: RoadmapItem[] = [
 	{
 		status: 'shipped',
 		title: 'Save and restore at boot',
-		body: 'pm3 save writes the list to ~/.pm3/configs; the service restores it on every start, stopped processes included.',
+		body: 'pm3 save writes one file per process to ~/.pm3/configs; the service restores them on every start, stopped processes included.',
 		tags: ['persistence']
 	},
 	{
 		status: 'shipped',
 		title: 'Logs with size-based rotation',
-		body: 'stdout and stderr per process as plain files, pm3 logs to follow them and --max-size to cap them.',
+		body: 'stdout and stderr per process as plain files, pm3 logs to follow them, rotated into gzip archives at 10 MiB or the --max-size you set.',
 		tags: ['logs']
 	},
 	{
@@ -87,22 +87,40 @@ export const ROADMAP: RoadmapItem[] = [
 		tags: ['monitor']
 	},
 	{
+		status: 'shipped',
+		title: 'Per-process environment',
+		body: 'Each process gets only the variables in its own ~/.pm3/processes/NAME/.env, set with pm3 start --env and read again at every restart. Nothing leaks in from the daemon or other processes.',
+		tags: ['config', '0.3.0']
+	},
+	{
+		status: 'shipped',
+		title: 'pm3 describe',
+		body: 'One process in detail: status, last exit code, command line, working directory, the names of its variables and its log files.',
+		tags: ['cli', '0.3.0']
+	},
+	{
+		status: 'shipped',
+		title: 'KDL process definitions',
+		body: 'pm3 save writes ~/.pm3/configs/NAME.kdl, a small file you can read and edit. Errors are reported with a line number; 0.2 JSON files are converted automatically.',
+		tags: ['config', '0.3.0']
+	},
+	{
+		status: 'shipped',
+		title: 'Columnar metrics files',
+		body: '24 hours of per-second CPU and memory in a fixed-size 864 KiB ring file per process. SQLite is gone; the file never grows and needs no cleanup.',
+		tags: ['metrics', '0.3.0']
+	},
+	{
+		status: 'shipped',
+		title: 'Stable ids and gzip log archives',
+		body: 'Process ids survive save, revive and daemon restarts. Rotated logs are kept as five gzip archives, and pm3 start takes --cwd.',
+		tags: ['reliability', 'logs', '0.3.0']
+	},
+	{
 		status: 'planned',
 		title: 'pm3.toml ecosystem file',
 		body: 'Describe command, arguments, working directory, environment and log limits in one file and start everything with one command.',
 		tags: ['config']
-	},
-	{
-		status: 'planned',
-		title: 'Per-process environment variables',
-		body: 'Set variables for one process from the command line or pm3.toml. Today every process of an account shares ~/.pm3/pm3.env.',
-		tags: ['config']
-	},
-	{
-		status: 'planned',
-		title: 'pm3 describe',
-		body: 'A detailed view of one process: full command, working directory, log paths, restart count and recent exit codes.',
-		tags: ['cli']
 	},
 	{
 		status: 'planned',
