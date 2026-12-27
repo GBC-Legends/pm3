@@ -66,7 +66,7 @@ export function llmsFullTxt(): string {
 
 	const roadmap = (['shipped', 'next', 'planned'] as const)
 		.filter((s) => ROADMAP.some((r) => r.status === s))
-		.map((s) => `### ${ROADMAP_STATUS[s].label}\n\n${ROADMAP.filter((r) => r.status === s).map((r) => `- ${r.title}: ${r.body}`).join('\n')}`)
+		.map((s) => `### ${ROADMAP_STATUS[s].label}\n\n${ROADMAP.filter((r) => r.status === s).map((r) => `- ${r.title}${r.release && r.status !== 'shipped' ? ` (${r.release})` : ''}: ${r.body}`).join('\n')}`)
 		.join('\n\n');
 
 	const docs = docPages.map((p) => getMarkdown(p.slug)!).join('\n\n---\n\n');

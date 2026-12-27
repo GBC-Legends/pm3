@@ -1,12 +1,33 @@
 ---
 title: Roadmap
-description: What shipped in recent releases and where to ask for new features.
+description: What is being built for 0.5.0, what is planned after it, and what shipped in recent releases.
 order: 2
 ---
 
 # Roadmap
 
 The full list of shipped work is on the [roadmap page](/roadmap/). Follow the [GitHub repository](https://github.com/StegailoDev/pm3) for progress.
+
+## 0.5.0: infra.pm3.kdl, in progress
+
+One file in your repository describes every process of the project, and `pm3 apply` deploys it.
+
+- **`infra.pm3.kdl`** uses the same strict KDL as the [saved files](/docs/process-management/save-and-revive/#the-saved-files): every setting required, a lost line is an error with its line number. Paths are relative to the file.
+- **`pm3 apply`** checks the whole file first, prints a plan (`+` new, `~` changed with the setting that changed, `=` unchanged) and restarts only what changed. `--dry-run` prints the plan and stops.
+- **Ownership and `--prune`**: pm3 remembers which processes came from which file; `--prune` removes those you deleted from it and never touches others.
+- **Environments**: each process names its env file relative to the infra file; `pm3 apply --env production` picks `.env.production`. Values stay out of git.
+- **`pm3 export`** writes the file from what runs now; `pm3 import --to infra.pm3.kdl` does it from PM2.
+- **One-click deploy**: `git pull && pm3 apply`, with a GitHub Actions recipe, exit codes and `--json` for CI.
+
+## Planned
+
+In release order, without dates.
+
+- **0.6.0, reliability**: CPU and memory of the whole process tree, `max-memory` restarts, `cron` restarts, `--max-restarts`, `--restart-delay` and `--stop-exit-codes`, `pm3 reset`, `pm3 logs --since --grep` across archives, timestamps in log files.
+- **0.7.0, zero downtime**: several instances (`-i 4`), readiness checks (TCP, HTTP, ready signal), rolling `pm3 reload`, cluster for Node.js, watch mode, groups (`@api`) and `pm3 scale`.
+- **0.8.0, alerts and metrics**: crash notifications (webhook, Telegram, Slack), Prometheus export with a Grafana dashboard, health checks and alert rules, a year of minute averages.
+- **Platforms**: `pm3 run` in containers, macOS (launchd), Windows service, OpenRC.
+- **Later**: `pm3-web`, a panel for many servers.
 
 ## 0.4.0
 
@@ -25,9 +46,9 @@ The full list of shipped work is on the [roadmap page](/roadmap/). Follow the [G
 
 Per-process [environment variables](/docs/configuration/environment/), `pm3 describe`, KDL process files, fixed-size metrics files, stable ids and gzip log archives.
 
-## What PM3 does not have
+## What PM3 will not do
 
-PM3 has no cluster mode and no watch mode, and no `max_memory_restart` or `cron_restart`. There is no ecosystem file either: each process is described by its own [KDL file](/docs/process-management/save-and-revive/#the-saved-files).
+No deploys over SSH of its own (`git pull && pm3 apply` from your CI instead), no static file server, no plugin modules, no profiler or request tracing: Caddy, nginx, Sentry and OpenTelemetry do those better.
 
 ## Have a request?
 

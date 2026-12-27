@@ -5,13 +5,25 @@ export type RoadmapItem = {
 	body: string;
 	status: RoadmapStatus;
 	tags: string[];
+	/** The release it is planned for, when there is one. */
+	release?: string;
 };
 
 export const ROADMAP_STATUS: Record<RoadmapStatus, { label: string; note: string }> = {
 	shipped: { label: 'Shipped', note: 'In the current release.' },
-	next: { label: 'Next release', note: 'Merged into master, ships with the next release.' },
-	planned: { label: 'Planned', note: 'Agreed on, not started.' }
+	next: { label: 'In progress: 0.5.0', note: 'Being built for the next release.' },
+	planned: { label: 'Planned', note: 'Agreed on, in release order.' }
 };
+
+/** What each planned release is about. */
+export const RELEASES: { version: string; theme: string }[] = [
+	{ version: '0.5.0', theme: 'infra.pm3.kdl: one-click deploy' },
+	{ version: '0.6.0', theme: 'Reliability without surprises' },
+	{ version: '0.7.0', theme: 'Zero downtime' },
+	{ version: '0.8.0', theme: 'Alerts and metrics, free' },
+	{ version: 'Platforms', theme: 'Beyond Linux with systemd' },
+	{ version: 'Later', theme: 'Many servers' }
+];
 
 export const ROADMAP: RoadmapItem[] = [
 	{
@@ -175,5 +187,178 @@ export const ROADMAP: RoadmapItem[] = [
 		title: 'pm3 monit: help, filter, sort',
 		body: 'A help screen, a log filter, sorting by CPU, memory or name, a stdout/stderr switch, and confirmations before stop, restart and delete.',
 		tags: ['monitor', '0.4.0']
+	},
+
+	// 0.5.0, in progress
+	{
+		status: 'next',
+		release: '0.5.0',
+		title: 'infra.pm3.kdl',
+		body: 'One file in your repository describes every process of the project, in the same strict KDL as the saved files: every setting required, a lost line is an error with its line number. Paths are relative to the file, so a checkout anywhere works.',
+		tags: ['config', 'deploy']
+	},
+	{
+		status: 'next',
+		release: '0.5.0',
+		title: 'pm3 apply with a plan',
+		body: 'pm3 apply reads infra.pm3.kdl, checks all of it first, then shows what changes: + new, ~ changed (and which setting), = unchanged. Only changed processes restart. --dry-run shows the plan and stops; nothing runs if any part of the file is invalid.',
+		tags: ['deploy', 'cli']
+	},
+	{
+		status: 'next',
+		release: '0.5.0',
+		title: 'Ownership and --prune',
+		body: 'pm3 remembers which processes came from which infra file. pm3 apply --prune removes the ones you deleted from the file and never touches processes started by hand or by another project.',
+		tags: ['deploy']
+	},
+	{
+		status: 'next',
+		release: '0.5.0',
+		title: 'Environments without secrets in git',
+		body: 'Each process names its env file (.env, .env.production) relative to the infra file; pm3 apply --env production picks the variant. Values stay out of the repository; the process still sees only its own variables.',
+		tags: ['config', 'deploy']
+	},
+	{
+		status: 'next',
+		release: '0.5.0',
+		title: 'pm3 export and import into a file',
+		body: 'pm3 export writes infra.pm3.kdl from what runs now, and pm3 import --to infra.pm3.kdl turns a PM2 setup into one. Start from the server you have instead of a blank file.',
+		tags: ['deploy', 'migration']
+	},
+	{
+		status: 'next',
+		release: '0.5.0',
+		title: 'One-click deploy recipe',
+		body: 'git pull && pm3 apply as the whole deploy: a documented GitHub Actions workflow over SSH, exit codes and --json output for CI, and a plan printed in the job log.',
+		tags: ['deploy', 'automation']
+	},
+
+	// 0.6.0
+	{
+		status: 'planned',
+		release: '0.6.0',
+		title: 'CPU and memory of the whole process tree',
+		body: 'Count children too, so npm start or a shell wrapper shows what the app really uses, in pm3 list, metrics and monit.',
+		tags: ['metrics']
+	},
+	{
+		status: 'planned',
+		release: '0.6.0',
+		title: 'Memory limit with restart',
+		body: 'max-memory 500M restarts a process whose tree stays above the limit, with the reason in describe and the logs.',
+		tags: ['reliability']
+	},
+	{
+		status: 'planned',
+		release: '0.6.0',
+		title: 'Restarts on a schedule',
+		body: 'cron "0 3 * * *" restarts a process at set times, run inside the daemon.',
+		tags: ['reliability']
+	},
+	{
+		status: 'planned',
+		release: '0.6.0',
+		title: 'Restart policy flags',
+		body: '--max-restarts, --restart-delay and --stop-exit-codes 0 2 on pm3 start and in KDL, plus pm3 reset to clear the restart counter.',
+		tags: ['reliability', 'cli']
+	},
+	{
+		status: 'planned',
+		release: '0.6.0',
+		title: 'Log search and timestamps on disk',
+		body: 'pm3 logs --since 2h --grep error across current files and gzip archives, optional timestamps written into the log files, and custom log paths.',
+		tags: ['logs']
+	},
+
+	// 0.7.0
+	{
+		status: 'planned',
+		release: '0.7.0',
+		title: 'Several instances of one app',
+		body: 'instances 4 (or -i 4) runs copies with PM3_INSTANCE set, each on its own port or sharing one with SO_REUSEPORT.',
+		tags: ['scale']
+	},
+	{
+		status: 'planned',
+		release: '0.7.0',
+		title: 'Readiness checks',
+		body: 'A process counts as started when its TCP port answers, an HTTP URL returns 2xx or it signals ready, for any language.',
+		tags: ['reliability', 'deploy']
+	},
+	{
+		status: 'planned',
+		release: '0.7.0',
+		title: 'Rolling reload',
+		body: 'pm3 reload starts a new copy, waits until it is ready, then stops the old one, instance by instance; pm3 apply uses it for changed processes.',
+		tags: ['deploy', 'scale']
+	},
+	{
+		status: 'planned',
+		release: '0.7.0',
+		title: 'Cluster for Node.js',
+		body: 'A small built-in wrapper on the cluster module: one shared port, no changes to the application code.',
+		tags: ['node', 'scale']
+	},
+	{
+		status: 'planned',
+		release: '0.7.0',
+		title: 'Watch mode and groups',
+		body: 'Restart on file changes with a delay and ignore list; group processes and address them as @api in every command. pm3 scale api 8 changes the instance count.',
+		tags: ['cli', 'dev']
+	},
+
+	// 0.8.0
+	{
+		status: 'planned',
+		release: '0.8.0',
+		title: 'Crash notifications',
+		body: 'Webhook, Telegram and Slack messages on crashes, errored processes and failed deploys, with the exit code and last stderr lines. Sent by a separate helper, not the daemon.',
+		tags: ['alerts']
+	},
+	{
+		status: 'planned',
+		release: '0.8.0',
+		title: 'Prometheus and Grafana',
+		body: 'pm3 metrics --prometheus and an optional local endpoint, with a ready Grafana dashboard. What PM2 sells in Plus, free.',
+		tags: ['metrics']
+	},
+	{
+		status: 'planned',
+		release: '0.8.0',
+		title: 'Health checks and alert rules',
+		body: 'The readiness check kept running after start, with restarts on failure, and thresholds for memory, CPU and restarts in KDL.',
+		tags: ['alerts', 'reliability']
+	},
+	{
+		status: 'planned',
+		release: '0.8.0',
+		title: 'A year of metrics',
+		body: 'A second ring file with minute averages next to the 24 hours of seconds, about 5 MB per process, plus server CPU, memory and disk in monit.',
+		tags: ['metrics']
+	},
+
+	// Platforms
+	{
+		status: 'planned',
+		release: 'Platforms',
+		title: 'pm3 run in containers',
+		body: 'Run in the foreground as PID 1 without systemd, forwarding signals and reaping children.',
+		tags: ['platform', 'docker']
+	},
+	{
+		status: 'planned',
+		release: 'Platforms',
+		title: 'macOS, Windows and Alpine',
+		body: 'Builds with a launchd agent on macOS, a Windows service, and OpenRC for Alpine and other non-systemd systems.',
+		tags: ['platform']
+	},
+
+	// Later
+	{
+		status: 'planned',
+		release: 'Later',
+		title: 'pm3-web for many servers',
+		body: 'A separate web panel that collects state, logs and metrics from many hosts, so the daemon on each server stays small. Everything on one server stays free.',
+		tags: ['web']
 	}
 ];
