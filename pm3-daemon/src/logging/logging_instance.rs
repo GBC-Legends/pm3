@@ -54,7 +54,7 @@ impl LoggingInstance {
                         // buffering without limit.
                         if tx
                             .blocking_send(LogMsg {
-                                idx: idx,
+                                idx,
                                 stream,
                                 bytes: buf[..n].to_vec(),
                             })

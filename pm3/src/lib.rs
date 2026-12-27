@@ -1,105 +1,146 @@
 mod models;
 mod tcp_connector;
+mod ui;
 mod utils;
 
-use crate::tcp_connector::delete::delete_program;
-use crate::tcp_connector::describe::describe_program;
-use crate::tcp_connector::dump::dump_program;
-use crate::tcp_connector::flush::flush_program;
-use crate::tcp_connector::metrics::request_metrics;
-use crate::tcp_connector::ping::ping_server;
-use crate::tcp_connector::restart::restart_program;
-use crate::tcp_connector::revive::revive_program;
-use crate::tcp_connector::start::{self, start_program};
-use crate::tcp_connector::status::request_status;
-use crate::tcp_connector::stop::stop_program;
-use crate::tcp_connector::{logs::request_logs, monitor::open_monitor};
+use crate::tcp_connector::Result;
+use crate::tcp_connector::{batch, check, describe, import, logs, metrics, monitor, start, status};
+use clap::{Args, CommandFactory, Parser, Subcommand};
+use pm3_common::protocol::{Command, ErrorReport};
+use std::path::PathBuf;
+use std::time::Duration;
 
-use clap::{Args, Parser, Subcommand};
-
+/// pm3: a small process manager. Each account has its own daemon; this CLI
+/// talks to it over an encrypted loopback channel.
 #[derive(Parser)]
+#[command(
+    name = "pm3",
+    bin_name = "pm3",
+    version,
+    about,
+    propagate_version = true
+)]
 pub struct Cli {
+    /// Print machine-readable JSON instead of tables and text
+    #[arg(long, global = true)]
+    json: bool,
+    /// No colours (also: NO_COLOR=1, or when output is not a terminal)
+    #[arg(long, global = true)]
+    no_color: bool,
+    /// Wait this long for the daemon's answer (e.g. 30s, 2m; default 10s, 2m for stops)
+    #[arg(long, global = true, value_name = "DURATION", value_parser = parse_duration)]
+    timeout: Option<Duration>,
+
     #[command(subcommand)]
     pub command: Commands,
 }
 
 #[derive(Subcommand)]
 pub enum Commands {
+    /// Check that the daemon answers
     Ping,
+    /// Start a program, script or binary and keep it running
     Start(StartArgs),
-    Stop(StopArgs),
-    Restart(RestartArgs),
-    Reload(RestartArgs),
-    Revive,
-    Resurrect,
+    /// Stop processes (SIGTERM, then SIGKILL after kill-timeout)
+    Stop(TargetArgs),
+    /// Restart processes; also starts stopped or errored ones
+    #[command(alias = "reload")]
+    Restart(TargetArgs),
+    /// Stop processes and forget them (logs stay on disk)
+    #[command(aliases = ["remove", "rm"])]
     Delete(DeleteArgs),
-    Remove(DeleteArgs),
-    Rm(DeleteArgs),
-    Status,
+    /// Show every process
+    #[command(aliases = ["ls", "status"])]
     List,
-    Ls,
+    /// Show past and live output
     Logs(LogsArgs),
     /// Show recent CPU/RAM samples for one process
     Metrics(MetricsArgs),
-    /// Show status, definition and log files of one process
+    /// Show status, definition, environment names and log files of one process
+    #[command(alias = "show")]
     Describe(DescribeArgs),
-    Show(DescribeArgs),
-    Flush(FlushArgs),
-    Clear(FlushArgs),
-    Dump,
+    /// Empty the log files of processes
+    #[command(alias = "clear")]
+    Flush(TargetArgs),
+    /// Save every process definition to ~/.pm3/configs (one KDL file each)
+    #[command(alias = "dump")]
     Save,
+    /// Replace the running set with the saved definitions
+    #[command(alias = "resurrect")]
+    Revive,
+    /// Check the saved definitions in ~/.pm3/configs without the daemon
+    Check(CheckArgs),
+    /// Move processes from PM2 to pm3, one at a time
+    Import(ImportArgs),
+    /// Live dashboard: processes, CPU/RAM charts and logs
+    #[command(alias = "monitor")]
     Monit,
-    Monitor,
+    /// Print a shell completion script (bash, zsh, fish, powershell, elvish)
+    Completions(CompletionsArgs),
 }
 
 #[derive(Args, Debug)]
 pub struct StartArgs {
-    program: String,
-    args: Vec<String>,
-
-    #[arg(long)]
+    /// Program, script (.js, .py, .sh, ...) or binary (looked up in PATH),
+    /// then its arguments. pm3's own options may come anywhere before `--`;
+    /// other flags and everything after `--` go to the program
+    /// (`pm3 start app.js --name api -- --port 3000`)
+    #[arg(
+        value_name = "PROGRAM [ARGS]",
+        required = true,
+        num_args = 1..,
+        trailing_var_arg = true,
+        allow_hyphen_values = true
+    )]
+    command: Vec<String>,
+    /// Run the script with this interpreter (e.g. python3, /usr/bin/node)
+    #[arg(long, value_name = "PROGRAM")]
     interpreter: Option<String>,
-    #[arg(long)]
+    /// Process name (default: the file name)
+    #[arg(long, short)]
     name: Option<String>,
-    /// Rotate each log file at this size (whole MiB, at least 1; default 10)
+    /// Rotate each log file at this size (whole MiB, 1 to 65535; default 10)
     #[arg(long, short, value_name = "MB", value_parser = clap::value_parser!(u16).range(1..))]
     max_size: Option<u16>,
     /// Set a variable in the process's .env file, its whole environment (repeatable)
     #[arg(long = "env", short = 'e', value_name = "KEY=VALUE", value_parser = parse_env)]
     env: Vec<(String, String)>,
+    /// Add the variables of a KEY=value file to the process's .env
+    #[arg(long, value_name = "FILE")]
+    env_file: Option<PathBuf>,
     /// Working directory for the process (default: the current one)
     #[arg(long, value_name = "DIR")]
-    cwd: Option<std::path::PathBuf>,
+    cwd: Option<PathBuf>,
+    /// Do not restart the program when it exits on its own
+    #[arg(long)]
+    no_autorestart: bool,
+    /// How long stop waits after SIGTERM before SIGKILL (e.g. 10s, 500ms; default 5s)
+    #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+    kill_timeout: Option<Duration>,
+    /// Return at once instead of watching the first second for a crash
+    #[arg(long)]
+    no_wait: bool,
 }
 
-fn parse_env(s: &str) -> Result<(String, String), String> {
-    pm3_common::config::parse_env_pair(s)
+#[derive(Args, Debug)]
+pub struct TargetArgs {
+    /// Process names or ids, or `all`
+    targets: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct DeleteArgs {
+    /// Process names or ids, or `all`
+    targets: Vec<String>,
+    /// Do not ask before `delete all`
+    #[arg(long, short)]
+    yes: bool,
 }
 
 #[derive(Args, Debug)]
 pub struct DescribeArgs {
     /// Process id or name
     pub program: String,
-}
-
-#[derive(Args, Debug)]
-pub struct StopArgs {
-    programs: Vec<String>,
-}
-
-#[derive(Args, Debug)]
-pub struct RestartArgs {
-    programs: Vec<String>,
-}
-
-#[derive(Args, Debug)]
-pub struct DeleteArgs {
-    programs: Vec<String>,
-}
-
-#[derive(Args, Debug)]
-pub struct FlushArgs {
-    programs: Vec<String>,
 }
 
 #[derive(Args, Debug)]
@@ -113,81 +154,343 @@ pub struct MetricsArgs {
 
 #[derive(Args, Debug)]
 pub struct LogsArgs {
-    #[arg(long)]
-    pub lines: Option<u64>,
+    /// Process names or ids (default: all)
     pub programs: Vec<String>,
+    /// Past lines to show per stream (default 25, at most 10000)
+    #[arg(long, short = 'n')]
+    pub lines: Option<u64>,
+    /// Only stderr
+    #[arg(long, conflicts_with = "out")]
+    pub err: bool,
+    /// Only stdout
+    #[arg(long)]
+    pub out: bool,
+    /// Prefix live lines with the time they were written (HH:MM:SS, UTC)
+    #[arg(long, short)]
+    pub timestamp: bool,
+    /// Print the past lines and exit instead of following
+    #[arg(long, alias = "no-stream")]
+    pub nostream: bool,
+    /// Lines only, without the name prefix
+    #[arg(long)]
+    pub raw: bool,
 }
 
-pub fn process_commands(cmd: Commands) {
-    match cmd {
-        Commands::Ping => match ping_server() {
-            Ok(response) => println!("{}", response),
-            Err(err) => command_failed(err),
-        },
-        Commands::Start(args) => {
-            match start_program(start::StartOptions {
-                program: args.program,
-                args: args.args,
-                interpreter: args.interpreter,
-                name: args.name,
-                max_size: args.max_size,
-                env: args.env,
-                cwd: args.cwd,
-            }) {
-                Ok(response) => println!("{}", response),
-                Err(err) => command_failed(err),
-            }
-        }
-        Commands::Stop(args) => match stop_program(args.programs) {
-            Ok(response) => println!("{}", response),
-            Err(err) => command_failed(err),
-        },
-        Commands::Restart(args) | Commands::Reload(args) => match restart_program(args.programs) {
-            Ok(response) => println!("{}", response),
-            Err(err) => command_failed(err),
-        },
-        Commands::Delete(args) | Commands::Remove(args) | Commands::Rm(args) => {
-            match delete_program(args.programs) {
-                Ok(response) => println!("{}", response),
-                Err(err) => command_failed(err),
-            }
-        }
-        Commands::Revive | Commands::Resurrect => match revive_program() {
-            Ok(response) => println!("{}", response),
-            Err(err) => command_failed(err),
-        },
-        Commands::Dump | Commands::Save => match dump_program() {
-            Ok(response) => println!("{}", response),
-            Err(err) => command_failed(err),
-        },
-        Commands::Flush(args) | Commands::Clear(args) => match flush_program(args.programs) {
-            Ok(response) => println!("{}", response),
-            Err(err) => command_failed(err),
-        },
-        Commands::Status | Commands::List | Commands::Ls => match request_status() {
-            Ok(_) => {}
-            Err(err) => command_failed(err),
-        },
-        Commands::Logs(args) => match request_logs(args.lines, args.programs) {
-            Ok(_) => {}
-            Err(err) => command_failed(err),
-        },
-        Commands::Metrics(args) => match request_metrics(args.program, args.since) {
-            Ok(response) => println!("{}", response),
-            Err(err) => command_failed(err),
-        },
-        Commands::Describe(args) | Commands::Show(args) => match describe_program(args.program) {
-            Ok(response) => println!("{}", response),
-            Err(err) => command_failed(err),
-        },
-        Commands::Monit | Commands::Monitor => match open_monitor() {
-            Ok(_) => {}
-            Err(err) => command_failed(err),
-        },
+#[derive(Args, Debug)]
+pub struct CheckArgs {
+    /// Files to check (default: every ~/.pm3/configs/*.kdl)
+    pub files: Vec<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+pub struct ImportArgs {
+    /// Only these PM2 apps (names); default: all
+    pub apps: Vec<String>,
+    /// Show what would be imported, change nothing
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Read the app list from a PM2 dump file instead of asking pm2 (`pm2 jlist`)
+    #[arg(long, value_name = "FILE")]
+    pub from: Option<PathBuf>,
+    /// After each app runs under pm3, delete it from PM2 (default: leave it stopped there)
+    #[arg(long)]
+    pub delete_from_pm2: bool,
+    /// The pm2 command to use
+    #[arg(long, default_value = "pm2", value_name = "PROGRAM")]
+    pub pm2: String,
+    /// Do not ask before stopping PM2 apps
+    #[arg(long, short)]
+    pub yes: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct CompletionsArgs {
+    /// bash, zsh, fish, powershell or elvish
+    pub shell: clap_complete::Shell,
+}
+
+fn parse_env(s: &str) -> std::result::Result<(String, String), String> {
+    pm3_common::config::parse_env_pair(s)
+}
+
+/// `500ms`, `5s`, `2m`, `1h`, or a bare number of seconds.
+fn parse_duration(s: &str) -> std::result::Result<Duration, String> {
+    let s = s.trim();
+    let (num, unit) = match s.find(|c: char| !c.is_ascii_digit() && c != '.') {
+        Some(i) => (&s[..i], &s[i..]),
+        None => (s, "s"),
     };
+    let n: f64 = num
+        .parse()
+        .map_err(|_| format!("'{s}' is not a duration (examples: 500ms, 5s, 2m)"))?;
+    let secs = match unit {
+        "ms" => n / 1000.0,
+        "s" => n,
+        "m" => n * 60.0,
+        "h" => n * 3600.0,
+        _ => {
+            return Err(format!(
+                "unknown unit '{unit}' in '{s}' (use ms, s, m or h)"
+            ));
+        }
+    };
+    Ok(Duration::from_secs_f64(secs))
 }
 
-fn command_failed(error: impl std::fmt::Display) -> ! {
-    eprintln!("pm3: {error}");
-    std::process::exit(1);
+/// pm3 options of `start`: (long, short, takes a value).
+const START_FLAGS: &[(&str, Option<char>, bool)] = &[
+    ("name", Some('n'), true),
+    ("interpreter", None, true),
+    ("env", Some('e'), true),
+    ("env-file", None, true),
+    ("cwd", None, true),
+    ("max-size", Some('m'), true),
+    ("kill-timeout", None, true),
+    ("timeout", None, true),
+    ("no-autorestart", None, false),
+    ("no-wait", None, false),
+    ("json", None, false),
+    ("no-color", None, false),
+];
+
+/// Splits what follows the program into pm3's own options (anywhere before
+/// `--`, like PM2) and the program's arguments (unknown flags, everything
+/// after `--`).
+fn split_start_args(rest: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut ours = Vec::new();
+    let mut theirs = Vec::new();
+    let mut it = rest.iter();
+    while let Some(arg) = it.next() {
+        if arg == "--" {
+            theirs.extend(it.by_ref().cloned());
+            break;
+        }
+        let flag = if let Some(long) = arg.strip_prefix("--") {
+            let name = long.split('=').next().unwrap_or(long);
+            START_FLAGS
+                .iter()
+                .find(|(l, _, _)| *l == name)
+                .map(|f| (f, long.contains('=')))
+        } else if arg.len() == 2 && arg.starts_with('-') {
+            let c = arg.chars().nth(1);
+            START_FLAGS
+                .iter()
+                .find(|(_, short, _)| *short == c)
+                .map(|f| (f, false))
+        } else {
+            None
+        };
+        match flag {
+            Some(((_, _, takes_value), inline)) => {
+                ours.push(arg.clone());
+                if *takes_value
+                    && !inline
+                    && let Some(v) = it.next()
+                {
+                    ours.push(v.clone());
+                }
+            }
+            None => theirs.push(arg.clone()),
+        }
+    }
+    (ours, theirs)
+}
+
+/// Re-reads `pm3 start PROGRAM ...` so pm3 options after the program apply.
+fn reparse_start(mut cli: Cli) -> Cli {
+    let Commands::Start(args) = &mut cli.command else {
+        return cli;
+    };
+    let (ours, theirs) = split_start_args(&args.command[1..]);
+    if ours.is_empty() {
+        return cli;
+    }
+    let program = args.command[0].clone();
+    let argv = ["pm3".to_string(), "start".to_string()]
+        .into_iter()
+        .chain(ours)
+        .chain(["--".to_string(), program.clone()]);
+    let late = Cli::try_parse_from(argv).unwrap_or_else(|e| e.exit());
+    let Commands::Start(l) = late.command else {
+        unreachable!("parsed as start")
+    };
+    args.command = std::iter::once(program).chain(theirs).collect();
+    args.name = l.name.or(args.name.take());
+    args.interpreter = l.interpreter.or(args.interpreter.take());
+    args.max_size = l.max_size.or(args.max_size);
+    args.env.extend(l.env);
+    args.env_file = l.env_file.or(args.env_file.take());
+    args.cwd = l.cwd.or(args.cwd.take());
+    args.no_autorestart |= l.no_autorestart;
+    args.kill_timeout = l.kill_timeout.or(args.kill_timeout);
+    args.no_wait |= l.no_wait;
+    cli.json |= late.json;
+    cli.no_color |= late.no_color;
+    cli.timeout = late.timeout.or(cli.timeout);
+    cli
+}
+
+pub fn run(cli: Cli) {
+    let cli = reparse_start(cli);
+    ui::init(cli.no_color, cli.json, cli.timeout);
+    if let Err(report) = dispatch(cli.command) {
+        ui::fail(&report);
+    }
+}
+
+fn dispatch(cmd: Commands) -> Result<()> {
+    match cmd {
+        Commands::Ping => {
+            let reply = tcp_connector::send_command(Command::Ping)?;
+            if ui::json() {
+                println!("{}", serde_json::json!({ "ok": true, "reply": reply }));
+            } else {
+                println!(
+                    "{} daemon answers: {reply}",
+                    ui::paint(ui::OK, crossterm::style::Color::Green)
+                );
+            }
+            Ok(())
+        }
+        Commands::Start(mut args) => start::start(start::StartOptions {
+            program: args.command.remove(0),
+            args: args.command,
+            interpreter: args.interpreter,
+            name: args.name,
+            max_size: args.max_size,
+            env: args.env,
+            env_file: args.env_file,
+            cwd: args.cwd,
+            no_autorestart: args.no_autorestart,
+            kill_timeout: args.kill_timeout,
+            wait: !args.no_wait,
+        }),
+        Commands::Stop(a) => batch::run_targets("stop", a.targets, false),
+        Commands::Restart(a) => batch::run_targets("restart", a.targets, false),
+        Commands::Delete(a) => batch::run_targets("delete", a.targets, a.yes),
+        Commands::Flush(a) => batch::run_targets("flush", a.targets, false),
+        Commands::Revive => {
+            let reply = batch::request(Command::Revive, "reviving saved processes")?;
+            batch::finish(&reply);
+            Ok(())
+        }
+        Commands::Save => {
+            let reply = tcp_connector::send_command(Command::Dump)?;
+            if ui::json() {
+                println!("{}", serde_json::json!({ "ok": true, "message": reply }));
+            } else {
+                println!(
+                    "{} {reply}",
+                    ui::paint(ui::OK, crossterm::style::Color::Green)
+                );
+            }
+            Ok(())
+        }
+        Commands::List => status::list(),
+        Commands::Logs(a) => logs::request_logs::run(logs::request_logs::LogsOptions {
+            targets: a.programs,
+            lines: a.lines,
+            stderr_only: match (a.err, a.out) {
+                (true, _) => Some(true),
+                (_, true) => Some(false),
+                _ => None,
+            },
+            timestamp: a.timestamp,
+            follow: !a.nostream,
+            raw: a.raw,
+        }),
+        Commands::Metrics(a) => metrics::request_metrics(a.program, a.since),
+        Commands::Describe(a) => describe::describe_program(a.program),
+        Commands::Check(a) => check::run(a.files),
+        Commands::Import(a) => import::run(import::ImportOptions {
+            apps: a.apps,
+            dry_run: a.dry_run,
+            from: a.from,
+            delete_from_pm2: a.delete_from_pm2,
+            pm2: a.pm2,
+            yes: a.yes,
+        }),
+        Commands::Monit => monitor::open_monitor()
+            .map_err(|e| ErrorReport::new("the monitor stopped").detail("cause", e)),
+        Commands::Completions(a) => {
+            clap_complete::generate(a.shell, &mut Cli::command(), "pm3", &mut std::io::stdout());
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations() {
+        assert_eq!(parse_duration("500ms").unwrap(), Duration::from_millis(500));
+        assert_eq!(parse_duration("5").unwrap(), Duration::from_secs(5));
+        assert_eq!(parse_duration("2m").unwrap(), Duration::from_secs(120));
+        assert!(parse_duration("5 parsecs").is_err());
+    }
+
+    #[test]
+    fn program_flags_go_to_the_program() {
+        let cli =
+            Cli::try_parse_from(["pm3", "start", "server.js", "--port", "3000", "-x"]).unwrap();
+        let Commands::Start(a) = cli.command else {
+            panic!()
+        };
+        assert_eq!(a.command, ["server.js", "--port", "3000", "-x"]);
+        // pm3's own flags go before the program.
+        let cli = Cli::try_parse_from([
+            "pm3",
+            "start",
+            "--name",
+            "api",
+            "-e",
+            "A=1",
+            "server.js",
+            "--name",
+            "x",
+        ])
+        .unwrap();
+        let Commands::Start(a) = cli.command else {
+            panic!()
+        };
+        assert_eq!(a.name.as_deref(), Some("api"));
+        assert_eq!(a.command, ["server.js", "--name", "x"]);
+    }
+
+    #[test]
+    fn pm3_options_after_the_program_like_pm2() {
+        let v = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (ours, theirs) = split_start_args(&v(&[
+            "--name",
+            "api",
+            "--port",
+            "3000",
+            "-e",
+            "A=1",
+            "--no-wait",
+            "--kill-timeout=5s",
+            "--",
+            "--name",
+            "x",
+        ]));
+        assert_eq!(
+            ours,
+            v(&[
+                "--name",
+                "api",
+                "-e",
+                "A=1",
+                "--no-wait",
+                "--kill-timeout=5s"
+            ])
+        );
+        assert_eq!(theirs, v(&["--port", "3000", "--name", "x"]));
+    }
+
+    #[test]
+    fn cli_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
 }

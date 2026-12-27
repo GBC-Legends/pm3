@@ -1,15 +1,19 @@
-use crate::tcp_connector::send_command;
-use pm3_common::protocol::Command;
+use crate::tcp_connector::{Result, send_command};
+use crate::ui;
+use pm3_common::protocol::{Command, ErrorReport};
 use serde_json::Value;
-use std::io::{Error, ErrorKind, Result};
 
 /// `pm3 describe <id|name>`: status, definition and log locations of one process.
-pub fn describe_program(target: String) -> Result<String> {
+pub fn describe_program(target: String) -> Result<()> {
     let reply = send_command(Command::Describe { target })?;
-    let body = reply.strip_prefix("OK ").unwrap_or(&reply);
-    let info: Value = serde_json::from_str(body)
-        .map_err(|e| Error::new(ErrorKind::InvalidData, format!("unexpected reply: {e}")))?;
-    Ok(render(&info))
+    let info: Value = serde_json::from_str(&reply)
+        .map_err(|e| ErrorReport::new("unexpected reply from the daemon").detail("cause", e))?;
+    if ui::json() {
+        println!("{info}");
+    } else {
+        println!("{}", render(&info));
+    }
+    Ok(())
 }
 
 fn text(v: &Value) -> String {
@@ -122,7 +126,7 @@ fn render(info: &Value) -> String {
 
     let width = rows.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
     rows.iter()
-        .map(|(k, v)| format!("{k:>width$}  {v}"))
+        .map(|(k, v)| format!("{}  {v}", ui::dim(format!("{k:>width$}"))))
         .collect::<Vec<_>>()
         .join("\n")
 }

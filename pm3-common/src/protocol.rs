@@ -1,9 +1,13 @@
-//! Wire protocol v2 between `pm3` and `pm3-daemon`.
+//! Wire protocol v3 between `pm3` and `pm3-daemon`.
 //!
 //! Each request is one line `ENC <token>\n`, where the token is a JSON
 //! [`Request`] encrypted with [`AAD_REQUEST`]. Replies are lines encrypted with
-//! [`AAD_REPLY`] (plain-text bodies: `OK ...`, `ERR ...`, `LOG ...`). Separate
-//! AADs mean a captured reply can never be replayed as a request.
+//! [`AAD_REPLY`] (bodies: `OK ...`, `ERR <ErrorReport JSON>`, `LOG ...`).
+//! Separate AADs mean a captured reply can never be replayed as a request.
+//!
+//! v3 (pm3 0.4): errors are [`ErrorReport`]s, `start`/`stop`/`restart`/
+//! `delete`/`flush` reply with a [`BatchReply`], and `logs` can stop after
+//! the past lines (`follow: false`).
 //!
 //! Log lines are `LOG <id> <stream>[@<unix_ms>] <text>`: live output carries
 //! the time the daemon read it and holds only whole lines (a line that stays
@@ -16,9 +20,13 @@ use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const PROTOCOL_VERSION: u8 = 2;
-pub const AAD_REQUEST: &[u8] = b"pm3:v2:c2s";
-pub const AAD_REPLY: &[u8] = b"pm3:v2:s2c";
+pub const PROTOCOL_VERSION: u8 = 3;
+pub const AAD_REQUEST: &[u8] = b"pm3:v3:c2s";
+pub const AAD_REPLY: &[u8] = b"pm3:v3:s2c";
+/// Requests of older CLIs (0.2/0.3 and 0.1), recognised only to tell them to update.
+pub const OLDER_REQUEST_AADS: &[&[u8]] = &[b"pm3:v2:c2s", b"pm3:tcp:v1"];
+/// Reply AAD matching each of [`OLDER_REQUEST_AADS`].
+pub const OLDER_REPLY_AADS: &[&[u8]] = &[b"pm3:v2:s2c", b"pm3:tcp:v1"];
 /// Requests older (or further in the future) than this are rejected.
 pub const MAX_CLOCK_SKEW_SECS: u64 = 30;
 /// Longest request line the daemon reads; a `start` config is far smaller.
@@ -60,6 +68,10 @@ pub enum Command {
     Logs {
         targets: Vec<String>,
         lines: u64,
+        /// After the past lines, keep sending live output (`pm3 logs`
+        /// without `--nostream`).
+        #[serde(default = "yes")]
+        follow: bool,
     },
     Metrics {
         id: u64,
@@ -71,6 +83,105 @@ pub enum Command {
     },
     Dump,
     Revive,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// A failure explained: what went wrong, the facts that matter, and what to
+/// do about it. Sent as `ERR <json>`; shown by the CLI as a block.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ErrorReport {
+    /// One line: what failed ("cannot start api").
+    pub message: String,
+    /// Facts, in order: ("executable", "/usr/bin/nod"), ("cause", "...").
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<(String, String)>,
+    /// What to do next, one suggestion per entry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hints: Vec<String>,
+}
+
+impl ErrorReport {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn detail(mut self, key: impl Into<String>, value: impl std::fmt::Display) -> Self {
+        self.details.push((key.into(), value.to_string()));
+        self
+    }
+
+    pub fn hint(mut self, hint: impl Into<String>) -> Self {
+        self.hints.push(hint.into());
+        self
+    }
+
+    /// The body of an `ERR` reply.
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| self.message.clone())
+    }
+
+    /// Reads an `ERR` body: a JSON report, or plain text from an older daemon.
+    pub fn from_reply(body: &str) -> Self {
+        let body = body.trim();
+        if body.starts_with('{')
+            && let Ok(report) = serde_json::from_str(body)
+        {
+            return report;
+        }
+        Self::new(body)
+    }
+}
+
+impl std::fmt::Display for ErrorReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)?;
+        for (k, v) in &self.details {
+            write!(f, "; {k}: {v}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ErrorReport {}
+
+/// The outcome for one target of a batch command.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TargetOutcome {
+    /// What the user asked for (name, id or `all`).
+    pub target: String,
+    #[serde(default)]
+    pub id: Option<u64>,
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Milliseconds the action took.
+    #[serde(default)]
+    pub ms: u64,
+    /// Extra information on success ("was stopped; started again").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Set when this target failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorReport>,
+}
+
+impl TargetOutcome {
+    pub fn ok(&self) -> bool {
+        self.error.is_none()
+    }
+}
+
+/// Reply of `start`, `stop`, `restart`, `delete` and `flush`: `OK <json>`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BatchReply {
+    /// Past tense of the action: "started", "stopped", ...
+    pub action: String,
+    pub results: Vec<TargetOutcome>,
 }
 
 /// One `LOG` message body (after `LOG `), parsed.

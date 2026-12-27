@@ -497,11 +497,10 @@ impl LoggingService {
                             }
 
                             let total = entry.0.len() + entry.1.len();
-                            if total >= MAX_BUF_PER_PROC {
-                                if let Err(error) = Self::flush_proc(msg.idx, &mut buf_cache, &mut file_cache, false).await {
+                            if total >= MAX_BUF_PER_PROC
+                                && let Err(error) = Self::flush_proc(msg.idx, &mut buf_cache, &mut file_cache, false).await {
                                     eprintln!("[pm3] log flush failed: {error:#}");
                                 }
-                            }
 
                             // Frame lines only while someone follows this process.
                             if subs.iter().any(|sub| sub.programs.contains(&msg.idx)) {
@@ -540,6 +539,14 @@ impl LoggingService {
                         LoggingSubscriptionAction::Unsubscribe { id } => {
                             println!("Unsubscribe: id={}", id);
                             subs.retain(|sub| sub.id != id);
+                        }
+                        LoggingSubscriptionAction::FlushNow { programs, done } => {
+                            for idx in programs {
+                                if let Err(error) = Self::flush_proc(idx, &mut buf_cache, &mut file_cache, false).await {
+                                    eprintln!("[pm3] log flush failed for {idx}: {error:#}");
+                                }
+                            }
+                            let _ = done.send(());
                         }
                         LoggingSubscriptionAction::Forget { idx } => {
                             if let Err(error) = Self::flush_proc(idx, &mut buf_cache, &mut file_cache, false).await {
@@ -592,7 +599,7 @@ impl LoggingService {
                             if cnt > 0 {
                                 oneshot_tx.send(Ok(format!("Flushed {} log entries", cnt))).ok();
                             } else {
-                                oneshot_tx.send(Ok(format!("No log entries were flushed"))).ok();
+                                oneshot_tx.send(Ok("No log entries were flushed".to_string())).ok();
                             }
                         }
                     }

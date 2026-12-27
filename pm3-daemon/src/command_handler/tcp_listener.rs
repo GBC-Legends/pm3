@@ -3,8 +3,8 @@ use crate::daemon_config::DaemonConfig;
 use crate::metrics::metrics_service::MetricsService;
 use pm3_common::crypto::{decrypt_wire_line, encrypt_reply_to_token};
 use pm3_common::protocol::{
-    Command, MAX_CLOCK_SKEW_SECS, MAX_LOG_LINES, MAX_REQUEST_BYTES, RequestError, decode_request,
-    encode_reply, now_unix_secs,
+    Command, ErrorReport, MAX_CLOCK_SKEW_SECS, MAX_LOG_LINES, MAX_REQUEST_BYTES, OLDER_REPLY_AADS,
+    OLDER_REQUEST_AADS, RequestError, decode_request, encode_reply, now_unix_secs,
 };
 use std::collections::HashMap;
 use std::fmt::Display;
@@ -15,8 +15,22 @@ use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
-/// AAD of the pre-v2 protocol; only used to tell old CLIs to upgrade.
-const LEGACY_AAD: &[u8] = b"pm3:tcp:v1";
+/// The `ERR` body for any error: an [`ErrorReport`] as is, or one built
+/// from the error and its causes.
+pub(crate) fn report_of(e: &anyhow::Error) -> ErrorReport {
+    if let Some(report) = e.downcast_ref::<ErrorReport>() {
+        return report.clone();
+    }
+    let mut report = ErrorReport::new(e.to_string());
+    for cause in e.chain().skip(1) {
+        report = report.detail("cause", cause);
+    }
+    report
+}
+
+fn err_line(report: &ErrorReport) -> String {
+    format!("ERR {}", report.to_json())
+}
 const REPLAY_CACHE_LIMIT: usize = 10_000;
 /// Connections served at once; more are closed straight away.
 const MAX_CONNECTIONS: usize = 64;
@@ -207,10 +221,17 @@ impl TcpCommandHandler {
             let request = match decode_request(&key, line, now) {
                 Ok(request) => request,
                 Err(RequestError::Decrypt(_)) => {
-                    // Either not ours, or a pre-v2 CLI holding the right key.
-                    if decrypt_wire_line(&key, line, LEGACY_AAD).is_ok() {
-                        let msg = "ERR this pm3 CLI is older than the running daemon; update pm3 (the installer updates both)\n";
-                        let token = encrypt_reply_to_token(&key, msg.as_bytes(), LEGACY_AAD);
+                    // Either not ours, or an older CLI holding the right key.
+                    let older = OLDER_REQUEST_AADS
+                        .iter()
+                        .position(|aad| decrypt_wire_line(&key, line, aad).is_ok());
+                    if let Some(i) = older {
+                        let msg = format!(
+                            "ERR this pm3 CLI is older than the running daemon ({}); update pm3 (the installer updates both)\n",
+                            env!("CARGO_PKG_VERSION")
+                        );
+                        let token =
+                            encrypt_reply_to_token(&key, msg.as_bytes(), OLDER_REPLY_AADS[i]);
                         let _ = write_half
                             .write_all(format!("ENC {token}\n").as_bytes())
                             .await;
@@ -222,7 +243,18 @@ impl TcpCommandHandler {
                     break;
                 }
                 Err(e) => {
-                    Self::reply(&mut write_half, &key, &format!("ERR {e}")).await?;
+                    let mut report = ErrorReport::new("request rejected").detail("cause", &e);
+                    if matches!(e, RequestError::Stale) {
+                        report = report.hint(
+                            "the clocks of this machine moved; check the system time (timedatectl)",
+                        );
+                    }
+                    if matches!(e, RequestError::Version(_)) {
+                        report = report.hint(
+                            "update pm3: the installer replaces the CLI and the daemon together",
+                        );
+                    }
+                    Self::reply(&mut write_half, &key, &err_line(&report)).await?;
                     break;
                 }
             };
@@ -231,7 +263,9 @@ impl TcpCommandHandler {
                 .map(|mut cache| cache.insert(&request.id, now))
                 .unwrap_or(false);
             if !fresh {
-                Self::reply(&mut write_half, &key, "ERR replayed request rejected").await?;
+                let report = ErrorReport::new("replayed request rejected")
+                    .detail("cause", "a request with this id was already served");
+                Self::reply(&mut write_half, &key, &err_line(&report)).await?;
                 break;
             }
 
@@ -246,7 +280,7 @@ impl TcpCommandHandler {
                     while let Some(item) = rx.recv().await {
                         let body = match item {
                             Ok(s) => format!("LOG {s}"),
-                            Err(e) => format!("ERR {e}"),
+                            Err(e) => err_line(&report_of(&e)),
                         };
                         if Self::reply(&mut write_half, &key, &body).await.is_err() {
                             return Ok(());
@@ -257,7 +291,7 @@ impl TcpCommandHandler {
                 }
 
                 Err(e) => {
-                    Self::reply(&mut write_half, &key, &format!("ERR {e:#}")).await?;
+                    Self::reply(&mut write_half, &key, &err_line(&report_of(&e))).await?;
                 }
             }
         }
@@ -326,12 +360,17 @@ impl TcpCommandHandler {
             }
             Command::Dump => Self::ask(tx, |reply| RunnerCommand::Dump { reply }).await,
             Command::Revive => Self::ask(tx, |reply| RunnerCommand::Revive { reply }).await,
-            Command::Logs { targets, lines } => {
+            Command::Logs {
+                targets,
+                lines,
+                follow,
+            } => {
                 let (reply_tx, reply_rx) = mpsc::channel(STREAM_QUEUE_LEN);
                 tx.send(RunnerCommand::Logs {
                     stream: reply_tx,
                     lines: lines.min(MAX_LOG_LINES),
                     programs: targets,
+                    follow,
                 })
                 .await
                 .map_err(|_| anyhow::anyhow!("daemon is shutting down"))?;

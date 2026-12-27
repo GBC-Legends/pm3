@@ -4,6 +4,7 @@ use crate::metrics::metrics_service::MetricsService;
 use crate::models::pm3_config::PmProcessConfig;
 use crate::utils::get_process_users::username_by_user_id;
 use crate::utils::pm3_safe_cfg_handler;
+use pm3_common::protocol::ErrorReport;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -282,16 +283,52 @@ impl PmProcess {
 
     async fn spawn(&self, cfg: &PmProcessConfig) -> anyhow::Result<()> {
         let filename_abs = PathBuf::from(&cfg.exec_name);
+        let env_path = super::env_file::path(&cfg.proc_name);
+        let failure = |cause: &dyn std::fmt::Display| spawn_report(cfg, &env_path, cause);
 
         if !filename_abs.exists() {
-            anyhow::bail!("Executable not found: {}", filename_abs.display());
+            return Err(failure(&"the executable does not exist")
+                .hint("the path was fixed when the process was created; if the program moved or was reinstalled, create it again: pm3 delete NAME, then pm3 start ...")
+                .hint(format!("or edit `exec` in ~/.pm3/configs/{}.kdl and run pm3 revive", cfg.proc_name))
+                .into());
+        }
+        if !cfg.exec_dir.is_dir() {
+            return Err(failure(&"the working directory (cwd) does not exist")
+                .hint(format!(
+                    "create it, or change `cwd` in ~/.pm3/configs/{}.kdl and run pm3 revive",
+                    cfg.proc_name
+                ))
+                .into());
         }
 
-        let (stdout, stderr) =
-            LoggingService::get_logging_pair(self.idx, &cfg.proc_name, cfg.max_log_size)?;
+        let (stdout, stderr) = LoggingService::get_logging_pair(
+            self.idx,
+            &cfg.proc_name,
+            cfg.max_log_size,
+        )
+        .map_err(|e| {
+            failure(&format_args!("cannot open its log files: {e:#}"))
+                .detail(
+                    "logs",
+                    LoggingService::log_paths(&cfg.proc_name)
+                        .0
+                        .parent()
+                        .map(|d| d.display().to_string())
+                        .unwrap_or_default(),
+                )
+                .hint(
+                    "check that ~/.pm3/processes is writable by this user and the disk is not full",
+                )
+        })?;
 
         // The process's whole environment is its `.env` file.
-        let env = super::env_file::load(&cfg.proc_name)?;
+        let env = super::env_file::load(&cfg.proc_name).map_err(|e| {
+            failure(&format_args!("{e:#}")).hint(format!(
+                "fix that line in {}, then: pm3 restart {}",
+                env_path.display(),
+                cfg.proc_name
+            ))
+        })?;
 
         let mut command = Command::new(&filename_abs);
         command
@@ -303,7 +340,9 @@ impl PmProcess {
             .stderr(stderr);
         #[cfg(unix)]
         command.process_group(0);
-        let child = command.spawn()?;
+        let child = command
+            .spawn()
+            .map_err(|e| explain_spawn_error(failure(&e), &e, &filename_abs, &cfg.proc_name))?;
         // Command owns its configured pipe writers even after spawn. Drop them now
         // so EOF depends only on the application and its descendants.
         drop(command);
@@ -581,6 +620,78 @@ async fn terminate_child(
     // No process group (Windows): there is no SIGTERM equivalent.
     let _ = (group, grace, name);
     child.kill().await
+}
+
+/// "cannot start NAME" with what was being started.
+fn spawn_report(
+    cfg: &PmProcessConfig,
+    env_path: &Path,
+    cause: &dyn std::fmt::Display,
+) -> ErrorReport {
+    let args = if cfg.exec_args.is_empty() {
+        "none".to_string()
+    } else {
+        cfg.exec_args
+            .iter()
+            .map(|a| {
+                if a.is_empty() || a.contains(char::is_whitespace) {
+                    format!("{a:?}")
+                } else {
+                    a.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    ErrorReport::new(format!("cannot start {}", cfg.proc_name))
+        .detail("cause", cause)
+        .detail("executable", cfg.exec_name.display())
+        .detail("arguments", args)
+        .detail("cwd", cfg.exec_dir.display())
+        .detail("env file", env_path.display())
+}
+
+/// The `#!` line of a script, if it has one.
+fn shebang(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut head = [0u8; 256];
+    let n = std::fs::File::open(path).ok()?.read(&mut head).ok()?;
+    let text = String::from_utf8_lossy(&head[..n]);
+    let line = text.lines().next()?;
+    line.strip_prefix("#!").map(|s| s.trim().to_string())
+}
+
+/// Turns the OS error of a failed spawn into advice.
+fn explain_spawn_error(
+    report: ErrorReport,
+    e: &std::io::Error,
+    exec: &Path,
+    name: &str,
+) -> ErrorReport {
+    let interp = format!(
+        "pm3 delete {name}, then pm3 start {} --interpreter /path/to/interpreter",
+        exec.display()
+    );
+    match (e.kind(), e.raw_os_error()) {
+        (std::io::ErrorKind::PermissionDenied, _) => report
+            .hint(format!("the file is not executable: chmod +x {}", exec.display()))
+            .hint(format!("or run it through its interpreter: {interp}")),
+        // ENOEXEC: no #! line and not a binary for this system.
+        (_, Some(8)) => report
+            .detail("file", "not a program this system can run (no #! line, or built for another CPU)")
+            .hint(format!("start it through its interpreter: {interp}")),
+        (std::io::ErrorKind::NotFound, _) => match shebang(exec) {
+            Some(line) => report
+                .detail("#! line", &line)
+                .hint(format!(
+                    "the interpreter named on the script's first line ({}) is not installed at that path",
+                    line.split_whitespace().next().unwrap_or(&line)
+                ))
+                .hint("note: `#!/usr/bin/env NAME` looks NAME up in PATH from the process's .env"),
+            None => report.hint("the file vanished between the check and the start; try again"),
+        },
+        _ => report,
+    }
 }
 
 #[cfg(unix)]

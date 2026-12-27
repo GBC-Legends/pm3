@@ -10,7 +10,7 @@ use crate::process_runner::pm3_process::PmProcess;
 use crate::utils::pm3_safe_dir;
 use anyhow::Result;
 use pm3_common::config::LOG_ARCHIVES;
-use pm3_common::protocol::MAX_LOG_LINES;
+use pm3_common::protocol::{BatchReply, ErrorReport, MAX_LOG_LINES, TargetOutcome};
 use rand::{Rng, distributions::Alphanumeric};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -28,23 +28,22 @@ pub struct ProcessRunner {
 }
 
 /// Formats a per-target result list the way the CLI prints it.
-fn summary(verb: &str, done: &[String], failed: &[String]) -> String {
-    let mut msg = if done.is_empty() {
-        format!("No processes were {verb}")
-    } else {
-        format!("{} {} successfully", capitalize(verb), done.join(", "))
-    };
-    if !failed.is_empty() {
-        msg.push_str(&format!("; failed: {}", failed.join("; ")));
-    }
-    msg
+fn batch_json(action: &str, results: Vec<TargetOutcome>) -> String {
+    serde_json::to_string(&BatchReply {
+        action: action.to_string(),
+        results,
+    })
+    .unwrap_or_default()
 }
 
-fn capitalize(s: &str) -> String {
-    let mut c = s.chars();
-    match c.next() {
-        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
-        None => String::new(),
+fn outcome(target: &str, p: Option<&PmProcess>) -> TargetOutcome {
+    TargetOutcome {
+        target: target.to_string(),
+        id: p.map(|p| p.idx),
+        name: p.map(|p| p.proc_name.to_string()),
+        ms: 0,
+        note: None,
+        error: None,
     }
 }
 
@@ -106,7 +105,10 @@ impl ProcessRunner {
     }
 
     /// Resolves ids or names; an empty list or `all` means every process.
-    fn resolve(&self, targets: &[String]) -> (Vec<Arc<PmProcess>>, Vec<String>) {
+    /// The processes `targets` name (ids or names; none or `all`: every
+    /// process), and an outcome with an explained error for each target that
+    /// matches nothing.
+    fn resolve(&self, targets: &[String]) -> (Vec<Arc<PmProcess>>, Vec<TargetOutcome>) {
         if targets.is_empty() || targets.iter().any(|t| t == "all") {
             return (self.processes.clone(), Vec::new());
         }
@@ -125,10 +127,48 @@ impl ProcessRunner {
             match hit {
                 Some(p) if !found.iter().any(|f| f.idx == p.idx) => found.push(Arc::clone(p)),
                 Some(_) => {}
-                None => missing.push(format!("{target}: not found")),
+                None => {
+                    let mut o = outcome(target, None);
+                    o.error = Some(self.not_found(target));
+                    missing.push(o);
+                }
             }
         }
         (found, missing)
+    }
+
+    /// Why `target` matched nothing, with the processes there are and the
+    /// closest name.
+    fn not_found(&self, target: &str) -> ErrorReport {
+        let mut report = if target.parse::<u64>().is_ok() {
+            ErrorReport::new(format!("no process with id {target}"))
+        } else {
+            ErrorReport::new(format!("no process named '{target}'"))
+        };
+        if self.processes.is_empty() {
+            return report
+                .detail("processes", "none: this daemon manages no processes yet")
+                .hint("start one: pm3 start ./server.js --name api")
+                .hint("or bring back the saved list: pm3 revive");
+        }
+        let known: Vec<String> = self
+            .processes
+            .iter()
+            .map(|p| format!("{} ({})", p.proc_name, p.idx))
+            .collect();
+        let shown = known.len().min(12);
+        let mut list = known[..shown].join(", ");
+        if known.len() > shown {
+            list.push_str(&format!(", ... {} more", known.len() - shown));
+        }
+        report = report.detail("processes", list);
+        if let Some(name) = pm3_common::suggest::closest(
+            target,
+            self.processes.iter().map(|p| p.proc_name.as_ref()),
+        ) {
+            report = report.hint(format!("did you mean '{name}'?"));
+        }
+        report.hint("names and ids are listed by: pm3 list")
     }
 
     pub async fn run(&mut self) -> Result<()> {
@@ -161,7 +201,8 @@ impl ProcessRunner {
     }
 
     pub async fn restore(&mut self) -> Result<()> {
-        let configs = crate::utils::pm3_safe_cfg_handler::parse_configs()?;
+        // At boot, start what is valid; the daemon log names the rest.
+        let (configs, _problems) = crate::utils::pm3_safe_cfg_handler::parse_configs()?;
         let ids = assign_ids(&configs, &HashMap::new());
         let mut metrics = Vec::with_capacity(configs.len());
         for (cfg, id) in configs.into_iter().zip(ids) {
@@ -237,35 +278,54 @@ impl ProcessRunner {
     /// Runs `op` for every process concurrently, off the dispatch loop, then
     /// replies with a summary. Waiting for applications to exit never blocks
     /// other commands or monitoring.
+    /// Runs `op` on every process at once and replies with one outcome per
+    /// target, in the order given. `op` returns `Ok(Some(note))` when there
+    /// was nothing to do ("was not running").
     fn spawn_batch<F, Fut>(
         procs: Vec<Arc<PmProcess>>,
-        mut failed: Vec<String>,
-        verb: &'static str,
+        missing: Vec<TargetOutcome>,
+        action: &'static str,
         reply: oneshot::Sender<anyhow::Result<String>>,
         op: F,
     ) where
         F: Fn(Arc<PmProcess>) -> Fut,
-        Fut: std::future::Future<Output = anyhow::Result<bool>> + Send + 'static,
+        Fut: std::future::Future<Output = anyhow::Result<Option<String>>> + Send + 'static,
     {
         let mut set = JoinSet::new();
-        for p in procs {
-            let (idx, name) = (p.idx, p.proc_name.clone());
+        for (order, p) in procs.into_iter().enumerate() {
+            let base = outcome(&p.proc_name, Some(&p));
             let fut = op(p);
-            set.spawn(async move { (idx, name, fut.await) });
+            set.spawn(async move {
+                let started = std::time::Instant::now();
+                let result = fut.await;
+                (order, base, started.elapsed(), result)
+            });
         }
         tokio::spawn(async move {
-            let mut done = Vec::new();
+            let mut results = Vec::new();
             while let Some(res) = set.join_next().await {
                 match res {
-                    Ok((idx, _, Ok(true))) => done.push((idx, idx.to_string())),
-                    Ok((_, _, Ok(false))) => {}
-                    Ok((idx, name, Err(e))) => failed.push(format!("{name} ({idx}): {e}")),
-                    Err(e) => failed.push(format!("task failed: {e}")),
+                    Ok((order, mut o, took, result)) => {
+                        o.ms = took.as_millis() as u64;
+                        match result {
+                            Ok(note) => o.note = note,
+                            Err(e) => {
+                                o.error = Some(crate::command_handler::tcp_listener::report_of(&e))
+                            }
+                        }
+                        results.push((order, o));
+                    }
+                    Err(e) => {
+                        let mut o = outcome("?", None);
+                        o.error = Some(ErrorReport::new(format!("internal task failed: {e}")));
+                        results.push((usize::MAX, o));
+                    }
                 }
             }
-            done.sort();
-            let done: Vec<String> = done.into_iter().map(|(_, s)| s).collect();
-            let _ = reply.send(Ok(summary(verb, &done, &failed)));
+            results.sort_by_key(|(order, _)| *order);
+            let mut all: Vec<TargetOutcome> = results.into_iter().map(|(_, o)| o).collect();
+            all.extend(missing);
+            let _ = reply.send(Ok(batch_json(action, all)));
         });
     }
 
@@ -287,6 +347,7 @@ impl ProcessRunner {
                 // `--env` values go into the process's `.env` file (created
                 // here for a new process), not into its definition.
                 let overrides = std::mem::take(&mut config.env);
+                let overrides_created_env = !env_file::path(&config.proc_name).exists();
                 if let Err(e) = env_file::prepare(&config.proc_name, &overrides) {
                     let _ = reply.send(Err(e));
                     return Ok(());
@@ -298,30 +359,44 @@ impl ProcessRunner {
                     .cloned()
                 {
                     if existing.is_active().await {
-                        let _ = reply.send(Err(anyhow::anyhow!(
-                            "process '{}' already exists ({}); use `pm3 restart {}`",
-                            config.proc_name,
-                            existing.idx,
+                        let current = existing.config().await;
+                        let report = ErrorReport::new(format!(
+                            "process '{}' already exists and is running",
                             config.proc_name
-                        )));
+                        ))
+                        .detail("id", existing.idx)
+                        .detail("command", current.exec_name.display())
+                        .detail("cwd", current.exec_dir.display())
+                        .hint(format!("restart it: pm3 restart {}", config.proc_name))
+                        .hint(format!(
+                            "or run a second copy under another name: pm3 start ... --name {}-2",
+                            config.proc_name
+                        ));
+                        let _ = reply.send(Err(report.into()));
                         return Ok(());
                     }
                     // Stopped/exited: start the saved definition again.
                     existing.set_desired_active(true).await;
+                    let started = std::time::Instant::now();
                     let result = existing.awake().await.map(|_| {
-                        format!(
-                            "Started existing process {} ({})",
-                            existing.proc_name, existing.idx
-                        )
+                        let mut o = outcome(&config.proc_name, Some(&existing));
+                        o.ms = started.elapsed().as_millis() as u64;
+                        o.note = Some("was stopped; started its saved definition".into());
+                        batch_json("started", vec![o])
                     });
                     let _ = reply.send(result);
                     return Ok(());
                 }
 
                 // Ids are the daemon's to give; one in the request is ignored.
+                let started = std::time::Instant::now();
                 let process = PmProcess::new(config, idx::alloc_id());
 
                 if let Err(e) = process.awake().await {
+                    // Nothing of it stays: no definition, no `.env` it got just now.
+                    if overrides_created_env {
+                        env_file::remove(&process.proc_name);
+                    }
                     let _ = reply.send(Err(e));
                     return Ok(());
                 }
@@ -333,9 +408,10 @@ impl ProcessRunner {
                     eprintln!("[pm3] metrics registration failed: {e}");
                 }
 
+                let mut o = outcome(&process.proc_name, Some(&process));
+                o.ms = started.elapsed().as_millis() as u64;
                 self.processes.push(Arc::new(process));
-
-                let _ = reply.send(Ok("Started successfully".to_string()));
+                let _ = reply.send(Ok(batch_json("started", vec![o])));
 
                 Ok(())
             }
@@ -350,7 +426,8 @@ impl ProcessRunner {
                 Self::spawn_batch(procs, missing, "stopped", reply, |p| async move {
                     // A pending automatic restart counts as running: stopping cancels it.
                     let was_active = p.is_active().await;
-                    p.terminate(None).await.map(|ran| ran || was_active)
+                    let ran = p.terminate(None).await?;
+                    Ok((!(ran || was_active)).then(|| "was not running".to_string()))
                 });
                 Ok(())
             }
@@ -391,11 +468,12 @@ impl ProcessRunner {
                 stream,
                 lines,
                 programs,
+                follow,
             } => {
                 // Names and ids both work; no targets means every process.
                 let (procs, missing) = self.resolve(&programs);
-                if procs.is_empty() && !missing.is_empty() {
-                    let _ = stream.try_send(Err(anyhow::anyhow!(missing.join("; "))));
+                if let Some(report) = missing.into_iter().find_map(|m| m.error) {
+                    let _ = stream.try_send(Err(report.into()));
                     return Ok(());
                 }
                 let ids: Vec<u64> = procs.iter().map(|p| p.idx).collect();
@@ -403,12 +481,26 @@ impl ProcessRunner {
                 let lines = lines.min(MAX_LOG_LINES) as usize;
 
                 tokio::spawn(async move {
+                    // Output still buffered in memory goes to the files first,
+                    // so the past lines include everything up to now.
+                    let (done_tx, done_rx) = oneshot::channel();
+                    let flush = LoggingSubscriptionAction::FlushNow {
+                        programs: ids.clone(),
+                        done: done_tx,
+                    };
+                    if shared_sender.send(flush).await.is_ok() {
+                        let _ = done_rx.await;
+                    }
                     // The tail first, then live output; read here so a large
                     // tail never holds up the log writer.
                     for idx in &ids {
                         if !LoggingService::send_tail(*idx, lines, &stream).await {
                             return;
                         }
+                    }
+                    if !follow {
+                        // Dropping the stream ends the reply with `OK EOF`.
+                        return;
                     }
 
                     let (tx, mut rx) = mpsc::channel(SUB_QUEUE_LEN);
@@ -456,7 +548,7 @@ impl ProcessRunner {
             } => {
                 let (procs, missing) = self.resolve(&restart_programs);
                 Self::spawn_batch(procs, missing, "restarted", reply, |p| async move {
-                    p.restart().await.map(|_| true)
+                    p.restart().await.map(|_| None)
                 });
                 Ok(())
             }
@@ -478,13 +570,18 @@ impl ProcessRunner {
                         p.terminate(None).await?;
                         forget(&subs, p.idx).await;
                         env_file::remove(&p.proc_name);
-                        Ok(true)
+                        Ok(None)
                     }
                 });
                 Ok(())
             }
             RunnerCommand::Flush { programs, reply } => {
-                let (procs, _) = self.resolve(&programs);
+                let (procs, missing) = self.resolve(&programs);
+                let mut results: Vec<TargetOutcome> = procs
+                    .iter()
+                    .map(|p| outcome(&p.proc_name, Some(p)))
+                    .collect();
+                results.extend(missing);
                 let programs = procs.iter().map(|p| p.idx.to_string()).collect();
                 let (oneshot_tx, oneshot_rx) = oneshot::channel();
 
@@ -502,7 +599,8 @@ impl ProcessRunner {
                 tokio::spawn(async move {
                     let msg = oneshot_rx
                         .await
-                        .unwrap_or_else(|_| Err(anyhow::anyhow!("log service stopped")));
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("log service stopped")))
+                        .map(|_| batch_json("flushed", results));
                     let _ = reply.send(msg);
                 });
 
@@ -534,7 +632,7 @@ impl ProcessRunner {
         }
         let (procs, _) = self.resolve(&[target.to_string()]);
         let Some(p) = procs.first() else {
-            anyhow::bail!("{target}: not found");
+            return Err(self.not_found(target).into());
         };
         let mut out = p.get_current_status(system).await?.to_json();
         let config = p.config().await;
@@ -575,6 +673,9 @@ impl ProcessRunner {
         for proc in &self.processes {
             proc.dump_config(&new_dir).await?;
         }
+        // Marks the set as complete, for recovery if the swap is interrupted.
+        tokio::fs::write(new_dir.join(".complete"), b"").await?;
+        crate::utils::pm3_safe_cfg_handler::sync_dir(&new_dir);
 
         if tokio::fs::try_exists(&old_dir).await? {
             tokio::fs::remove_dir_all(&old_dir).await?;
@@ -583,6 +684,7 @@ impl ProcessRunner {
             tokio::fs::rename(&configs_dir, &old_dir).await?;
         }
         tokio::fs::rename(&new_dir, &configs_dir).await?;
+        crate::utils::pm3_safe_cfg_handler::sync_dir(&home);
 
         Ok(format!(
             "{} configs saved to ~/.pm3/configs (backup created in ~/.pm3/configs.old)",
@@ -599,7 +701,23 @@ impl ProcessRunner {
         reply: oneshot::Sender<anyhow::Result<String>>,
     ) -> anyhow::Result<()> {
         let configs = match crate::utils::pm3_safe_cfg_handler::parse_configs() {
-            Ok(configs) => configs,
+            Ok((configs, problems)) if problems.is_empty() => configs,
+            Ok((_, problems)) => {
+                // All or nothing: a typo must not stop the running set and
+                // bring back only part of it.
+                let mut report = ErrorReport::new(format!(
+                    "{} saved definition{} invalid; nothing was changed",
+                    problems.len(),
+                    if problems.len() == 1 { " is" } else { "s are" }
+                ));
+                for (path, e) in &problems {
+                    report = report.detail(path.display().to_string(), e);
+                }
+                let report = report
+                    .hint("fix the files (check them with: pm3 check), then run pm3 revive again");
+                let _ = reply.send(Err(report.into()));
+                return Ok(());
+            }
             Err(e) => {
                 let _ = reply.send(Err(e.into()));
                 return Ok(());
@@ -630,6 +748,7 @@ impl ProcessRunner {
         MetricsService::sync_processes(metrics_processes).await?;
 
         let new = self.processes.clone();
+        let started_at = std::time::Instant::now();
         tokio::spawn(async move {
             // The old applications must be gone first: the new ones may use
             // the same ports and log files.
@@ -645,13 +764,24 @@ impl ProcessRunner {
                     Err(e) => failed.push(e.to_string()),
                 }
             }
-            Self::start_all(new).await;
+            Self::start_all(new.clone()).await;
 
-            let mut msg = format!("PM3 has started {cnt} processes from ~/.pm3/configs");
-            if !failed.is_empty() {
-                msg.push_str(&format!("; failed to stop: {}", failed.join("; ")));
+            let ms = started_at.elapsed().as_millis() as u64;
+            let mut results = Vec::with_capacity(cnt + failed.len());
+            for p in &new {
+                let mut o = outcome(&p.proc_name, Some(p));
+                o.ms = ms;
+                if !p.config().await.active {
+                    o.note = Some("saved as stopped; not started".into());
+                }
+                results.push(o);
             }
-            let _ = reply.send(Ok(msg));
+            for f in failed {
+                let mut o = outcome("previous process", None);
+                o.error = Some(ErrorReport::new("failed to stop").detail("cause", f));
+                results.push(o);
+            }
+            let _ = reply.send(Ok(batch_json("revived", results)));
         });
         Ok(())
     }

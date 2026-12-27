@@ -1,59 +1,104 @@
-pub mod delete;
+pub mod batch;
+pub mod check;
 pub mod describe;
-pub mod dump;
-pub mod flush;
+pub mod import;
 pub mod logs;
 pub mod metrics;
 pub mod monitor;
-pub mod ping;
-pub mod restart;
-pub mod revive;
 pub mod start;
 pub mod status;
-pub mod stop;
 
+use crate::ui;
 use crate::utils::config::Config;
 use pm3_common::crypto::DecryptError;
-use pm3_common::protocol::{Command, Request, decode_reply};
-use std::io::{BufRead, BufReader, Error, ErrorKind, Result, Write};
+use pm3_common::protocol::{Command, ErrorReport, Request, decode_reply};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::TcpStream;
+use std::path::Path;
 use std::time::Duration;
 
-/// Sends one request and returns the daemon's reply (`OK ...`); an `ERR ...`
-/// reply becomes an error carrying the daemon's message.
+pub type Result<T> = std::result::Result<T, ErrorReport>;
+
+/// This account's name, for service names in hints.
+pub fn user_name() -> String {
+    std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_else(|_| "USER".into())
+}
+
+fn service_hints(report: ErrorReport) -> ErrorReport {
+    let user = user_name();
+    if cfg!(windows) {
+        return report.hint("start the daemon: pm3-daemon (in another terminal)");
+    }
+    report
+        .hint(format!("start it: sudo systemctl start pm3-{user}"))
+        .hint(format!(
+            "see why it stopped: systemctl status pm3-{user}  /  journalctl -u pm3-{user} -n 50"
+        ))
+}
+
+/// Sends one request and returns the body of the daemon's `OK` reply; an
+/// `ERR` reply becomes its [`ErrorReport`].
 pub fn send_command(cmd: Command) -> Result<String> {
+    let what = command_name(&cmd);
     let (mut reader, key) = open_command_stream(cmd)?;
     let mut response = String::new();
-
     match reader.read_line(&mut response) {
-        Ok(0) => {
-            eprintln!("pm3: daemon closed connection without responding");
-            Err(Error::new(
-                ErrorKind::UnexpectedEof,
-                "daemon closed connection (if the daemon was just updated, restart it)",
-            ))
-        }
+        Ok(0) => Err(service_hints(
+            ErrorReport::new("the daemon closed the connection without answering")
+                .detail("request", what)
+                .hint("if pm3 was just updated, the daemon may still be the old one: restart it"),
+        )),
         Ok(_) => {
             let response = decode_reply_line(&key, &response)?;
             if let Some(error) = response.strip_prefix("ERR ") {
-                return Err(Error::other(error.to_owned()));
+                return Err(ErrorReport::from_reply(error));
             }
-            Ok(response)
+            Ok(response
+                .strip_prefix("OK ")
+                .unwrap_or(response.strip_prefix("OK").unwrap_or(&response))
+                .to_string())
         }
-        Err(e) => {
-            match e.kind() {
-                ErrorKind::TimedOut | ErrorKind::WouldBlock => {
-                    eprintln!("pm3: daemon response timed out");
-                }
-                ErrorKind::ConnectionReset => {
-                    eprintln!("pm3: connection reset while reading response");
-                }
-                _ => {
-                    eprintln!("pm3: failed to read response from daemon: {}", e);
-                }
+        Err(e) => Err(read_error(e, what)),
+    }
+}
+
+/// The report for a failed read of the daemon's reply.
+pub fn read_error(e: std::io::Error, what: &str) -> ErrorReport {
+    match e.kind() {
+        ErrorKind::TimedOut | ErrorKind::WouldBlock => {
+            let mut r = ErrorReport::new("the daemon did not answer in time")
+                .detail("request", what)
+                .hint("wait longer: pm3 --timeout 300 ...");
+            if matches!(what, "stop" | "restart" | "delete" | "revive") {
+                r = r.hint("stopping waits up to kill-timeout-ms (5 s by default) for each process to exit");
             }
-            Err(e)
+            service_hints(r)
         }
+        _ => service_hints(
+            ErrorReport::new("lost the connection to the daemon")
+                .detail("request", what)
+                .detail("cause", e),
+        ),
+    }
+}
+
+fn command_name(cmd: &Command) -> &'static str {
+    match cmd {
+        Command::Ping => "ping",
+        Command::Start { .. } => "start",
+        Command::Stop { .. } => "stop",
+        Command::Restart { .. } => "restart",
+        Command::Delete { .. } => "delete",
+        Command::Flush { .. } => "flush",
+        Command::List => "list",
+        Command::ListPrograms => "list",
+        Command::Logs { .. } => "logs",
+        Command::Metrics { .. } => "metrics",
+        Command::Describe { .. } => "describe",
+        Command::Dump => "save",
+        Command::Revive => "revive",
     }
 }
 
@@ -62,18 +107,20 @@ pub fn send_command(cmd: Command) -> Result<String> {
 pub fn open_command_stream(cmd: Command) -> Result<(BufReader<TcpStream>, [u8; 32])> {
     let config = Config::load()?;
     let key = config.key();
-    let mut stream = connect(config.port)?;
-    stream.set_read_timeout(reply_timeout(&cmd))?;
-
+    let mut stream = connect(config.port, &config.path)?;
+    let _ = stream.set_read_timeout(reply_timeout(&cmd));
+    let what = command_name(&cmd);
     let line = Request::new(cmd).to_wire_line(&key);
-    if let Err(e) = stream.write_all(line.as_bytes()).and_then(|_| stream.flush()) {
-        match e.kind() {
-            ErrorKind::BrokenPipe => eprintln!("pm3: daemon closed connection (broken pipe)"),
-            ErrorKind::ConnectionReset => eprintln!("pm3: connection reset by daemon"),
-            _ => eprintln!("pm3: failed to send command to daemon: {}", e),
-        }
-        return Err(e);
-    }
+    stream
+        .write_all(line.as_bytes())
+        .and_then(|_| stream.flush())
+        .map_err(|e| {
+            service_hints(
+                ErrorReport::new("could not send the request to the daemon")
+                    .detail("request", what)
+                    .detail("cause", e),
+            )
+        })?;
     Ok((BufReader::new(stream), key))
 }
 
@@ -82,8 +129,13 @@ pub fn open_command_stream(cmd: Command) -> Result<(BufReader<TcpStream>, [u8; 3
 /// get far more time than quick queries. Log streams use a short timeout so
 /// their readers can check for shutdown; they retry on `TimedOut`/`WouldBlock`.
 fn reply_timeout(cmd: &Command) -> Option<Duration> {
+    if let Command::Logs { .. } = cmd {
+        return Some(Duration::from_secs(1));
+    }
+    if let Some(t) = ui::settings().timeout {
+        return Some(t);
+    }
     match cmd {
-        Command::Logs { .. } => Some(Duration::from_secs(1)),
         Command::Stop { .. }
         | Command::Restart { .. }
         | Command::Delete { .. }
@@ -94,58 +146,55 @@ fn reply_timeout(cmd: &Command) -> Option<Duration> {
 
 /// Decrypts one reply line into its trimmed text.
 pub fn decode_reply_line(key: &[u8; 32], line: &str) -> Result<String> {
-    match decode_reply(key, line) {
-        Ok(text) => Ok(text.trim().to_string()),
-        Err(e) => {
-            match e {
-                DecryptError::BadBase64(e) => {
-                    eprintln!("pm3: daemon response is not valid base64: {}", e);
-                }
-                DecryptError::TooShort => eprintln!("pm3: daemon response is too short"),
-                DecryptError::BadVersion(v) => {
-                    eprintln!("pm3: unsupported encryption version: {}", v);
-                }
-                DecryptError::Crypto => {
-                    eprintln!(
-                        "pm3: failed to authenticate daemon response (is the daemon older than this pm3? restart it)"
-                    );
-                }
-            }
-            Err(Error::new(ErrorKind::InvalidData, "decryption failed"))
-        }
-    }
+    decode_reply(key, line)
+        .map(|text| text.trim().to_string())
+        .map_err(|e| {
+            let cause = match e {
+                DecryptError::BadBase64(e) => format!("not valid base64: {e}"),
+                DecryptError::TooShort => "too short".into(),
+                DecryptError::BadVersion(v) => format!("unsupported encryption version {v}"),
+                DecryptError::Crypto => "does not authenticate with this account's key".into(),
+            };
+            ErrorReport::new("cannot read the daemon's reply")
+                .detail("cause", cause)
+                .detail("pm3", env!("CARGO_PKG_VERSION"))
+                .hint("the CLI and the daemon are probably different versions; the installer updates both")
+                .hint(format!(
+                    "or the daemon restarted with a new key: run the command again (sudo systemctl restart pm3-{} if it keeps failing)",
+                    user_name()
+                ))
+        })
 }
 
 /// Connects to this user's daemon (port from the config already read).
-fn connect(port: u16) -> Result<TcpStream> {
+fn connect(port: u16, config_path: &Path) -> Result<TcpStream> {
     let address = format!("127.0.0.1:{port}");
-
-    let stream = match TcpStream::connect(&address) {
-        Ok(s) => s,
-        Err(e) => {
-            match e.kind() {
-                ErrorKind::ConnectionRefused => {
-                    eprintln!("pm3: daemon is not running (connection refused)");
-                }
-                ErrorKind::TimedOut => {
-                    eprintln!("pm3: connection to daemon timed out");
-                }
-                ErrorKind::AddrNotAvailable => {
-                    eprintln!("pm3: invalid daemon address {}", address);
-                }
-                _ => {
-                    eprintln!("pm3: failed to connect to daemon: {}", e);
-                }
-            }
-
-            return Err(e);
-        }
-    };
-
-    if let Err(e) = stream.set_read_timeout(Some(Duration::from_secs(3))) {
-        eprintln!("pm3: failed to configure socket timeout: {}", e);
-        return Err(e);
-    }
-
+    let stream = TcpStream::connect_timeout(
+        &address.parse().expect("loopback address"),
+        Duration::from_secs(3),
+    )
+    .map_err(|e| {
+        let written = std::fs::metadata(config_path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .map(|d| format!("{} ago", ui::fmt_duration(d.as_secs())))
+            .unwrap_or_else(|| "unknown".into());
+        let message = match e.kind() {
+            ErrorKind::ConnectionRefused => "the pm3 daemon is not running",
+            ErrorKind::TimedOut => "the pm3 daemon does not accept connections",
+            _ => "cannot connect to the pm3 daemon",
+        };
+        service_hints(
+            ErrorReport::new(message)
+                .detail("address", &address)
+                .detail("cause", &e)
+                .detail(
+                    "port from",
+                    format!("{} (written {written})", config_path.display()),
+                ),
+        )
+    })?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     Ok(stream)
 }

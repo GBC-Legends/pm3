@@ -75,12 +75,31 @@ pub fn is_script_ext(path: &Path) -> bool {
         return false;
     };
 
-    match ext.to_ascii_lowercase().as_str() {
-        "py" | "pyw" | "js" | "mjs" | "cjs" | "ts" | "tsx" | "sh" | "bash" | "zsh" | "fish"
-        | "bat" | "cmd" | "ps1" | "rb" | "php" | "pl" | "lua" | "r" | "groovy" | "kts" | "dart"
-        | "swift" => true,
-        _ => false,
-    }
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "py" | "pyw"
+            | "js"
+            | "mjs"
+            | "cjs"
+            | "ts"
+            | "tsx"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "fish"
+            | "bat"
+            | "cmd"
+            | "ps1"
+            | "rb"
+            | "php"
+            | "pl"
+            | "lua"
+            | "r"
+            | "groovy"
+            | "kts"
+            | "dart"
+            | "swift"
+    )
 }
 
 pub fn to_abs_best_effort(program: &str) -> String {
@@ -169,16 +188,17 @@ pub fn process_inputs(
                 .unwrap_or_else(|| runner.to_string())
         };
 
+        // Absolute, so the script is found whatever --cwd says.
         let mut exec_args = Vec::with_capacity(1 + args.len());
-        exec_args.push(program.to_string());
+        exec_args.push(to_abs_best_effort(program));
         exec_args.extend(args);
 
         (runner_path, exec_args)
     } else {
-        let exec = if has_path_separators(&program) {
-            to_abs_best_effort(&program)
+        let exec = if has_path_separators(program) {
+            to_abs_best_effort(program)
         } else {
-            search_in_path(&program)
+            search_in_path(program)
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_else(|| program.to_string())
         };

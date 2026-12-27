@@ -1,0 +1,16 @@
+[package]
+name = "metrics-store-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "pm3's ring-file metrics store against the SQLite store it replaced"
+
+# Not part of the pm3 workspace: SQLite stays out of pm3's dependency tree.
+[workspace]
+
+[dependencies]
+rusqlite = { version = "0.38", features = ["bundled"] }
+
+[profile.release]
+opt-level = 3
+debug = false

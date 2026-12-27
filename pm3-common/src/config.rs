@@ -12,6 +12,14 @@ pub const MAX_PROC_NAME_LEN: usize = 128;
 /// Log files rotate at this size unless `max_log_size` says otherwise.
 pub const DEFAULT_MAX_LOG_SIZE_MB: u64 = 10;
 /// Compressed archives kept per log file (`stdout.1.log.gz` ... `stdout.5.log.gz`).
+/// Largest log rotation size accepted, MiB.
+pub const MAX_LOG_SIZE_MB: u64 = 65_535;
+/// Longest stop grace period accepted.
+pub const MAX_KILL_TIMEOUT_MS: u64 = 3_600_000;
+/// Largest `max-restarts` accepted.
+pub const MAX_RESTARTS_LIMIT: u32 = 10_000;
+/// Longest `min-uptime-ms` accepted.
+pub const MAX_MIN_UPTIME_MS: u64 = 86_400_000;
 pub const LOG_ARCHIVES: u32 = 5;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -111,8 +119,30 @@ impl ProcessConfig {
         validate_proc_name(&self.proc_name)?;
         absolute("exec_dir", &self.exec_dir)?;
         absolute("exec_name", &self.exec_name)?;
-        if self.max_log_size == Some(0) {
-            return Err("max_size must be at least 1 MiB".into());
+        if let Some(mb) = self.max_log_size
+            && !(1..=MAX_LOG_SIZE_MB).contains(&mb)
+        {
+            return Err(format!(
+                "max-log-size-mb must be 1 to {MAX_LOG_SIZE_MB}, not {mb}"
+            ));
+        }
+        if self.kill_timeout_ms > MAX_KILL_TIMEOUT_MS {
+            return Err(format!(
+                "kill-timeout-ms must be at most {MAX_KILL_TIMEOUT_MS} (1 hour), not {}",
+                self.kill_timeout_ms
+            ));
+        }
+        if self.restart.max_restarts > MAX_RESTARTS_LIMIT {
+            return Err(format!(
+                "max-restarts must be at most {MAX_RESTARTS_LIMIT}, not {}",
+                self.restart.max_restarts
+            ));
+        }
+        if self.restart.min_uptime_ms > MAX_MIN_UPTIME_MS {
+            return Err(format!(
+                "min-uptime-ms must be at most {MAX_MIN_UPTIME_MS} (1 day), not {}",
+                self.restart.min_uptime_ms
+            ));
         }
         for (key, value) in &self.env {
             validate_env(key, value)?;

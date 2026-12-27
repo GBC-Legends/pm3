@@ -52,6 +52,11 @@ pub enum LoggingSubscriptionAction {
     },
     /// The process was deleted: write out its buffered output, then drop its
     /// bookkeeping. Readers following only this process get EOF.
+    /// Writes the output buffered for `programs` to their files now.
+    FlushNow {
+        programs: Vec<u64>,
+        done: oneshot::Sender<()>,
+    },
     Forget {
         idx: u64,
     },

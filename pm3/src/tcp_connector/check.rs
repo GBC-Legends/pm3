@@ -1,0 +1,129 @@
+//! `pm3 check`: reads the saved definitions the way `pm3 revive` will, here,
+//! without the daemon, and says what is wrong in each file.
+
+use crate::tcp_connector::Result;
+use crate::ui;
+use crate::utils::pm3_safe_dir::pm3_home_dir_safe;
+use crossterm::style::Color;
+use pm3_common::kdl_config;
+use pm3_common::protocol::ErrorReport;
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+pub fn run(files: Vec<PathBuf>) -> Result<()> {
+    let dir = pm3_home_dir_safe().join("configs");
+    let files = if files.is_empty() {
+        let entries = std::fs::read_dir(&dir).map_err(|e| {
+            ErrorReport::new("cannot read the saved definitions")
+                .detail("directory", dir.display())
+                .detail("cause", e)
+                .hint("definitions are written by: pm3 save")
+        })?;
+        let mut files: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                matches!(
+                    p.extension().and_then(|e| e.to_str()),
+                    Some("kdl" | "json" | "proc")
+                )
+            })
+            .collect();
+        files.sort();
+        files
+    } else {
+        files
+    };
+
+    let mut failed = 0;
+    let mut ids: HashMap<u64, String> = HashMap::new();
+    let mut results = Vec::new();
+    for path in &files {
+        let shown = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if ext != "kdl" {
+            results.push(serde_json::json!({ "file": path, "ok": true, "note": "older format; converted to .kdl on the next revive" }));
+            if !ui::json() {
+                println!(
+                    "{} {shown}  {}",
+                    ui::paint(ui::WARN, Color::Yellow),
+                    ui::dim("older format; converted to .kdl on the next revive")
+                );
+            }
+            continue;
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        let parsed = std::fs::read_to_string(path)
+            .map_err(|e| e.to_string())
+            .and_then(|t| kdl_config::read_file(&t, stem))
+            .and_then(
+                |(cfg, legacy)| match cfg.id.and_then(|id| ids.get(&id).map(|o| (id, o))) {
+                    Some((id, other)) => Err(format!(
+                        "id={id} is also used by {other}; one of them gets a new id on revive"
+                    )),
+                    None => Ok((cfg, legacy)),
+                },
+            );
+        match parsed {
+            Ok((cfg, legacy)) => {
+                if let Some(id) = cfg.id {
+                    ids.insert(id, shown.clone());
+                }
+                results
+                    .push(serde_json::json!({ "file": path, "ok": true, "name": cfg.proc_name }));
+                if !ui::json() {
+                    let mut state = if cfg.active {
+                        "active"
+                    } else {
+                        "saved as stopped"
+                    }
+                    .to_string();
+                    if legacy {
+                        state.push_str(
+                            " · pm3 0.3 format, rewritten as format=2 when the daemon loads it",
+                        );
+                    }
+                    println!(
+                        "{} {shown}  {}",
+                        ui::paint(ui::OK, Color::Green),
+                        ui::dim(format!("{} · {state}", cfg.exec_name.display()))
+                    );
+                }
+            }
+            Err(e) => {
+                failed += 1;
+                results.push(serde_json::json!({ "file": path, "ok": false, "error": e }));
+                if !ui::json() {
+                    println!("{} {shown}", ui::paint(ui::FAIL, Color::Red));
+                    println!("    {}", ui::paint(&e, Color::Red));
+                }
+            }
+        }
+    }
+    if ui::json() {
+        println!(
+            "{}",
+            serde_json::json!({ "ok": failed == 0, "dir": dir, "files": results })
+        );
+    } else if files.is_empty() {
+        println!(
+            "{}",
+            ui::dim(format!("no saved definitions in {}", dir.display()))
+        );
+    } else {
+        let mut summary = format!("{} checked, {failed} invalid", files.len());
+        if failed > 0 {
+            summary.push_str(" · pm3 revive changes nothing while a file is invalid");
+        }
+        println!("{}", ui::dim(summary));
+    }
+    if failed > 0 {
+        std::process::exit(1);
+    }
+    Ok(())
+}

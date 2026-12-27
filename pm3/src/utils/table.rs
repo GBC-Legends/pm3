@@ -1,202 +1,304 @@
+//! The `pm3 list` table.
+//!
+//! ```text
+//!  ID  NAME     STATUS          ↺  CPU       MEM          UPTIME   PID    USER
+//!   1  api      ● running       0  ▂  3.1%   ▅  84.2 MB   2h 4m    4121   app
+//!   2  worker   ↻ restarting    3  -         -            -        -      app
+//!   3  cron     ○ stopped       0  -         -            -        -      -
+//! ─────────────────────────────────────────────────────────────────────────
+//!  1 running · 1 restarting · 1 stopped   CPU 3.1%   MEM 84.2 MB
+//! ```
+//!
+//! Colours only on a terminal; PID and USER are dropped on narrow ones.
+
 use crate::models::process::{PmProcessStatusInfo, ProcessStatus};
-use tabled::Table;
-use tabled::settings::object::Columns;
-use tabled::settings::{Alignment, Color, Modify, Style, object::Cell, object::Rows};
+use crate::ui;
+use crossterm::style::Color;
+use unicode_width::UnicodeWidthStr;
 
-use tabled::Tabled;
-
-#[derive(Tabled)]
-struct ProcessRow {
-    #[tabled(rename = "ID")]
-    id: u64,
-
-    #[tabled(rename = "NAME")]
-    name: String,
-
-    #[tabled(rename = "PID")]
-    pid: String,
-
-    #[tabled(rename = "STATUS")]
-    status: String,
-
-    #[tabled(rename = "↺")]
-    restarts: u32,
-
-    #[tabled(rename = "CPU%")]
-    cpu: String,
-
-    #[tabled(rename = "MEM")]
-    mem: String,
-
-    #[tabled(rename = "USER")]
-    user: String,
-
-    #[tabled(rename = "UPTIME")]
-    uptime: String,
+struct Cell {
+    text: String,
+    color: Option<Color>,
+    right: bool,
 }
 
-fn fmt_uptime(sec: Option<u64>) -> String {
-    let mut s = match sec {
-        Some(v) => v,
-        None => return "-".into(),
-    };
-
-    const MIN: u64 = 60;
-    const HOUR: u64 = 60 * MIN;
-    const DAY: u64 = 24 * HOUR;
-    const MONTH: u64 = 30 * DAY;
-    const YEAR: u64 = 365 * DAY;
-
-    let years = s / YEAR;
-    s %= YEAR;
-
-    let months = s / MONTH;
-    s %= MONTH;
-
-    let days = s / DAY;
-    s %= DAY;
-
-    let hours = s / HOUR;
-    s %= HOUR;
-
-    let minutes = s / MIN;
-    let seconds = s % MIN;
-
-    if years > 0 {
-        return format!("{} year{}", years, if years != 1 { "s" } else { "" });
+impl Cell {
+    fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            color: None,
+            right: false,
+        }
     }
-
-    if months > 0 {
-        return format!("{} month{}", months, if months != 1 { "s" } else { "" });
+    fn color(mut self, c: Color) -> Self {
+        self.color = Some(c);
+        self
     }
-
-    if days > 0 {
-        return format!("{} day{}", days, if days != 1 { "s" } else { "" });
-    }
-
-    if hours > 0 {
-        return format!("{}h {}m", hours, minutes);
-    }
-
-    if minutes > 0 {
-        return format!("{}m {}s", minutes, seconds);
-    }
-
-    format!("{}s", seconds)
-}
-
-fn fmt_mem(mem: Option<u64>) -> String {
-    let bytes = match mem {
-        Some(b) => b,
-        None => return "-".into(),
-    };
-
-    const KB: f64 = 1024.0;
-    const MB: f64 = 1024.0 * KB;
-    const GB: f64 = 1024.0 * MB;
-    const TB: f64 = 1024.0 * GB;
-
-    let b = bytes as f64;
-
-    if b >= TB {
-        format!("{:.2} TB", b / TB)
-    } else if b >= GB {
-        format!("{:.2} GB", b / GB)
-    } else if b >= MB {
-        format!("{:.1} MB", b / MB)
-    } else if b >= KB {
-        format!("{:.1} KB", b / KB)
-    } else {
-        format!("{} B", bytes)
+    fn right(mut self) -> Self {
+        self.right = true;
+        self
     }
 }
 
-fn fmt_cpu(cpu: Option<f32>) -> String {
-    cpu.map(|c| format!("{:.2}", c))
-        .unwrap_or_else(|| "-".into())
-}
-
-fn fmt_pid(pid: Option<u32>) -> String {
-    pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into())
-}
-
-pub fn print_process_table(processes: &[PmProcessStatusInfo]) {
-    let rows: Vec<ProcessRow> = processes
-        .iter()
-        .map(|p| ProcessRow {
-            id: p.id,
-            name: p.name.clone(),
-            pid: fmt_pid(p.pid),
-            status: match p.status {
-                ProcessStatus::Running => "RUNNING".into(),
-                ProcessStatus::Stopped => "STOPPED".into(),
-                ProcessStatus::Exited => match p.exit_code {
-                    Some(code) => format!("EXITED ({})", code),
-                    None => "EXITED".into(),
-                },
-                ProcessStatus::Restarting => match p.last_exit {
-                    Some(code) => format!("RESTARTING ({})", code),
-                    None => "RESTARTING".into(),
-                },
-                ProcessStatus::Errored => match p.exit_code {
-                    Some(code) => format!("ERRORED ({})", code),
-                    None => "ERRORED".into(),
-                },
+pub fn status_symbol(p: &PmProcessStatusInfo) -> (&'static str, String, Color) {
+    match p.status {
+        ProcessStatus::Running => ("●", "running".into(), Color::Green),
+        ProcessStatus::Stopped => ("○", "stopped".into(), Color::DarkGrey),
+        ProcessStatus::Exited => (
+            "◌",
+            match p.exit_code {
+                Some(c) => format!("exited ({c})"),
+                None => "exited".into(),
             },
-            restarts: p.restarts,
-            cpu: fmt_cpu(p.cpu),
-            mem: fmt_mem(p.mem),
-            user: p.user.clone().unwrap_or_else(|| "-".into()),
-            uptime: fmt_uptime(p.uptime),
-        })
-        .collect();
-
-    let mut table = Table::new(rows);
-
-    if supports_rounded() {
-        table.with(Style::modern_rounded());
-    } else {
-        table.with(Style::modern());
+            if p.exit_code == Some(0) {
+                Color::DarkGrey
+            } else {
+                Color::Red
+            },
+        ),
+        ProcessStatus::Restarting => (
+            "↻",
+            match p.last_exit {
+                Some(c) => format!("restarting ({c})"),
+                None => "restarting".into(),
+            },
+            Color::Magenta,
+        ),
+        ProcessStatus::Errored => (
+            "✖",
+            match p.exit_code.or(p.last_exit) {
+                Some(c) => format!("errored ({c})"),
+                None => "errored".into(),
+            },
+            Color::Red,
+        ),
     }
+}
 
-    table
-        .with(Modify::new(Columns::new(0..=0)).with(Alignment::right()))
-        .with(Modify::new(Columns::new(2..=2)).with(Alignment::right()))
-        .with(Modify::new(Columns::new(4..=6)).with(Alignment::right()));
+pub fn status_word(s: &ProcessStatus) -> &'static str {
+    match s {
+        ProcessStatus::Running => "running",
+        ProcessStatus::Stopped => "stopped",
+        ProcessStatus::Exited => "exited",
+        ProcessStatus::Restarting => "restarting",
+        ProcessStatus::Errored => "errored",
+    }
+}
 
-    for (i, proc) in processes.iter().enumerate() {
-        let row = i + 1;
-        let col = 3;
+/// One process for `pm3 list --json`.
+pub fn json_row(p: &PmProcessStatusInfo) -> serde_json::Value {
+    serde_json::json!({
+        "id": p.id,
+        "name": p.name,
+        "status": status_word(&p.status),
+        "pid": p.pid,
+        "uptime_secs": p.uptime,
+        "cpu_percent": p.cpu,
+        "mem_bytes": p.mem,
+        "user": p.user,
+        "exit_code": p.exit_code,
+        "restarts": p.restarts,
+        "last_exit": p.last_exit,
+    })
+}
 
-        let color = match proc.status {
-            ProcessStatus::Running => Color::FG_GREEN,
-            ProcessStatus::Stopped => Color::FG_YELLOW,
-            ProcessStatus::Exited | ProcessStatus::Errored => Color::FG_RED,
-            ProcessStatus::Restarting => Color::FG_MAGENTA,
-        };
-
-        table.with(
-            Modify::new(Cell::new(row, col))
-                .with(color)
-                .with(Alignment::center()),
+pub fn render(processes: &[PmProcessStatusInfo], width: usize) -> String {
+    if processes.is_empty() {
+        return format!(
+            "{}\n{} start one: pm3 start app.js   ·   bring back saved ones: pm3 revive\n",
+            ui::dim("no processes"),
+            ui::paint("hint:", Color::Cyan)
         );
     }
+    let wide = width >= 96;
+    let max_mem = processes.iter().filter_map(|p| p.mem).max().unwrap_or(0) as f64;
 
-    table.with(
-        Modify::new(Rows::first())
-            .with(Color::FG_CYAN)
-            .with(Alignment::center()),
-    );
+    let mut header = vec!["ID", "NAME", "STATUS", "↺", "CPU", "MEM", "UPTIME"];
+    if wide {
+        header.extend(["PID", "USER"]);
+    }
+    let mut rows: Vec<Vec<Cell>> = Vec::with_capacity(processes.len());
+    for p in processes {
+        let (sym, word, color) = status_symbol(p);
+        let live = p.status == ProcessStatus::Running;
+        let cpu = match (live, p.cpu) {
+            (true, Some(c)) => {
+                let c = c as f64;
+                Cell::new(format!("{} {:>5.1}%", ui::spark(c, 100.0), c))
+                    .color(ui::load_color(c, 50.0, 85.0))
+            }
+            _ => Cell::new("-").color(Color::DarkGrey),
+        };
+        let mem = match (live, p.mem) {
+            (true, Some(m)) => Cell::new(format!(
+                "{} {:>8}",
+                ui::spark(m as f64, max_mem),
+                ui::fmt_bytes(m)
+            ))
+            .color(ui::load_color(
+                m as f64,
+                512.0 * 1048576.0,
+                2048.0 * 1048576.0,
+            )),
+            _ => Cell::new("-").color(Color::DarkGrey),
+        };
+        let restarts = Cell::new(p.restarts.to_string()).right();
+        let restarts = if p.restarts > 0 {
+            restarts.color(Color::Yellow)
+        } else {
+            restarts.color(Color::DarkGrey)
+        };
+        let mut row = vec![
+            Cell::new(p.id.to_string()).right().color(Color::DarkGrey),
+            Cell::new(&p.name),
+            Cell::new(format!("{sym} {word}")).color(color),
+            restarts,
+            cpu,
+            mem,
+            Cell::new(
+                p.uptime
+                    .filter(|_| live)
+                    .map(ui::fmt_duration)
+                    .unwrap_or_else(|| "-".into()),
+            ),
+        ];
+        if wide {
+            row.push(Cell::new(p.pid.map(|x| x.to_string()).unwrap_or_else(|| "-".into())).right());
+            row.push(Cell::new(p.user.clone().unwrap_or_else(|| "-".into())));
+        }
+        rows.push(row);
+    }
 
-    println!("Process status:");
-    println!("{table}");
+    // Column widths; long names are cut so the row fits.
+    let mut widths: Vec<usize> = header.iter().map(|h| h.width()).collect();
+    for row in &rows {
+        for (i, c) in row.iter().enumerate() {
+            widths[i] = widths[i].max(c.text.width());
+        }
+    }
+    let total: usize = widths.iter().sum::<usize>() + 2 * widths.len() + 1;
+    if total > width {
+        let over = total - width;
+        widths[1] = widths[1].saturating_sub(over).max(8);
+    }
+
+    let mut out = String::new();
+    let head: Vec<String> = header
+        .iter()
+        .enumerate()
+        .map(|(i, h)| {
+            let cell = if i == 0 || i == 3 {
+                format!("{h:>w$}", w = widths[i])
+            } else {
+                ui::fit(h, widths[i])
+            };
+            ui::paint(cell, Color::Cyan)
+        })
+        .collect();
+    out.push(' ');
+    out.push_str(head.join("  ").trim_end());
+    out.push('\n');
+    for row in &rows {
+        let cells: Vec<String> = row
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let text = if c.right {
+                    let pad = widths[i].saturating_sub(c.text.width());
+                    format!("{}{}", " ".repeat(pad), c.text)
+                } else {
+                    ui::fit(&c.text, widths[i])
+                };
+                let text = if i == 1 { ui::bold(text) } else { text };
+                match c.color {
+                    Some(color) => ui::paint(text, color),
+                    None => text,
+                }
+            })
+            .collect();
+        out.push(' ');
+        out.push_str(cells.join("  ").trim_end());
+        out.push('\n');
+    }
+
+    // Footer: counts per status and the totals of running processes.
+    let line_width = (widths.iter().sum::<usize>() + 2 * widths.len()).min(width);
+    out.push_str(&ui::dim("─".repeat(line_width)));
+    out.push('\n');
+    let mut counts: Vec<String> = Vec::new();
+    for (status, color) in [
+        (ProcessStatus::Running, Color::Green),
+        (ProcessStatus::Restarting, Color::Magenta),
+        (ProcessStatus::Errored, Color::Red),
+        (ProcessStatus::Exited, Color::Red),
+        (ProcessStatus::Stopped, Color::DarkGrey),
+    ] {
+        let n = processes.iter().filter(|p| p.status == status).count();
+        if n > 0 {
+            counts.push(ui::paint(format!("{n} {}", status_word(&status)), color));
+        }
+    }
+    let running = processes
+        .iter()
+        .filter(|p| p.status == ProcessStatus::Running);
+    let cpu: f64 = running.clone().filter_map(|p| p.cpu).map(f64::from).sum();
+    let mem: u64 = running.filter_map(|p| p.mem).sum();
+    out.push_str(&format!(
+        " {}   {} {:.1}%   {} {}\n",
+        counts.join(&ui::dim(" · ")),
+        ui::dim("CPU"),
+        cpu,
+        ui::dim("MEM"),
+        ui::fmt_bytes(mem)
+    ));
+    out
 }
 
-fn supports_rounded() -> bool {
-    let term = std::env::var("TERM").unwrap_or_default().to_lowercase();
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    std::env::var("WT_SESSION").is_ok()
-        || term.contains("256color")
-        || term.contains("tmux")
-        || term.contains("screen")
+    fn p(id: u64, name: &str, status: ProcessStatus) -> PmProcessStatusInfo {
+        PmProcessStatusInfo {
+            id,
+            name: name.into(),
+            status,
+            pid: Some(4000 + id as u32),
+            uptime: Some(125),
+            cpu: Some(3.1),
+            mem: Some(84 * 1024 * 1024),
+            user: Some("app".into()),
+            exit_code: None,
+            restarts: 0,
+            last_exit: None,
+        }
+    }
+
+    #[test]
+    fn table_has_statuses_footer_and_narrow_mode() {
+        let mut crashed = p(2, "worker", ProcessStatus::Errored);
+        crashed.exit_code = Some(1);
+        crashed.restarts = 15;
+        let list = [
+            p(1, "api", ProcessStatus::Running),
+            crashed,
+            p(3, "cron", ProcessStatus::Stopped),
+        ];
+        let wide = render(&list, 120);
+        assert!(wide.contains("● running"), "{wide}");
+        assert!(wide.contains("✖ errored (1)"), "{wide}");
+        assert!(wide.contains("3.1%") && wide.contains("84.0 MB"), "{wide}");
+        assert!(wide.contains("PID") && wide.contains("4001"), "{wide}");
+        assert!(wide.contains("1 running · 1 errored · 1 stopped"), "{wide}");
+        assert!(
+            wide.contains("CPU 3.1%") && wide.contains("MEM 84.0 MB"),
+            "{wide}"
+        );
+        let narrow = render(&list, 70);
+        assert!(
+            !narrow.contains("PID") && !narrow.contains("USER"),
+            "{narrow}"
+        );
+        assert!(render(&[], 80).contains("pm3 revive"));
+    }
 }
