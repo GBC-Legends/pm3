@@ -13,10 +13,16 @@ A process gets exactly the variables in its own file, `~/.pm3/processes/NAME/.en
 Pass `--env KEY=VALUE` (or `-e`) to `pm3 start`. It can be repeated:
 
 ```sh
-pm3 start server.js --name api --env PORT=3000 --env NODE_ENV=production
+pm3 start --name api --env PORT=3000 --env NODE_ENV=production server.js
 ```
 
-The values are written to the process's `.env` file.
+To take many variables from a file you already have, use `--env-file`. It reads `KEY=value` lines in the [format below](#format); `--env` values win over it:
+
+```sh
+pm3 start --name api --env-file .env.production -e PORT=3001 server.js
+```
+
+The values are written to the process's `.env` file. A malformed line in the `--env-file` is an error that names the file and the problem, and nothing is started.
 
 ## How the file is created
 
@@ -25,9 +31,10 @@ The values are written to the process's `.env` file.
 1. a small base taken from the daemon's environment: `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LANGUAGE`, `LC_ALL`, `TZ` and `TMPDIR`, when they are set;
 2. the app defaults from [`~/.pm3/pm3.env`](/docs/configuration/pm3-env/#app-defaults);
 3. `PYTHONUNBUFFERED=1`, so Python output reaches the logs without delay;
-4. the `--env` values.
+4. the variables of `--env-file`;
+5. the `--env` values.
 
-If the file already exists, it is kept, and the `--env` values are set in it.
+If the file already exists, it is kept, and the `--env-file` and `--env` values are set in it.
 
 ## Changing variables
 

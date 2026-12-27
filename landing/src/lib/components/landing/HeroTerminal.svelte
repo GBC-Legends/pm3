@@ -4,18 +4,18 @@
 	// A short session replayed in the hero. Commands are real pm3 commands; the
 	// table follows the CLI's own `pm3 list` columns.
 	const steps: { cmd: string; list?: boolean }[] = [
-		{ cmd: 'pm3 start ./server.js --name api' },
-		{ cmd: 'pm3 start ./bin/worker --name worker' },
-		{ cmd: 'pm3 start ./bin/sync --name cron-sync' },
+		{ cmd: 'pm3 start --name api ./server.js' },
+		{ cmd: 'pm3 start --name worker ./bin/worker' },
+		{ cmd: 'pm3 start --name cron-sync ./bin/sync' },
 		{ cmd: 'pm3 stop cron-sync' },
 		{ cmd: 'pm3 list', list: true },
 		{ cmd: 'pm3 save' }
 	];
 
 	const rows = [
-		{ id: 1, name: 'api', pid: '41822', status: 'RUNNING', cpu: '0.70', mem: '38.4 MB', user: 'deploy', uptime: '3 days' },
-		{ id: 2, name: 'worker', pid: '41830', status: 'RUNNING', cpu: '2.15', mem: '61.2 MB', user: 'deploy', uptime: '3 days' },
-		{ id: 3, name: 'cron-sync', pid: '-', status: 'STOPPED', cpu: '-', mem: '-', user: '-', uptime: '-' }
+		{ id: 1, name: 'api', status: '● running', running: true, restarts: 0, cpu: '▁  0.7%', mem: '▅  38.4 MB', uptime: '3d 2h', pid: '41822', user: 'deploy' },
+		{ id: 2, name: 'worker', status: '● running', running: true, restarts: 0, cpu: '▂  2.2%', mem: '█  61.2 MB', uptime: '3d 2h', pid: '41830', user: 'deploy' },
+		{ id: 3, name: 'cron-sync', status: '○ stopped', running: false, restarts: 0, cpu: '-', mem: '-', uptime: '-', pid: '-', user: '-' }
 	];
 
 	// Server-rendered and no-JS state: the whole session, already played.
@@ -95,29 +95,31 @@
 						></span>{/if}
 				</p>
 				{#if s.list && i < step}
-					<table class="my-2 border border-ink-600 text-left whitespace-nowrap text-ink-100">
+					<table class="my-2 text-left whitespace-nowrap text-ink-100">
 						<thead>
-							<tr class="border-b border-ink-600 text-ink-300">
-								{#each ['ID', 'NAME', 'PID', 'STATUS', 'CPU%', 'MEM', 'USER', 'UPTIME'] as column (column)}
-									<th class="px-2 py-1 font-normal">{column}</th>
+							<tr class="text-cyan-300">
+								{#each ['ID', 'NAME', 'STATUS', '↺', 'CPU', 'MEM', 'UPTIME', 'PID', 'USER'] as column (column)}
+									<th class="py-0.5 pr-4 font-normal">{column}</th>
 								{/each}
 							</tr>
 						</thead>
 						<tbody>
 							{#each rows as row (row.id)}
-								<tr class="border-b border-ink-700 last:border-0">
-									<td class="px-2 py-1 text-right">{row.id}</td>
-									<td class="px-2 py-1 text-white">{row.name}</td>
-									<td class="px-2 py-1 text-right">{row.pid}</td>
-									<td class="px-2 py-1 {row.status === 'RUNNING' ? 'text-accent-400' : 'text-amber-300'}">{row.status}</td>
-									<td class="px-2 py-1">{row.cpu}</td>
-									<td class="px-2 py-1">{row.mem}</td>
-									<td class="px-2 py-1">{row.user}</td>
-									<td class="px-2 py-1">{row.uptime}</td>
+								<tr>
+									<td class="py-0.5 pr-4 text-right">{row.id}</td>
+									<td class="py-0.5 pr-4 text-white">{row.name}</td>
+									<td class="py-0.5 pr-4 {row.running ? 'text-accent-400' : 'text-ink-300'}">{row.status}</td>
+									<td class="py-0.5 pr-4 text-right">{row.restarts}</td>
+									<td class="py-0.5 pr-4">{row.cpu}</td>
+									<td class="py-0.5 pr-4">{row.mem}</td>
+									<td class="py-0.5 pr-4">{row.uptime}</td>
+									<td class="py-0.5 pr-4 text-right">{row.pid}</td>
+									<td class="py-0.5 pr-4">{row.user}</td>
 								</tr>
 							{/each}
 						</tbody>
 					</table>
+					<p class="mb-2 text-ink-300">2 running · 1 stopped&nbsp;&nbsp;&nbsp;CPU 2.9%&nbsp;&nbsp;&nbsp;MEM 99.6 MB</p>
 				{/if}
 			{/if}
 		{/each}

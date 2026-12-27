@@ -1,7 +1,7 @@
 ---
 title: Updating
 description: Update PM3 to the latest or a specific release.
-order: 3
+order: 4
 ---
 
 # Updating
@@ -42,3 +42,11 @@ Check that your daemon came back up:
 systemctl status pm3-ubuntu
 pm3 list
 ```
+
+## Updating from 0.3 to 0.4
+
+Saved process files keep working. Files written by 0.3 have no `format=` on the `process` line and may leave out `args` and `max-log-size-mb`; the daemon loads them with the old defaults for those two and rewrites them as `format=2` files, in which every setting is required. Run `pm3 check` to see the state of each file. See [Save and revive](/docs/process-management/save-and-revive/#older-saved-files).
+
+`pm3 start` keeps accepting its options before or after the program. Flags it does not know go to the program, and everything after `--` goes to the program unchanged — the way to pass the program a flag pm3 also has: `pm3 start app.js --name api -- --name x`.
+
+The CLI and the daemon must be the same version. The installer updates both; until the daemon has restarted, an older daemon is reported with a hint to restart it.

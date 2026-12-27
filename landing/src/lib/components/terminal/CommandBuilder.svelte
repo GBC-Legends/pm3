@@ -12,32 +12,30 @@
 
 	type Part = { text: string; tone: string; note: string };
 
+	// pm3 CMD [options] [program or targets] [program arguments]. pm3 also accepts its
+	// options after the program; putting them first just keeps the line easy to read.
 	const parts: Part[] = $derived.by(() => {
 		const out: Part[] = [
 			{ text: 'pm3', tone: 'text-brand-300', note: 'the CLI' },
 			{ text: spec.name, tone: 'text-cyan-300', note: spec.summary }
 		];
-		let programArgs: string[] = [];
-		for (const arg of spec.args) {
-			const raw = (values[`${spec.name}:${arg.name}`] ?? '').trim();
-			if (!raw) continue;
-			if (arg.kind === 'args') {
-				programArgs = splitWords(raw);
-				continue;
-			}
-			for (const w of arg.kind === 'targets' ? splitWords(raw) : [raw]) {
-				out.push({ text: shellQuote(w), tone: arg.kind === 'program' ? 'text-ink-50' : 'text-accent-300', note: arg.help });
-			}
-		}
 		for (const opt of spec.options) {
 			const raw = (values[`${spec.name}:${opt.flag}`] ?? '').trim();
 			if (!raw) continue;
 			out.push({ text: opt.flag, tone: 'text-amber-300', note: opt.help });
-			out.push({ text: shellQuote(raw), tone: 'text-accent-300', note: `value for ${opt.flag}` });
+			if (opt.kind !== 'flag') out.push({ text: shellQuote(raw), tone: 'text-accent-300', note: `value for ${opt.flag}` });
 		}
-		if (programArgs.length) {
-			out.push({ text: '--', tone: 'text-ink-200', note: 'ends pm3 options' });
-			for (const w of programArgs) out.push({ text: shellQuote(w), tone: 'text-ink-50', note: 'passed to your program' });
+		for (const arg of spec.args) {
+			const raw = (values[`${spec.name}:${arg.name}`] ?? '').trim();
+			if (!raw) continue;
+			const many = arg.kind === 'targets' || arg.kind === 'words' || arg.kind === 'args';
+			for (const w of many ? splitWords(raw) : [raw]) {
+				out.push({
+					text: shellQuote(w),
+					tone: arg.kind === 'program' || arg.kind === 'args' ? 'text-ink-50' : 'text-accent-300',
+					note: arg.kind === 'args' ? 'passed to your program' : arg.help
+				});
+			}
 		}
 		return out;
 	});
@@ -115,21 +113,36 @@
 					</label>
 				{/each}
 				{#each spec.options as opt (opt.flag)}
-					<label class="block">
-						<span class="flex items-baseline justify-between gap-2 font-mono text-xs text-amber-300">
-							{opt.flag}{opt.short ? `, ${opt.short}` : ''}
-							<span class="text-[10px] text-ink-300">{opt.value}</span>
-						</span>
-						<input
-							class="field mt-1"
-							placeholder={opt.placeholder}
-							inputmode={opt.kind === 'number' ? 'numeric' : 'text'}
-							bind:value={values[`${spec.name}:${opt.flag}`]}
-							spellcheck="false"
-							autocomplete="off"
-						/>
-						<span class="mt-1 block text-xs text-ink-300">{opt.help}</span>
-					</label>
+					{#if opt.kind === 'flag'}
+						<label class="flex items-start gap-2.5 self-start pt-1">
+							<input
+								type="checkbox"
+								class="mt-0.5 accent-brand-400"
+								checked={values[`${spec.name}:${opt.flag}`] === 'true'}
+								onchange={(e) => (values[`${spec.name}:${opt.flag}`] = e.currentTarget.checked ? 'true' : '')}
+							/>
+							<span>
+								<span class="block font-mono text-xs text-amber-300">{opt.flag}{opt.short ? `, ${opt.short}` : ''}</span>
+								<span class="mt-1 block text-xs text-ink-300">{opt.help}</span>
+							</span>
+						</label>
+					{:else}
+						<label class="block">
+							<span class="flex items-baseline justify-between gap-2 font-mono text-xs text-amber-300">
+								{opt.flag}{opt.short ? `, ${opt.short}` : ''}
+								<span class="text-[10px] text-ink-300">{opt.value}</span>
+							</span>
+							<input
+								class="field mt-1"
+								placeholder={opt.placeholder}
+								inputmode={opt.kind === 'number' ? 'numeric' : 'text'}
+								bind:value={values[`${spec.name}:${opt.flag}`]}
+								spellcheck="false"
+								autocomplete="off"
+							/>
+							<span class="mt-1 block text-xs text-ink-300">{opt.help}</span>
+						</label>
+					{/if}
 				{/each}
 			</div>
 		{/if}

@@ -75,6 +75,16 @@ Earlier versions ran PM3 as a per-user systemd *user* unit (`/etc/systemd/user/p
 
 The old `/usr/bin/pm3/pm3` path keeps working and forwards to the new CLI.
 
+## Shell completions
+
+To complete `pm3` commands and options with `Tab`, install the completion script for your shell, for example for bash:
+
+```sh
+pm3 completions bash | sudo tee /etc/bash_completion.d/pm3 > /dev/null
+```
+
+zsh, fish, PowerShell and elvish are covered in the [CLI reference](/docs/reference/cli/#shell-completions).
+
 ## Next steps
 
-Continue with the [Quick start](/docs/getting-started/quick-start/).
+Continue with the [Quick start](/docs/getting-started/quick-start/). If your apps run under PM2 today, see [Migrating from PM2](/docs/getting-started/migrating-from-pm2/).

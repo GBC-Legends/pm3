@@ -117,15 +117,63 @@ export const ROADMAP: RoadmapItem[] = [
 		tags: ['reliability', 'logs', '0.3.0']
 	},
 	{
-		status: 'planned',
-		title: 'pm3.toml ecosystem file',
-		body: 'Describe command, arguments, working directory, environment and log limits in one file and start everything with one command.',
-		tags: ['config']
+		status: 'shipped',
+		title: 'Errors that explain themselves',
+		body: 'Every failure is a block: what happened, the details pm3 checked (address, searched PATH, file and line, exit code and last stderr lines) and a hint with the command to run next.',
+		tags: ['cli', '0.4.0']
 	},
 	{
-		status: 'planned',
-		title: 'JSON output',
-		body: 'A --json flag for pm3 list and friends, so scripts and monitoring tools read state without parsing tables.',
-		tags: ['cli', 'automation']
+		status: 'shipped',
+		title: 'One result line per process',
+		body: 'start, stop, restart, delete, flush and revive report each target on its own line with the time it took, suggest a name for a typo and exit 1 if any target failed. delete all asks first.',
+		tags: ['cli', '0.4.0']
+	},
+	{
+		status: 'shipped',
+		title: 'A new pm3 list',
+		body: 'Status symbols with exit codes, CPU and memory bars, and a footer with totals. PID and USER give way on narrow terminals.',
+		tags: ['cli', '0.4.0']
+	},
+	{
+		status: 'shipped',
+		title: 'pm3 start catches early crashes',
+		body: 'Options work before or after the program, like PM2; unknown flags and everything after -- go to the program. New --env-file, --no-autorestart, --kill-timeout and --no-wait. The first second is watched, and a program that exits at once is reported with its exit code and stderr.',
+		tags: ['cli', '0.4.0']
+	},
+	{
+		status: 'shipped',
+		title: 'pm3 logs flags',
+		body: 'A coloured name │ prefix per process, stderr marked in red, and --timestamp, --err, --out, --nostream and --raw. Recent output is flushed before the tail is read.',
+		tags: ['logs', '0.4.0']
+	},
+	{
+		status: 'shipped',
+		title: '--json, --no-color and --timeout',
+		body: 'Machine-readable output for list, describe, metrics, check and the batch commands, errors included. Colours follow NO_COLOR and the terminal.',
+		tags: ['cli', 'automation', '0.4.0']
+	},
+	{
+		status: 'shipped',
+		title: 'Shell completions',
+		body: 'pm3 completions prints a script for bash, zsh, fish, PowerShell or elvish.',
+		tags: ['cli', '0.4.0']
+	},
+	{
+		status: 'shipped',
+		title: 'Strict KDL files and pm3 check',
+		body: 'Every setting is required, so a file that lost a line is an error with its line number, never a different process. Files are written atomically, revive is all or nothing, and pm3 check validates them without the daemon.',
+		tags: ['config', 'reliability', '0.4.0']
+	},
+	{
+		status: 'shipped',
+		title: 'pm3 import from PM2',
+		body: 'Moves PM2 apps one at a time: stop in PM2, start under pm3 with the same command, directory and environment, check, and roll back to PM2 if the app does not stay up.',
+		tags: ['migration', '0.4.0']
+	},
+	{
+		status: 'shipped',
+		title: 'pm3 monit: help, filter, sort',
+		body: 'A help screen, a log filter, sorting by CPU, memory or name, a stdout/stderr switch, and confirmations before stop, restart and delete.',
+		tags: ['monitor', '0.4.0']
 	}
 ];

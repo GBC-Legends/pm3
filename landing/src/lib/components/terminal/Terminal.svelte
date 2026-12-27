@@ -27,7 +27,7 @@
 	import { Pm3Sim, type Line, type Token } from '#lib/terminal/engine.ts';
 
 	let {
-		suggestions = ['pm3 list', 'pm3 start app.py --name ml', 'pm3 logs api --lines 5', 'pm3 help start'],
+		suggestions = ['pm3 list', 'pm3 start --name ml app.py', 'pm3 logs api -n 5', 'pm3 help start'],
 		height = 'h-[26rem]',
 		showExplain = true,
 		autofocus = false
@@ -153,7 +153,7 @@
 					</p>
 				{/if}
 				{#each entry.out as l, j (j)}
-					<p class={/^[╭│├╰]/.test(l[0]?.text ?? '') ? 'leading-[1.25] whitespace-pre' : 'break-words whitespace-pre-wrap'}>{#each l as seg, k (k)}<span class={seg.tone ? TONE_CLASS[seg.tone] : 'text-ink-100'}
+					<p class={l[0]?.pre ? 'whitespace-pre' : 'break-words whitespace-pre-wrap'}>{#each l as seg, k (k)}<span class={seg.tone ? TONE_CLASS[seg.tone] : 'text-ink-100'}
 								>{seg.text}</span
 							>{/each}{#if l.length === 0}&nbsp;{/if}</p>
 				{/each}

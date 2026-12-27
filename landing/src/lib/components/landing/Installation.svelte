@@ -11,7 +11,7 @@
 		{
 			title: 'Start your app',
 			text: 'Start any executable or script. PM3 picks an interpreter for common script types and names the process after the file.',
-			code: 'pm3 start /srv/api/server.js --name api'
+			code: 'pm3 start --name api /srv/api/server.js'
 		},
 		{
 			title: 'Save it',

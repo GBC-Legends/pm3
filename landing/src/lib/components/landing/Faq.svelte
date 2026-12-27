@@ -5,7 +5,11 @@
 	const faqs = [
 		{
 			q: 'Is PM3 a drop-in replacement for PM2?',
-			a: 'The everyday verbs are the same — start, stop, restart, delete, list, logs, save, monit — so muscle memory carries over. It is not a clone: there is no cluster mode, no watch mode and no ecosystem file yet. Check the comparison table above before you migrate.'
+			a: 'The everyday verbs are the same — start, stop, restart, delete, list, logs, save, monit — so muscle memory carries over. It is not a clone: there is no cluster mode and no watch mode, and instead of an ecosystem file PM3 keeps one strict KDL file per process in ~/.pm3/configs, written by pm3 save and checked by pm3 check. pm3 start reads its own options before or after the program, like pm2 start, and passes other flags to the program. Check the comparison table above before you migrate.'
+		},
+		{
+			q: 'Can I switch from PM2?',
+			a: 'Yes, with pm3 import. It reads your PM2 apps (pm2 jlist, or ~/.pm2/dump.pm2), shows a plan, then moves them one at a time: stop in PM2, start under PM3 with the same command, directory and environment, and check that it stays up. An app that does not is started in PM2 again. pm3 import --dry-run changes nothing. See the migration guide in the docs.'
 		},
 		{
 			q: 'Does it only run Node.js apps?',

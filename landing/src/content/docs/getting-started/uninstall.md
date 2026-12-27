@@ -1,7 +1,7 @@
 ---
 title: Uninstall
 description: Remove a user's PM3 service, and optionally PM3 itself.
-order: 4
+order: 5
 ---
 
 # Uninstall
