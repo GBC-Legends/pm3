@@ -21,9 +21,9 @@ use unicode_width::UnicodeWidthChar;
 use std::{
     io::{BufRead, ErrorKind, Result, stdout},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, Sender},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     thread::{self},
     time::{Duration, Instant},
@@ -51,9 +51,6 @@ const NAME_COLORS: [Color; 6] = [
     Color::Rgb(244, 114, 182),
     Color::Rgb(96, 165, 250),
 ];
-
-/// Chart points: (sample index, value).
-type Series = Vec<(f64, f64)>;
 
 const MAX_LOG_ENTRIES: usize = 1000;
 const LOG_BACKLOG_LINES: u64 = 200;
@@ -92,6 +89,127 @@ impl LogEntry {
             stderr: false,
             notice: true,
             text: text.into(),
+        }
+    }
+}
+
+/// What the background poller hands to the UI thread. All daemon requests run
+/// off the UI thread, so a slow or stopped daemon never freezes the screen.
+enum Update {
+    Status(std::result::Result<Vec<ProcessInfo>, String>),
+    /// New samples of process `id`; `reset` replaces the chart's history.
+    Metrics {
+        id: u64,
+        reset: bool,
+        points: Vec<MetricPoint>,
+    },
+    /// Result of a stop/restart started from the keyboard.
+    Action {
+        text: String,
+        ok: bool,
+    },
+}
+
+/// (unix seconds, CPU %, memory MiB)
+type MetricPoint = (u64, f64, f64);
+
+/// The process whose metrics the poller fetches, and a counter that changes
+/// with every selection so the poller knows to fetch the full history again.
+type Selection = Arc<Mutex<(Option<u64>, u64)>>;
+
+struct Poller {
+    selection: Selection,
+    wake: Sender<()>,
+    tx: Sender<Update>,
+    updates: Receiver<Update>,
+}
+
+impl Poller {
+    fn spawn() -> Self {
+        let selection: Selection = Arc::new(Mutex::new((None, 0)));
+        let (wake, wake_rx) = mpsc::channel();
+        let (tx, updates) = mpsc::channel();
+        let (sel, out) = (Arc::clone(&selection), tx.clone());
+        thread::spawn(move || poll_loop(sel, wake_rx, out));
+        Self {
+            selection,
+            wake,
+            tx,
+            updates,
+        }
+    }
+
+    fn select(&self, id: Option<u64>) {
+        if let Ok(mut sel) = self.selection.lock()
+            && sel.0 != id
+        {
+            *sel = (id, sel.1.wrapping_add(1));
+        }
+        let _ = self.wake.send(());
+    }
+
+    /// Runs a command that may wait for kill timeouts in its own thread.
+    fn run_action(&self, cmd: Command) {
+        let (tx, wake) = (self.tx.clone(), self.wake.clone());
+        thread::spawn(move || {
+            let (text, ok) = match send_command(cmd) {
+                Ok(reply) => {
+                    let first = reply.lines().next().unwrap_or("").trim();
+                    let ok = !first.starts_with("ERR");
+                    let text = first
+                        .trim_start_matches("OK ")
+                        .trim_start_matches("ERR ")
+                        .to_string();
+                    (text, ok)
+                }
+                Err(e) => (e.to_string(), false),
+            };
+            let _ = tx.send(Update::Action { text, ok });
+            let _ = wake.send(());
+        });
+    }
+}
+
+/// Once a second (or when woken): the process list, then only the metric
+/// samples newer than the last one received. Ends when the UI goes away.
+fn poll_loop(selection: Selection, wake: Receiver<()>, tx: Sender<Update>) {
+    // (process, selection counter) the history was last fetched for.
+    let mut fetched_for: Option<(u64, u64)> = None;
+    let mut last_ts = 0u64;
+    loop {
+        let status = fetch_status_snapshot().map_err(|e| e.to_string());
+        let (selected, generation) = selection.lock().map(|s| *s).unwrap_or((None, 0));
+        let running = selected.filter(|id| {
+            status.as_ref().is_ok_and(|ps| {
+                ps.iter()
+                    .any(|p| p.id == *id && p.status == ProcessStatus::Running)
+            })
+        });
+        if tx.send(Update::Status(status)).is_err() {
+            return;
+        }
+
+        match running {
+            Some(id) => {
+                let reset = fetched_for != Some((id, generation));
+                let since = if reset { current_since() } else { last_ts + 1 };
+                if let Ok(points) = fetch_metric_points(id, since) {
+                    last_ts = points.last().map_or(since.saturating_sub(1), |p| p.0);
+                    fetched_for = Some((id, generation));
+                    if (reset || !points.is_empty())
+                        && tx.send(Update::Metrics { id, reset, points }).is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+            None => fetched_for = None,
+        }
+
+        match wake.recv_timeout(Duration::from_secs(1)) {
+            Ok(()) => while wake.try_recv().is_ok() {},
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
         }
     }
 }
@@ -259,7 +377,8 @@ impl App {
         self.log_rx = Some(rx);
     }
 
-    fn drain_logs(&mut self) {
+    /// Returns whether any line arrived.
+    fn drain_logs(&mut self) -> bool {
         let mut pending = Vec::new();
 
         if let Some(rx) = &self.log_rx {
@@ -268,9 +387,11 @@ impl App {
             }
         }
 
+        let any = !pending.is_empty();
         for entry in pending {
             self.push_log(entry);
         }
+        any
     }
 
     fn push_sample(&mut self, cpu: f64, mem: f64) {
@@ -286,15 +407,16 @@ impl App {
         }
     }
 
-    fn refresh_status(&mut self) {
+    /// Takes a new process list. Returns whether the selected process changed.
+    fn apply_status(&mut self, result: std::result::Result<Vec<ProcessInfo>, String>) -> bool {
         let prev_selected_id = self.selected_process_id();
 
-        let mut next = match fetch_status_snapshot() {
+        let mut next = match result {
             Ok(next) => next,
             Err(e) => {
                 self.connected = false;
-                self.status_error = Some(e.to_string());
-                return;
+                self.status_error = Some(e);
+                return false;
             }
         };
 
@@ -312,12 +434,16 @@ impl App {
 
         self.clamp_selection();
 
-        let Some(p) = self.selected_process() else {
-            return;
-        };
-        let (id, running) = (p.id, matches!(p.status, ProcessStatus::Running));
+        let changed = prev_selected_id != self.selected_process_id();
+        if changed {
+            self.clear_metrics();
+        }
 
-        if !running {
+        // A process that is not running gets flat zero samples.
+        if self
+            .selected_process()
+            .is_some_and(|p| !matches!(p.status, ProcessStatus::Running))
+        {
             if self.cpu_history.is_empty() {
                 self.cpu_history = (0..HISTORY_POINTS).map(|i| (i as f64, 0.0)).collect();
                 self.mem_history = self.cpu_history.clone();
@@ -325,19 +451,30 @@ impl App {
             } else {
                 self.push_sample(0.0, 0.0);
             }
+        }
+        changed
+    }
+
+    fn apply_metrics(&mut self, id: u64, reset: bool, points: Vec<MetricPoint>) {
+        if self.selected_process_id() != Some(id) {
             return;
         }
-
-        let (cpu_hist, mem_hist) = fetch_metrics(id, current_since());
-
-        if self.cpu_history.is_empty() {
-            self.cpu_history = cpu_hist;
-            self.mem_history = mem_hist;
+        if reset || self.cpu_history.is_empty() {
+            self.cpu_history = points
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (i as f64, p.1))
+                .collect();
+            self.mem_history = points
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (i as f64, p.2))
+                .collect();
             self.tick = self.cpu_history.len() as f64;
         } else {
-            let cpu = cpu_hist.last().map(|(_, v)| *v).unwrap_or(0.0);
-            let mem = mem_hist.last().map(|(_, v)| *v).unwrap_or(0.0);
-            self.push_sample(cpu, mem);
+            for (_, cpu, mem) in points {
+                self.push_sample(cpu, mem);
+            }
         }
     }
 }
@@ -369,15 +506,33 @@ pub fn run() -> Result<()> {
 
 fn run_app(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>) -> Result<()> {
     let mut app = App::new();
-    app.refresh_status();
-    app.start_stream_for_current_selection();
+    let poller = Poller::spawn();
 
-    let mut last_refresh = Instant::now();
     let mut last_selection_change = Instant::now();
     let mut pending_restart = false;
+    // Draw only when something changed, plus once a second for the clocks.
+    let mut dirty = true;
+    let mut last_draw = Instant::now();
 
     loop {
-        app.drain_logs();
+        while let Ok(update) = poller.updates.try_recv() {
+            dirty = true;
+            match update {
+                Update::Status(result) => {
+                    if app.apply_status(result) {
+                        poller.select(app.selected_process_id());
+                        if !app.show_all_logs {
+                            app.clear_logs();
+                            app.start_stream_for_current_selection();
+                        }
+                    }
+                }
+                Update::Metrics { id, reset, points } => app.apply_metrics(id, reset, points),
+                Update::Action { text, ok } => app.set_flash(text, ok),
+            }
+        }
+
+        dirty |= app.drain_logs();
 
         if app
             .flash
@@ -385,36 +540,27 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>) -> Result
             .is_some_and(|(_, _, at)| at.elapsed() > Duration::from_secs(4))
         {
             app.flash = None;
+            dirty = true;
         }
 
-        terminal.draw(|f| draw(f, &mut app))?;
-
-        if last_refresh.elapsed() >= Duration::from_secs(1) {
-            let before_id = app.selected_process_id();
-            app.refresh_status();
-            let after_id = app.selected_process_id();
-
-            if before_id != after_id {
-                app.clear_metrics();
-                if !app.show_all_logs {
-                    app.clear_logs();
-                    app.start_stream_for_current_selection();
-                }
-            }
-
-            last_refresh = Instant::now();
+        if dirty || last_draw.elapsed() >= Duration::from_secs(1) {
+            terminal.draw(|f| draw(f, &mut app))?;
+            dirty = false;
+            last_draw = Instant::now();
         }
 
         if pending_restart && last_selection_change.elapsed() >= Duration::from_millis(90) {
             app.clear_logs();
             app.start_stream_for_current_selection();
             pending_restart = false;
+            dirty = true;
         }
 
         if !event::poll(Duration::from_millis(30))? {
             continue;
         }
 
+        dirty = true;
         let Event::Key(key) = event::read()? else {
             continue;
         };
@@ -438,6 +584,7 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>) -> Result
                 };
                 if app.move_selection(delta) {
                     app.clear_metrics();
+                    poller.select(app.selected_process_id());
                     if !app.show_all_logs {
                         last_selection_change = Instant::now();
                         pending_restart = true;
@@ -463,24 +610,13 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>) -> Result
                     continue;
                 };
                 let target = vec![p.id.to_string()];
-                let cmd = if key.code == KeyCode::Char('s') {
-                    Command::Stop { targets: target }
+                let (cmd, verb) = if key.code == KeyCode::Char('s') {
+                    (Command::Stop { targets: target }, "stopping")
                 } else {
-                    Command::Restart { targets: target }
+                    (Command::Restart { targets: target }, "restarting")
                 };
-                match send_command(cmd) {
-                    Ok(reply) => {
-                        let first = reply.lines().next().unwrap_or("").trim();
-                        let ok = !first.starts_with("ERR");
-                        let text = first
-                            .trim_start_matches("OK ")
-                            .trim_start_matches("ERR ")
-                            .to_string();
-                        app.set_flash(text, ok);
-                    }
-                    Err(e) => app.set_flash(e.to_string(), false),
-                }
-                app.refresh_status();
+                app.set_flash(format!("{verb} {}...", p.name), true);
+                poller.run_action(cmd);
             }
             _ => {}
         }
@@ -1287,33 +1423,26 @@ fn fetch_status_snapshot() -> Result<Vec<ProcessInfo>> {
     Ok(processes)
 }
 
-fn fetch_metrics(process_id: u64, since: u64) -> (Series, Series) {
-    match send_command(Command::Metrics {
+fn fetch_metric_points(process_id: u64, since: u64) -> Result<Vec<MetricPoint>> {
+    send_command(Command::Metrics {
         id: process_id,
         since: since as i64,
-    }) {
-        Ok(reply) => parse_metrics(&reply),
-        Err(_) => (Vec::new(), Vec::new()),
-    }
+    })
+    .map(|reply| parse_metrics(&reply))
 }
 
 /// Parses the daemon's `metrics` reply: a count line, then `<ts> <cpu_x10> <mem_kib>`.
-/// Returns (cpu %, memory MiB) series indexed by sample position.
-fn parse_metrics(text: &str) -> (Series, Series) {
-    let mut cpu = Vec::new();
-    let mut mem = Vec::new();
-
-    for line in text.lines().skip(1) {
-        let mut parts = line.split_ascii_whitespace();
-        let (Some(_ts), Some(c), Some(m)) = (parts.next(), parts.next(), parts.next()) else {
-            continue;
-        };
-        let idx = cpu.len() as f64;
-        cpu.push((idx, c.parse::<f64>().unwrap_or(0.0) / 10.0));
-        mem.push((idx, m.parse::<f64>().unwrap_or(0.0) / 1024.0));
-    }
-
-    (cpu, mem)
+fn parse_metrics(text: &str) -> Vec<MetricPoint> {
+    text.lines()
+        .skip(1)
+        .filter_map(|line| {
+            let mut parts = line.split_ascii_whitespace();
+            let ts = parts.next()?.parse::<u64>().ok()?;
+            let cpu = parts.next()?.parse::<f64>().ok()?;
+            let mem = parts.next()?.parse::<f64>().ok()?;
+            Some((ts, cpu / 10.0, mem / 1024.0))
+        })
+        .collect()
 }
 
 fn current_since() -> u64 {
@@ -1321,8 +1450,8 @@ fn current_since() -> u64 {
 
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
         .saturating_sub(HISTORY_POINTS as u64)
 }
 
@@ -1418,8 +1547,6 @@ fn spawn_logs_stream(selected_id: Option<u64>, tx: Sender<LogEntry>) -> LogStrea
                     }
                 },
             }
-
-            thread::sleep(Duration::from_millis(10));
         }
     });
 
@@ -1590,10 +1717,9 @@ mod tests {
 
     #[test]
     fn parses_tcp_metrics_reply() {
-        let (cpu, mem) = parse_metrics("OK 2\n100 125 2048\n101 7 1024\nbad line\n");
-        assert_eq!(cpu, vec![(0.0, 12.5), (1.0, 0.7)]);
-        assert_eq!(mem, vec![(0.0, 2.0), (1.0, 1.0)]);
-        assert_eq!(parse_metrics("OK 0"), (vec![], vec![]));
+        let points = parse_metrics("OK 2\n100 125 2048\n101 7 1024\nbad line\n");
+        assert_eq!(points, vec![(100, 12.5, 2.0), (101, 0.7, 1.0)]);
+        assert!(parse_metrics("OK 0").is_empty());
     }
 
     #[test]

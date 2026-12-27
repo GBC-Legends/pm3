@@ -22,6 +22,25 @@ const PENDING_SUFFIX: &str = ".rotating";
 
 static ARCHIVER: OnceLock<mpsc::UnboundedSender<PathBuf>> = OnceLock::new();
 
+/// An open log file and its size, tracked here so writes need no `stat`.
+#[derive(Debug)]
+pub struct LogFile {
+    pub file: tokio::fs::File,
+    pub size: u64,
+}
+
+impl LogFile {
+    pub async fn open(path: &Path) -> io::Result<Self> {
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .await?;
+        let size = file.metadata().await?.len();
+        Ok(Self { file, size })
+    }
+}
+
 fn stem(path: &Path) -> String {
     path.file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -135,25 +154,14 @@ impl LoggingService {
         max_log_bytes(size)
     }
 
-    async fn open_append(path: &Path) -> io::Result<tokio::fs::File> {
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .await
-    }
-
-    async fn rotate_log_file(
-        path: &Path,
-        file_slot: &mut Option<tokio::fs::File>,
-    ) -> anyhow::Result<()> {
+    async fn rotate_log_file(path: &Path, file_slot: &mut Option<LogFile>) -> anyhow::Result<()> {
         *file_slot = None;
         match fs::rename(path, pending_path(path)).await {
             Ok(()) => queue_archive(path),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
-        *file_slot = Some(Self::open_append(path).await?);
+        *file_slot = Some(LogFile::open(path).await?);
         Ok(())
     }
 
@@ -163,25 +171,23 @@ impl LoggingService {
     pub async fn write_with_rotation(
         idx: u64,
         path: &Path,
-        file_slot: &mut Option<tokio::fs::File>,
+        file_slot: &mut Option<LogFile>,
         data: &[u8],
     ) -> anyhow::Result<()> {
         if data.is_empty() {
             return Ok(());
         }
         if file_slot.is_none() {
-            *file_slot = Some(Self::open_append(path).await?);
+            *file_slot = Some(LogFile::open(path).await?);
         }
-        let size = match file_slot.as_ref() {
-            Some(file) => file.metadata().await.map(|m| m.len()).unwrap_or(0),
-            None => 0,
-        };
+        let size = file_slot.as_ref().map_or(0, |log| log.size);
         if size > 0 && size.saturating_add(data.len() as u64) > Self::rotate_bytes(idx) {
             Self::rotate_log_file(path, file_slot).await?;
         }
-        if let Some(file) = file_slot.as_mut() {
-            file.write_all(data).await?;
-            file.flush().await?;
+        if let Some(log) = file_slot.as_mut() {
+            log.file.write_all(data).await?;
+            log.file.flush().await?;
+            log.size += data.len() as u64;
         }
         Ok(())
     }

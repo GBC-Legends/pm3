@@ -18,6 +18,9 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::{Duration, interval};
 
+/// Entries of exited applications sysinfo may keep before its table is rebuilt.
+const STALE_PROCESS_ENTRIES: usize = 64;
+
 pub struct ProcessRunner {
     pub subs_sender: mpsc::Sender<LoggingSubscriptionAction>,
     pub processes: Vec<Arc<PmProcess>>,
@@ -128,11 +131,15 @@ impl ProcessRunner {
     }
 
     pub async fn run(&mut self) -> Result<()> {
+        Self::start_all(self.processes.clone()).await;
+        Ok(())
+    }
+
+    /// Starts every process whose desired state is running.
+    async fn start_all(processes: Vec<Arc<PmProcess>>) {
         let mut set = JoinSet::new();
 
-        for process in &self.processes {
-            let process = Arc::clone(process);
-
+        for process in processes {
             set.spawn(async move {
                 if !process.is_active().await {
                     return;
@@ -150,8 +157,6 @@ impl ProcessRunner {
                 eprintln!("[pm3] task join error: {e}");
             }
         }
-
-        Ok(())
     }
 
     pub async fn restore(&mut self) -> Result<()> {
@@ -186,6 +191,12 @@ impl ProcessRunner {
                 _ = tick.tick() => {
                     for p in &self.processes {
                         p.tick(&mut sys).await;
+                    }
+                    // Exited applications stay in sysinfo's table (it has no way
+                    // to drop one entry); start over once enough have piled up.
+                    // The next sample shows 0% CPU, as after any start.
+                    if sys.processes().len() > self.processes.len() + STALE_PROCESS_ENTRIES {
+                        sys = System::new();
                     }
                 }
 
@@ -499,8 +510,9 @@ impl ProcessRunner {
                 Ok(())
             }
             RunnerCommand::Revive { reply } => {
-                let result = self.revive().await;
-                let _ = reply.send(result);
+                if let Err(e) = self.revive(reply).await {
+                    eprintln!("[pm3] revive failed: {e:#}");
+                }
                 Ok(())
             }
         }
@@ -560,33 +572,35 @@ impl ProcessRunner {
     }
 
     /// Replaces the running set with the saved definitions, which keep their
-    /// saved ids. The previous processes are stopped first; whatever the daemon
-    /// kept about ones that do not come back is dropped.
-    async fn revive(&mut self) -> anyhow::Result<String> {
-        let configs = crate::utils::pm3_safe_cfg_handler::parse_configs()?;
+    /// saved ids. The new set is in place at once; stopping the previous
+    /// processes and starting the new ones (which may wait for kill timeouts)
+    /// runs in a task, so other commands are served meanwhile.
+    async fn revive(
+        &mut self,
+        reply: oneshot::Sender<anyhow::Result<String>>,
+    ) -> anyhow::Result<()> {
+        let configs = match crate::utils::pm3_safe_cfg_handler::parse_configs() {
+            Ok(configs) => configs,
+            Err(e) => {
+                let _ = reply.send(Err(e.into()));
+                return Ok(());
+            }
+        };
 
         let previous: HashMap<u64, Arc<str>> = self
             .processes
             .iter()
             .map(|p| (p.idx, p.proc_name.clone()))
             .collect();
-        let mut stops = JoinSet::new();
-        for proc in self.processes.drain(..) {
-            stops.spawn(async move { (proc.proc_name.clone(), proc.terminate(None).await) });
-        }
-        let mut failed = Vec::new();
-        while let Some(res) = stops.join_next().await {
-            match res {
-                Ok((_, Ok(_))) => {}
-                Ok((name, Err(e))) => failed.push(format!("{name}: {e}")),
-                Err(e) => failed.push(e.to_string()),
-            }
+        let old: Vec<Arc<PmProcess>> = self.processes.drain(..).collect();
+        for p in &old {
+            p.set_desired_active(false).await;
         }
 
         let cnt = configs.len();
         let ids = assign_ids(&configs, &previous);
-        for old in previous.keys().filter(|id| !ids.contains(id)) {
-            forget(&self.subs_sender, *old).await;
+        for gone in previous.keys().filter(|id| !ids.contains(id)) {
+            forget(&self.subs_sender, *gone).await;
         }
         let mut metrics_processes = Vec::with_capacity(cnt);
         for (cfg, id) in configs.into_iter().zip(ids) {
@@ -594,15 +608,33 @@ impl ProcessRunner {
             metrics_processes.push((process.idx, process.proc_name.to_string()));
             self.processes.push(Arc::new(process));
         }
-
         MetricsService::sync_processes(metrics_processes).await?;
-        self.run().await?;
 
-        let mut msg = format!("PM3 has started {cnt} processes from ~/.pm3/configs");
-        if !failed.is_empty() {
-            msg.push_str(&format!("; failed to stop: {}", failed.join("; ")));
-        }
-        Ok(msg)
+        let new = self.processes.clone();
+        tokio::spawn(async move {
+            // The old applications must be gone first: the new ones may use
+            // the same ports and log files.
+            let mut stops = JoinSet::new();
+            for proc in old {
+                stops.spawn(async move { (proc.proc_name.clone(), proc.terminate(None).await) });
+            }
+            let mut failed = Vec::new();
+            while let Some(res) = stops.join_next().await {
+                match res {
+                    Ok((_, Ok(_))) => {}
+                    Ok((name, Err(e))) => failed.push(format!("{name}: {e}")),
+                    Err(e) => failed.push(e.to_string()),
+                }
+            }
+            Self::start_all(new).await;
+
+            let mut msg = format!("PM3 has started {cnt} processes from ~/.pm3/configs");
+            if !failed.is_empty() {
+                msg.push_str(&format!("; failed to stop: {}", failed.join("; ")));
+            }
+            let _ = reply.send(Ok(msg));
+        });
+        Ok(())
     }
 }
 

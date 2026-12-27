@@ -4,14 +4,15 @@ use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use tokio::fs;
 use tokio::fs::File;
-use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::logging::logging_instance::{LogMsg, LoggingInstance};
+use crate::logging::logging_rotator::LogFile;
 use crate::logging::logging_subscription::{LoggingSubscription, LoggingSubscriptionAction};
 use crate::logging::{LogChunk, ProcLogMeta, StreamKind};
 use crate::utils::pm3_safe_dir;
@@ -34,7 +35,7 @@ const MAX_TAIL_BYTES: u64 = 16 * 1024 * 1024;
 /// A line still unfinished after this long is sent to readers as it is.
 const PARTIAL_WAIT: Duration = Duration::from_millis(200);
 
-type FileCache = HashMap<u64, (Option<tokio::fs::File>, Option<tokio::fs::File>)>;
+type FileCache = HashMap<u64, (Option<LogFile>, Option<LogFile>)>;
 type BufCache = HashMap<u64, (Vec<u8>, Vec<u8>)>;
 type Activity15s = HashMap<u64, (u64, u64)>;
 
@@ -222,40 +223,28 @@ impl LoggingService {
         file_cache: &mut FileCache,
     ) -> bool {
         let entry = file_cache.entry(idx).or_insert((None, None));
-
-        if let Some(parent) = stdout_path.parent() {
-            if let Err(e) = fs::create_dir_all(parent).await {
-                eprintln!("create_dir_all error ({}): {}", idx, e);
-                return false;
-            }
+        if entry.0.is_some() && entry.1.is_some() {
+            return true;
         }
 
-        if entry.0.is_none() {
-            match OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(stdout_path)
-                .await
-            {
-                Ok(f) => entry.0 = Some(f),
-                Err(e) => {
-                    eprintln!("open stdout log error ({}): {}", idx, e);
-                    return false;
-                }
-            }
+        if let Some(parent) = stdout_path.parent()
+            && let Err(e) = fs::create_dir_all(parent).await
+        {
+            eprintln!("create_dir_all error ({}): {}", idx, e);
+            return false;
         }
 
-        if entry.1.is_none() {
-            match OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(stderr_path)
-                .await
-            {
-                Ok(f) => entry.1 = Some(f),
-                Err(e) => {
-                    eprintln!("open stderr log error ({}): {}", idx, e);
-                    return false;
+        for (slot, path, stream) in [
+            (&mut entry.0, stdout_path, "stdout"),
+            (&mut entry.1, stderr_path, "stderr"),
+        ] {
+            if slot.is_none() {
+                match LogFile::open(path).await {
+                    Ok(f) => *slot = Some(f),
+                    Err(e) => {
+                        eprintln!("open {stream} log error ({}): {}", idx, e);
+                        return false;
+                    }
                 }
             }
         }
@@ -263,10 +252,13 @@ impl LoggingService {
         true
     }
 
+    /// Writes a process's buffered output. `check_missing` (on the periodic
+    /// tick) first reopens log files that were deleted or moved away.
     async fn flush_proc(
         idx: u64,
         buf_cache: &mut BufCache,
         file_cache: &mut FileCache,
+        check_missing: bool,
     ) -> anyhow::Result<()> {
         let Some((out_buf, err_buf)) = buf_cache.get_mut(&idx) else {
             return Ok(());
@@ -282,7 +274,9 @@ impl LoggingService {
             return Ok(());
         };
 
-        Self::ensure_exists_or_reopen(idx, &stdout_path, &stderr_path, file_cache).await;
+        if check_missing {
+            Self::ensure_exists_or_reopen(idx, &stdout_path, &stderr_path, file_cache).await;
+        }
 
         if !Self::ensure_file_handles(idx, &stdout_path, &stderr_path, file_cache).await {
             anyhow::bail!("cannot open log files for process {idx}");
@@ -314,11 +308,17 @@ impl LoggingService {
         Ok(())
     }
 
-    async fn flush_all(buf_cache: &mut BufCache, file_cache: &mut FileCache) -> anyhow::Result<()> {
+    async fn flush_all(
+        buf_cache: &mut BufCache,
+        file_cache: &mut FileCache,
+        check_missing: bool,
+    ) -> anyhow::Result<()> {
         let procs: Vec<u64> = buf_cache.keys().cloned().collect();
         let mut failure = None;
         for proc_idx in procs {
-            if let Err(error) = Self::flush_proc(proc_idx, buf_cache, file_cache).await {
+            if let Err(error) =
+                Self::flush_proc(proc_idx, buf_cache, file_cache, check_missing).await
+            {
                 eprintln!("[pm3] log flush failed for {proc_idx}: {error:#}");
                 failure = Some(error);
             }
@@ -498,7 +498,7 @@ impl LoggingService {
 
                             let total = entry.0.len() + entry.1.len();
                             if total >= MAX_BUF_PER_PROC {
-                                if let Err(error) = Self::flush_proc(msg.idx, &mut buf_cache, &mut file_cache).await {
+                                if let Err(error) = Self::flush_proc(msg.idx, &mut buf_cache, &mut file_cache, false).await {
                                     eprintln!("[pm3] log flush failed: {error:#}");
                                 }
                             }
@@ -515,11 +515,11 @@ impl LoggingService {
                             }
                         }
                         None => {
-                            Self::flush_all(&mut buf_cache, &mut file_cache).await?;
+                            Self::flush_all(&mut buf_cache, &mut file_cache, false).await?;
                             for (out, err) in file_cache.values_mut() {
-                                for file in [out, err].into_iter().flatten() {
-                                    file.flush().await?;
-                                    file.sync_all().await?;
+                                for log in [out, err].into_iter().flatten() {
+                                    log.file.flush().await?;
+                                    log.file.sync_all().await?;
                                 }
                             }
                             break;
@@ -542,7 +542,7 @@ impl LoggingService {
                             subs.retain(|sub| sub.id != id);
                         }
                         LoggingSubscriptionAction::Forget { idx } => {
-                            if let Err(error) = Self::flush_proc(idx, &mut buf_cache, &mut file_cache).await {
+                            if let Err(error) = Self::flush_proc(idx, &mut buf_cache, &mut file_cache, false).await {
                                 eprintln!("[pm3] log flush failed for {idx}: {error:#}");
                             }
                             buf_cache.remove(&idx);
@@ -612,7 +612,7 @@ impl LoggingService {
                     }
 
 
-                    let _ = Self::flush_all(&mut buf_cache, &mut file_cache).await;
+                    let _ = Self::flush_all(&mut buf_cache, &mut file_cache, true).await;
                     // Free the buffers of processes that wrote nothing this period.
                     buf_cache.retain(|idx, (out, err)| {
                         !out.is_empty() || !err.is_empty() || activity_15s.get(idx).is_some_and(|&(o, e)| o + e > 0)

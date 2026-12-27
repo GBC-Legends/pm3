@@ -233,8 +233,13 @@ fn spawn_db_worker(db_path: &PathBuf, initial_processes: Vec<ProcessSeed>) -> mp
             let init_db = |conn: &Connection| -> Result<(), String> {
                 conn.execute_batch(
                     r#"
-                    PRAGMA journal_mode = DELETE;
+                    -- WAL: a commit (once a second) appends to the log without
+                    -- an fsync, and readers never wait for the writer.
+                    PRAGMA journal_mode = WAL;
+                    PRAGMA journal_size_limit = 4194304;
                     PRAGMA synchronous = NORMAL;
+                    -- The workload only appends; 512 KiB of page cache is plenty.
+                    PRAGMA cache_size = -512;
                     PRAGMA temp_store = MEMORY;
                     PRAGMA busy_timeout = 5000;
                     PRAGMA foreign_keys = ON;
@@ -371,14 +376,10 @@ fn spawn_db_worker(db_path: &PathBuf, initial_processes: Vec<ProcessSeed>) -> mp
                                     )
                                 })?;
 
-                            let id = match id {
-                                Some(v) => v,
-                                None => {
-                                    return Err(format!(
-                                        "metrics sqlite missing process for external_id={}",
-                                        r.external_id
-                                    ));
-                                }
+                            let Some(id) = id else {
+                                // A sample taken just before its process was
+                                // deleted; it must not cost the whole batch.
+                                continue;
                             };
 
                             proc_cache.insert(r.external_id, id);
@@ -414,9 +415,26 @@ fn spawn_db_worker(db_path: &PathBuf, initial_processes: Vec<ProcessSeed>) -> mp
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(|e| format!("metrics sqlite begin clean tx error: {}", e))?;
 
+                // Per process, so each delete is a range of the primary key
+                // (process_id, ts) instead of a scan of the whole table.
                 let deleted = (|| -> Result<usize, String> {
-                    tx.execute("DELETE FROM metrics WHERE ts < ?1", params![cutoff])
-                        .map_err(|e| format!("metrics sqlite clean delete error: {}", e))
+                    let ids: Vec<i64> = tx
+                        .prepare("SELECT id FROM processes")
+                        .and_then(|mut stmt| {
+                            stmt.query_map([], |row| row.get(0))?
+                                .collect::<Result<_, _>>()
+                        })
+                        .map_err(|e| format!("metrics sqlite clean list error: {}", e))?;
+                    let mut stmt = tx
+                        .prepare("DELETE FROM metrics WHERE process_id = ?1 AND ts < ?2")
+                        .map_err(|e| format!("metrics sqlite clean prepare error: {}", e))?;
+                    let mut deleted = 0;
+                    for id in ids {
+                        deleted += stmt
+                            .execute(params![id, cutoff])
+                            .map_err(|e| format!("metrics sqlite clean delete error: {}", e))?;
+                    }
+                    Ok(deleted)
                 })()?;
 
                 tx.commit()
