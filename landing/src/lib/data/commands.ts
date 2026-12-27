@@ -25,7 +25,7 @@ export type ArgSpec = {
 	help: string;
 };
 
-export type CommandGroup = 'Processes' | 'Logs and monitoring' | 'Persistence' | 'Moving from PM2' | 'Daemon and shell';
+export type CommandGroup = 'Processes' | 'Logs and monitoring' | 'Persistence' | 'Projects' | 'Moving from PM2' | 'Daemon and shell';
 
 export type CommandSpec = {
 	name: string;
@@ -37,7 +37,7 @@ export type CommandSpec = {
 	options: OptionSpec[];
 	examples: { command: string; note: string }[];
 	docs: string;
-	/** Not in the current release yet. */
+	/** Not in the current release yet; the terminal simulates it with a note. */
 	upcoming?: string;
 };
 
@@ -48,6 +48,8 @@ const targets = (help: string, required = true): ArgSpec => ({
 	placeholder: 'api worker',
 	help
 });
+
+const SOON = 'It comes with pm3 0.5.0, which is not released yet.';
 
 const BATCH =
 	'One line per process with the result and how long it took; a process that fails gets the reason and a hint under its line. The exit status is 1 if any target failed.';
@@ -368,6 +370,72 @@ export const COMMANDS: CommandSpec[] = [
 		docs: '/docs/process-management/save-and-revive/'
 	},
 	{
+		name: 'apply',
+		aliases: [],
+		group: 'Projects',
+		summary: 'Make the processes match infra.pm3.kdl.',
+		details:
+			'Checks the whole file first: any mistake is reported with its line and nothing changes. Then it prints a plan (+ new, ~ changed, = unchanged, - deleted), saves the new definitions and restarts only what changed. It never touches processes started by hand or by another file. The exit status is 1 on any error, so it can end a deploy script.',
+		args: [
+			{
+				name: 'FILE',
+				kind: 'word',
+				required: false,
+				placeholder: 'infra.pm3.kdl',
+				help: 'The infra file. Default: infra.pm3.kdl in the current directory.'
+			}
+		],
+		options: [
+			{ flag: '--dry-run', kind: 'flag', help: 'Show the plan and change nothing.' },
+			{
+				flag: '--env',
+				value: 'NAME',
+				kind: 'text',
+				placeholder: 'production',
+				help: 'Use the env files of this environment: .env.production instead of .env. They must exist.'
+			},
+			{ flag: '--prune', kind: 'flag', help: 'Delete processes of this file that are no longer in it.' },
+			{ flag: '--restart', kind: 'flag', help: 'Also restart processes whose definition did not change, for new code.' },
+			{ flag: '--adopt', kind: 'flag', help: 'Take over processes of the same names started by hand or by another file.' },
+			{ flag: '--no-wait', kind: 'flag', help: 'Do not watch the first second for a crash.' }
+		],
+		examples: [
+			{ command: 'pm3 apply --dry-run', note: 'See the plan first' },
+			{ command: 'pm3 apply --env production', note: 'With .env.production' },
+			{ command: 'pm3 apply --restart', note: 'After git pull, for new code' }
+		],
+		docs: '/docs/process-management/infra-file/',
+		upcoming: SOON
+	},
+	{
+		name: 'export',
+		aliases: [],
+		group: 'Projects',
+		summary: 'Write infra.pm3.kdl from the processes pm3 has now.',
+		details:
+			'Paths inside the directory of the file become relative. Values of variables never go into it: a process with its own variables gets env-file "./.env.NAME", and --with-env writes those files too. Existing files are kept unless you pass --force.',
+		args: [
+			{
+				name: 'FILE',
+				kind: 'word',
+				required: false,
+				placeholder: 'infra.pm3.kdl',
+				help: 'Where to write; - prints it instead. Default: infra.pm3.kdl.'
+			}
+		],
+		options: [
+			{ flag: '--only', value: 'NAME,...', kind: 'text', placeholder: 'api,worker', help: 'Only these processes. Default: all.' },
+			{ flag: '--with-env', kind: 'flag', help: 'Also write the variables of each process to .env.NAME next to the file.' },
+			{ flag: '--force', kind: 'flag', help: 'Replace files that exist.' }
+		],
+		examples: [
+			{ command: 'pm3 export -', note: 'Print it' },
+			{ command: 'pm3 export --only api,worker', note: 'Two processes' }
+		],
+		docs: '/docs/process-management/infra-file/#start-from-what-you-have',
+		upcoming: SOON
+	},
+	{
 		name: 'import',
 		aliases: [],
 		group: 'Moving from PM2',
@@ -404,7 +472,16 @@ export const COMMANDS: CommandSpec[] = [
 				kind: 'flag',
 				help: 'Delete each app from PM2 once it runs under pm3. By default it is left stopped there.'
 			},
-			{ flag: '--yes', short: '-y', kind: 'flag', help: 'Do not ask before stopping PM2 apps.' }
+			{ flag: '--yes', short: '-y', kind: 'flag', help: 'Do not ask before stopping PM2 apps.' },
+			{
+				flag: '--to',
+				value: 'FILE',
+				kind: 'text',
+				placeholder: 'infra.pm3.kdl',
+				help: 'Write an infra file from the PM2 apps and stop or start nothing. Coming in 0.5.0.'
+			},
+			{ flag: '--with-env', kind: 'flag', help: 'With --to: also write the variables of each app to .env.NAME. Coming in 0.5.0.' },
+			{ flag: '--force', kind: 'flag', help: 'With --to: replace files that exist. Coming in 0.5.0.' }
 		],
 		examples: [
 			{ command: 'pm3 import --dry-run', note: 'See the plan first' },
@@ -453,6 +530,7 @@ export const COMMAND_GROUPS: readonly CommandGroup[] = [
 	'Processes',
 	'Logs and monitoring',
 	'Persistence',
+	'Projects',
 	'Moving from PM2',
 	'Daemon and shell'
 ] as const;
@@ -466,7 +544,7 @@ export const GLOBAL_OPTIONS: OptionSpec[] = [
 		value: 'DURATION',
 		kind: 'text',
 		placeholder: '30s',
-		help: "How long to wait for the daemon's answer. Default 10s, 2m for stop, restart, delete and revive."
+		help: "How long to wait for the daemon's answer. Default 10s, 2m for stop, restart, delete, revive and apply."
 	}
 ];
 

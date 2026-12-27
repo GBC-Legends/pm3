@@ -62,6 +62,17 @@ pm3 show 3
 
 `pm3 describe` takes one process name or ID and prints its name, ID, status, PID, start time, restart count, last exit code, CPU and memory, user, command line, working directory, the names of its environment variables (not their values), the path of its `.env` file, its restart settings and kill timeout, and its log files with the rotation size.
 
+## Projects
+
+> New in 0.5.0, which is not released yet.
+
+| Command | Description |
+| --- | --- |
+| `pm3 apply [FILE] [OPTIONS]` | Make the processes match `infra.pm3.kdl`: show the plan, then carry it out. Options: `--dry-run`, `--env NAME`, `--prune`, `--restart`, `--adopt`, `--no-wait`. |
+| `pm3 export [FILE]` | Write `infra.pm3.kdl` from the processes pm3 has now; `-` prints it. Options: `--only NAME,...`, `--with-env`, `--force`. |
+
+See [infra.pm3.kdl and pm3 apply](/docs/process-management/infra-file/).
+
 ## Logs and monitoring
 
 | Command | Aliases | Description |
@@ -109,7 +120,7 @@ The daemon records one sample per second and keeps 24 hours of history in `~/.pm
 | --- | --- | --- |
 | `pm3 save` | `dump` | Save each process to `~/.pm3/configs/NAME.kdl`. |
 | `pm3 revive` | `resurrect` | Replace the current list with the saved one. Changes nothing if any file is invalid. |
-| `pm3 check [FILES...]` | | Check the saved files without the daemon. Default: every `~/.pm3/configs/*.kdl`. |
+| `pm3 check [FILES...]` | | Check the saved files, or an `infra.pm3.kdl`, without the daemon. Default: every `~/.pm3/configs/*.kdl`. |
 
 See [Save and revive](/docs/process-management/save-and-revive/).
 
@@ -117,7 +128,7 @@ See [Save and revive](/docs/process-management/save-and-revive/).
 
 | Command | Description |
 | --- | --- |
-| `pm3 import [APPS...]` | Move PM2 apps to PM3 one at a time, with a rollback if an app does not start. Options: `--dry-run`, `--from FILE`, `--pm2 PATH`, `--delete-from-pm2`, `-y`/`--yes`. |
+| `pm3 import [APPS...]` | Move PM2 apps to PM3 one at a time, with a rollback if an app does not start. Options: `--dry-run`, `--from FILE`, `--pm2 PATH`, `--delete-from-pm2`, `-y`/`--yes`. With `--to FILE` it only writes an [infra file](/docs/process-management/infra-file/); then also `--with-env` and `--force`. |
 
 See [Migrating from PM2](/docs/getting-started/migrating-from-pm2/).
 
@@ -156,7 +167,7 @@ These work with every command and go before or after the command name: `pm3 --js
 | --- | --- |
 | `--json` | Print machine-readable JSON instead of tables and text. |
 | `--no-color` | No colours. |
-| `--timeout DURATION` | Wait this long for the daemon's answer, such as `30s` or `2m`. Default 10 s, and 2 minutes for `stop`, `restart`, `delete` and `revive`. |
+| `--timeout DURATION` | Wait this long for the daemon's answer, such as `30s` or `2m`. Default 10 s, and 2 minutes for `stop`, `restart`, `delete`, `revive` and `apply`. |
 | `-h`, `--help` | Print help. |
 | `-V`, `--version` | Print the version. |
 
@@ -166,7 +177,7 @@ A `stop` or `restart` waits up to `kill-timeout-ms` for each process, so with ma
 
 ### JSON output
 
-`--json` is supported by `list`, `describe`, `metrics`, `check`, `import --dry-run` and the batch commands (`start`, `stop`, `restart`, `delete`, `flush`, `revive`). The batch commands print `{"ok": ..., "action": ..., "results": [...]}` with one entry per target.
+`--json` is supported by `list`, `describe`, `metrics`, `check`, `apply`, `export`, `import --dry-run` and the batch commands (`start`, `stop`, `restart`, `delete`, `flush`, `revive`). The batch commands print `{"ok": ..., "action": ..., "results": [...]}` with one entry per target; `apply` adds the `plan`.
 
 ```sh
 pm3 list --json | jq -r '.[] | select(.status != "running") | .name'
