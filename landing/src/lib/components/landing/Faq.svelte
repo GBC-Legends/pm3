@@ -5,7 +5,7 @@
 	const faqs = [
 		{
 			q: 'Is PM3 a drop-in replacement for PM2?',
-			a: 'The everyday verbs are the same — start, stop, restart, delete, list, logs, save, monit — so muscle memory carries over. It is not a clone: there is no cluster mode and no watch mode, and instead of an ecosystem file PM3 keeps one strict KDL file per process in ~/.pm3/configs, written by pm3 save and checked by pm3 check. pm3 start reads its own options before or after the program, like pm2 start, and passes other flags to the program. Check the comparison table above before you migrate.'
+			a: 'The everyday verbs are the same — start, stop, restart, delete, list, logs, save, monit — so muscle memory carries over. It is not a clone: there is no cluster mode and no watch mode, and instead of a JavaScript ecosystem file a project has infra.pm3.kdl, a strict KDL file that pm3 apply carries out; pm3 import --to writes it from your PM2 apps. pm3 start reads its own options before or after the program, like pm2 start, and passes other flags to the program. Check the comparison table above before you migrate.'
 		},
 		{
 			q: 'Can I switch from PM2?',

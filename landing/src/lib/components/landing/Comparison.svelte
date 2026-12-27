@@ -23,7 +23,7 @@
 		{ feature: 'CLI round trip (ping)', pm3: text(ping.format(ping.pm3)), pm2: text(ping.format(ping.pm2)) },
 		{ feature: 'Daemon cold start', pm3: text(cold.format(cold.pm3)), pm2: text(cold.format(cold.pm2)) },
 		{ feature: 'Automatic restarts on crash, with back-off', pm3: yes('Back-off, errored after 15'), pm2: yes() },
-		{ feature: 'Project file in the repository', pm3: soon('infra.pm3.kdl + pm3 apply with a plan, in 0.5.0'), pm2: yes('ecosystem.config.js') },
+		{ feature: 'Project file in the repository', pm3: yes('infra.pm3.kdl, applied with a plan'), pm2: yes('ecosystem.config.js') },
 		{ feature: 'JSON output for scripts', pm3: yes('--json'), pm2: yes('pm2 jlist') },
 		{ feature: 'Memory limit and cron restarts', pm3: soon('Planned for 0.6.0'), pm2: yes() },
 		{ feature: 'Watch mode', pm3: soon('Planned for 0.7.0'), pm2: yes() },

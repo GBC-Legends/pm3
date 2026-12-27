@@ -40,7 +40,7 @@ process "api" format=3 id=3 {
 }
 ```
 
-This is the format of 0.5.0. Files written by 0.4 say `format=2` and do not have the last two lines; see [older saved files](#older-saved-files).
+Files written by 0.4 say `format=2` and do not have the last two lines; see [older saved files](#older-saved-files).
 
 Each argument is its own string, so spaces inside one argument are preserved. A process without arguments has a bare `args` line.
 

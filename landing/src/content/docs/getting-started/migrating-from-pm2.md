@@ -94,8 +94,6 @@ pm2 unstartup     # stop PM2 starting at boot, when nothing is left in it
 
 ## Into an infra file
 
-> New in 0.5.0, which is not released yet.
-
 If the project lives in a git repository, you can turn its PM2 apps into an [`infra.pm3.kdl`](/docs/process-management/infra-file/) instead of moving them right away:
 
 ```sh
@@ -124,7 +122,7 @@ pm3 apply
 | `--pm2 PATH` | The `pm2` command to run. Default: `pm2`. |
 | `--delete-from-pm2` | Delete each app from PM2 once it runs under PM3. |
 | `-y`, `--yes` | Do not ask before stopping PM2 apps. |
-| `--to FILE` | Write an infra file and change nothing else (0.5.0). |
+| `--to FILE` | Write an infra file and change nothing else. |
 | `--with-env` | With `--to`: also write the variables of each app to `.env.NAME`. |
 | `--force` | With `--to`: replace files that exist. |
 | `--json` | Print the plan (with `--dry-run`) or the results as JSON. |
@@ -133,5 +131,5 @@ pm3 apply
 
 - As in PM2, `pm3 start server.js --name api --port 3000` works: pm3 takes the options it knows (`--name`) and passes the others (`--port 3000`) to the program. To pass the program a flag pm3 also has, put it after `--`: `pm3 start app.js --name api -- --name x`.
 - Each process gets only the variables in its own `.env` file; nothing is inherited from your shell or the daemon. See [Environment variables](/docs/configuration/environment/).
-- Each process has its own [KDL file](/docs/process-management/save-and-revive/#the-saved-files), written by `pm3 save` and checked by `pm3 check`. The counterpart of an ecosystem file is [`infra.pm3.kdl`](/docs/process-management/infra-file/), coming in 0.5.0: it is data, not JavaScript, and every setting is required.
+- Each process has its own [KDL file](/docs/process-management/save-and-revive/#the-saved-files), written by `pm3 save` and checked by `pm3 check`. The counterpart of an ecosystem file is [`infra.pm3.kdl`](/docs/process-management/infra-file/): it is data, not JavaScript, and every setting is required.
 - `pm3 reload` is an alias of `pm3 restart`, not a zero-downtime reload.

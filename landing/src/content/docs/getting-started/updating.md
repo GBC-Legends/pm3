@@ -45,8 +45,6 @@ pm3 list
 
 ## Updating from 0.4 to 0.5
 
-> 0.5.0 is not released yet.
-
 Saved process files keep working: `format=2` files are read as they are. The next `pm3 save` or `pm3 apply` writes them as `format=3`, with two more settings that say which [infra file](/docs/process-management/infra-file/) a process belongs to. pm3 0.4 cannot read `format=3`, so copy `~/.pm3/configs` first if you may want to go back.
 
 Two restarts of the same process at the same time used to be able to leave two copies of it running. They now happen one after the other.

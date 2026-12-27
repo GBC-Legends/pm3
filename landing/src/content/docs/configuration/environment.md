@@ -45,7 +45,7 @@ nano ~/.pm3/processes/api/.env
 pm3 restart api
 ```
 
-For a process that comes from an [infra file](/docs/process-management/infra-file/#environments) (0.5.0), change the project's env file and run `pm3 apply` instead: apply writes this file and replaces edits made to it.
+For a process that comes from an [infra file](/docs/process-management/infra-file/#environments), change the project's env file and run `pm3 apply` instead: apply writes this file and replaces edits made to it.
 
 ## Format
 

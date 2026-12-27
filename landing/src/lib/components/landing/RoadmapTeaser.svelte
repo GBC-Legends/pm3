@@ -15,9 +15,8 @@
 
 <section class="border-y border-ink-600 bg-ink-800/40 py-24">
 	<div class="container-custom">
-		<SectionHeading eyebrow="roadmap" title="Shipped, in progress, planned.">
-			0.4.0 brought errors with hints, strict KDL process files and pm3 import. 0.5.0 is being built: infra.pm3.kdl in your
-			repository and pm3 apply for one-click deploys. Then memory limits, zero-downtime reloads and free alerts.
+		<SectionHeading eyebrow="roadmap" title="Shipped and planned.">
+			0.5.0 brought infra.pm3.kdl: one file in your repository, and pm3 apply to deploy it. Next come memory limits, zero-downtime reloads and free alerts.
 		</SectionHeading>
 		<div class="grid grid-cols-1 gap-4 {cols.length === 3 ? 'md:grid-cols-3' : cols.length === 2 ? 'md:grid-cols-2' : ''}">
 			{#each cols as col, i (col.status)}
