@@ -23,10 +23,12 @@
 		{ feature: 'CLI round trip (ping)', pm3: text(ping.format(ping.pm3)), pm2: text(ping.format(ping.pm2)) },
 		{ feature: 'Daemon cold start', pm3: text(cold.format(cold.pm3)), pm2: text(cold.format(cold.pm2)) },
 		{ feature: 'Automatic restarts on crash, with back-off', pm3: yes('Back-off, errored after 15'), pm2: yes() },
-		{ feature: 'Ecosystem / config file', pm3: text('Per-process KDL files: written by pm3 save, editable, checked by pm3 check'), pm2: yes('Ecosystem file') },
+		{ feature: 'Project file in the repository', pm3: soon('infra.pm3.kdl + pm3 apply with a plan, in 0.5.0'), pm2: yes('ecosystem.config.js') },
 		{ feature: 'JSON output for scripts', pm3: yes('--json'), pm2: yes('pm2 jlist') },
-		{ feature: 'Watch mode', pm3: no(), pm2: yes() },
-		{ feature: 'Cluster mode for Node.js', pm3: no(), pm2: yes() }
+		{ feature: 'Memory limit and cron restarts', pm3: soon('Planned for 0.6.0'), pm2: yes() },
+		{ feature: 'Watch mode', pm3: soon('Planned for 0.7.0'), pm2: yes() },
+		{ feature: 'Cluster mode and zero-downtime reload', pm3: soon('Planned for 0.7.0'), pm2: yes() },
+		{ feature: 'Crash alerts, Prometheus, long metrics history', pm3: soon('Planned for 0.8.0, free'), pm2: text('Paid (PM2 Plus)') }
 	];
 </script>
 

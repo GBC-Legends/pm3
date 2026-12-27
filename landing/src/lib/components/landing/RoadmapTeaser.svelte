@@ -1,12 +1,12 @@
 <script lang="ts">
-	import { ArrowRight, CircleCheck, GitMerge, CircleDashed } from 'lucide-svelte';
+	import { ArrowRight, CircleCheck, Hammer, CircleDashed } from 'lucide-svelte';
 	import SectionHeading from './SectionHeading.svelte';
 	import { reveal } from '#lib/actions/reveal.ts';
 	import { ROADMAP, ROADMAP_STATUS, type RoadmapStatus } from '#lib/data/roadmap.ts';
 
 	const all: { status: RoadmapStatus; icon: typeof CircleCheck; tone: string }[] = [
 		{ status: 'shipped', icon: CircleCheck, tone: 'text-accent-400' },
-		{ status: 'next', icon: GitMerge, tone: 'text-brand-300' },
+		{ status: 'next', icon: Hammer, tone: 'text-brand-300' },
 		{ status: 'planned', icon: CircleDashed, tone: 'text-ink-200' }
 	];
 	// A column with nothing in it (no merged but unreleased work, say) is left out.
@@ -15,9 +15,9 @@
 
 <section class="border-y border-ink-600 bg-ink-800/40 py-24">
 	<div class="container-custom">
-		<SectionHeading eyebrow="roadmap" title={cols.length > 1 ? 'Shipped and planned.' : 'What has shipped.'}>
-			0.4.0 brought errors with hints, one result line per process, strict KDL process files with pm3 check, --json output,
-			shell completions and pm3 import for moving from PM2.
+		<SectionHeading eyebrow="roadmap" title="Shipped, in progress, planned.">
+			0.4.0 brought errors with hints, strict KDL process files and pm3 import. 0.5.0 is being built: infra.pm3.kdl in your
+			repository and pm3 apply for one-click deploys. Then memory limits, zero-downtime reloads and free alerts.
 		</SectionHeading>
 		<div class="grid grid-cols-1 gap-4 {cols.length === 3 ? 'md:grid-cols-3' : cols.length === 2 ? 'md:grid-cols-2' : ''}">
 			{#each cols as col, i (col.status)}
@@ -38,7 +38,10 @@
 									: col.status === 'next'
 										? 'bg-brand-400'
 										: 'bg-ink-400'}"></span>
-								{item.title}
+								<span>
+									{item.title}
+									{#if col.status === 'planned' && item.release}<span class="ml-1 font-mono text-xs text-ink-300">{item.release}</span>{/if}
+								</span>
 							</li>
 						{/each}
 						{#if items.length > limit}<li class="pl-4 text-ink-300">and {items.length - limit} more</li>{/if}

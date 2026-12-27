@@ -1,26 +1,30 @@
 <script lang="ts">
-	import { CircleCheck, GitMerge, CircleDashed } from 'lucide-svelte';
+	import { CircleCheck, Hammer, CircleDashed } from 'lucide-svelte';
 	import Seo from '#lib/components/layout/Seo.svelte';
 	import { reveal } from '#lib/actions/reveal.ts';
-	import { ROADMAP, ROADMAP_STATUS, type RoadmapStatus } from '#lib/data/roadmap.ts';
+	import { RELEASES, ROADMAP, ROADMAP_STATUS, type RoadmapItem } from '#lib/data/roadmap.ts';
 	import { GITHUB_URL, ISSUES_URL } from '#lib/constants.ts';
 
-	const order = (['shipped', 'next', 'planned'] as RoadmapStatus[]).filter((s) =>
-		ROADMAP.some((r) => r.status === s)
-	);
-	const icons = { shipped: CircleCheck, next: GitMerge, planned: CircleDashed };
-	const tone = {
-		shipped: 'text-accent-400 border-accent-400/30 bg-accent-400/10',
-		next: 'text-brand-300 border-brand-400/30 bg-brand-400/10',
-		planned: 'text-ink-200 border-ink-500 bg-ink-700'
-	};
+	const ahead = RELEASES.map((r) => ({
+		...r,
+		items: ROADMAP.filter((i) => i.status !== 'shipped' && i.release === r.version)
+	})).filter((r) => r.items.length > 0);
+
+	// Shipped work grouped by the release tag it carries, newest first.
+	const shippedIn = (i: RoadmapItem) => i.tags.find((t) => /^\d+\.\d+\.\d+$/.test(t)) ?? '0.2.0 and earlier';
+	const shipped = ROADMAP.filter((i) => i.status === 'shipped');
+	const shippedGroups = [...new Set(shipped.map(shippedIn))]
+		.sort((a, b) => b.localeCompare(a, 'en', { numeric: true }))
+		.map((version) => ({ version, items: shipped.filter((i) => shippedIn(i) === version) }));
+
+	const count = (s: RoadmapItem['status']) => ROADMAP.filter((r) => r.status === s).length;
 	const total = ROADMAP.length;
-	const count = (s: RoadmapStatus) => ROADMAP.filter((r) => r.status === s).length;
+	const versionTag = (t: string) => /^\d+\.\d+\.\d+$/.test(t);
 </script>
 
 <Seo
 	title="Roadmap — PM3"
-	description="What PM3 does today and what shipped in each release, from one daemon per Linux user to strict KDL process files, JSON output and pm3 import in 0.4.0."
+	description="What PM3 is building next: infra.pm3.kdl and pm3 apply for one-click deploys in 0.5.0, then memory limits and cron restarts, zero-downtime reloads, and free alerts and metrics."
 	path="/roadmap/"
 />
 
@@ -32,8 +36,7 @@
 			Where PM3 is, and where it is going.
 		</h1>
 		<p class="mt-4 max-w-2xl text-lg text-ink-200">
-			No dates, just state. Shipped is in the current release, next release is merged into master and waiting for a tag,
-			planned is agreed on.
+			No dates, just order. 0.5.0 is being built now: one file in your repository and <code class="font-mono text-base text-white">pm3 apply</code> to deploy it. After that, in release order.
 		</p>
 		<div class="mt-8 max-w-2xl">
 			<div class="flex h-2 overflow-hidden rounded-full bg-ink-700">
@@ -41,37 +44,40 @@
 				<span class="bg-brand-400" style="width: {(count('next') / total) * 100}%"></span>
 			</div>
 			<div class="mt-3 flex flex-wrap gap-x-6 gap-y-1 font-mono text-xs text-ink-200">
-				{#each order as s (s)}
-					<span>{count(s)} {ROADMAP_STATUS[s].label.toLowerCase()}</span>
-				{/each}
+				<span>{count('shipped')} shipped</span>
+				<span>{count('next')} in progress</span>
+				<span>{count('planned')} planned</span>
 			</div>
 		</div>
 	</div>
 </section>
 
-<div class="container-custom grid grid-cols-1 gap-10 py-12 {order.length === 3 ? 'lg:grid-cols-3' : order.length === 2 ? 'lg:grid-cols-2' : 'max-w-3xl'}">
-	{#each order as status (status)}
-		{const Icon = $derived(icons[status])}
-		<section aria-labelledby="col-{status}">
-			<header class="mb-5 flex items-center gap-2.5">
-				<span class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium {tone[status]}">
-					<Icon size={14} />
-					<span id="col-{status}">{ROADMAP_STATUS[status].label}</span>
+<div class="container-custom space-y-14 py-12">
+	{#each ahead as rel, r (rel.version)}
+		{const current = $derived(rel.items.some((i) => i.status === 'next'))}
+		<section aria-labelledby="rel-{r}">
+			<header class="mb-5 flex flex-wrap items-center gap-x-3 gap-y-2">
+				<span
+					class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium {current
+						? 'border-brand-400/30 bg-brand-400/10 text-brand-300'
+						: 'border-ink-500 bg-ink-700 text-ink-200'}"
+				>
+					{#if current}<Hammer size={14} />{:else}<CircleDashed size={14} />{/if}
+					{current ? 'In progress' : 'Planned'}
 				</span>
-				<span class="text-xs text-ink-300">{ROADMAP_STATUS[status].note}</span>
+				<h2 id="rel-{r}" class="text-xl font-semibold text-white">
+					<span class="font-mono">{rel.version}</span>
+					<span class="mx-1.5 text-ink-400">·</span>
+					{rel.theme}
+				</h2>
 			</header>
-			<ol class="relative space-y-3 before:absolute before:top-2 before:bottom-2 before:left-[7px] before:w-px before:bg-ink-600">
-				{#each ROADMAP.filter((r) => r.status === status) as item, i (item.title)}
-					<li {@attach reveal} data-reveal style="--reveal-delay: {i * 60}ms" class="relative pl-7">
-						<span
-							class="absolute top-5 left-0 h-[15px] w-[15px] rounded-full border-2 border-ink-800 {status === 'shipped'
-								? 'bg-accent-400'
-								: status === 'next'
-									? 'bg-brand-400'
-									: 'bg-ink-500'}"
-						></span>
-						<article class="rounded-xl border border-ink-600 bg-ink-800/60 p-4">
-							<h2 class="font-medium text-white">{item.title}</h2>
+			<ol class="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
+				{#each rel.items as item, i (item.title)}
+					<li {@attach reveal} data-reveal style="--reveal-delay: {i * 50}ms">
+						<article
+							class="h-full rounded-xl border bg-ink-800/60 p-4 {current ? 'border-brand-400/40' : 'border-ink-600'}"
+						>
+							<h3 class="font-medium text-white">{item.title}</h3>
 							<p class="mt-1.5 text-sm leading-relaxed text-ink-200">{item.body}</p>
 							<p class="mt-3 flex flex-wrap gap-1.5">
 								{#each item.tags as tag (tag)}
@@ -84,6 +90,37 @@
 			</ol>
 		</section>
 	{/each}
+
+	<section aria-labelledby="shipped" class="border-t border-ink-600 pt-12">
+		<header class="mb-6 flex items-center gap-2.5">
+			<span class="inline-flex items-center gap-1.5 rounded-full border border-accent-400/30 bg-accent-400/10 px-2.5 py-1 text-xs font-medium text-accent-400">
+				<CircleCheck size={14} />
+				<span id="shipped">{ROADMAP_STATUS.shipped.label}</span>
+			</span>
+			<span class="text-xs text-ink-300">{shipped.length} items, newest release first.</span>
+		</header>
+		<div class="space-y-8">
+			{#each shippedGroups as group (group.version)}
+				<div>
+					<h3 class="mb-3 font-mono text-sm text-ink-200">{group.version}</h3>
+					<ul class="grid grid-cols-1 gap-x-8 gap-y-3 md:grid-cols-2">
+						{#each group.items as item (item.title)}
+							<li class="flex gap-2.5">
+								<span class="mt-[7px] h-1.5 w-1.5 shrink-0 rounded-full bg-accent-400"></span>
+								<span>
+									<span class="font-medium text-white">{item.title}.</span>
+									<span class="text-sm text-ink-200">{item.body}</span>
+									{#each item.tags.filter((t) => !versionTag(t)) as tag (tag)}
+										<span class="ml-1 rounded bg-ink-700 px-1.5 py-0.5 font-mono text-[11px] text-ink-300">{tag}</span>
+									{/each}
+								</span>
+							</li>
+						{/each}
+					</ul>
+				</div>
+			{/each}
+		</div>
+	</section>
 </div>
 
 <section class="container-custom pb-16">
