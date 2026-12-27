@@ -64,8 +64,6 @@ pm3 show 3
 
 ## Projects
 
-> New in 0.5.0, which is not released yet.
-
 | Command | Description |
 | --- | --- |
 | `pm3 apply [FILE] [OPTIONS]` | Make the processes match `infra.pm3.kdl`: show the plan, then carry it out. Options: `--dry-run`, `--env NAME`, `--prune`, `--restart`, `--adopt`, `--no-wait`. |

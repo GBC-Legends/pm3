@@ -24,7 +24,7 @@
 
 <Seo
 	title="Roadmap — PM3"
-	description="What PM3 is building next: infra.pm3.kdl and pm3 apply for one-click deploys in 0.5.0, then memory limits and cron restarts, zero-downtime reloads, and free alerts and metrics."
+	description="What comes to PM3 next: memory limits and cron restarts, zero-downtime reloads, and free alerts and metrics."
 	path="/roadmap/"
 />
 
@@ -36,7 +36,7 @@
 			Where PM3 is, and where it is going.
 		</h1>
 		<p class="mt-4 max-w-2xl text-lg text-ink-200">
-			No dates, just order. 0.5.0 is being built now: one file in your repository and <code class="font-mono text-base text-white">pm3 apply</code> to deploy it. After that, in release order.
+			No dates, just order. 0.5.0 is out: one file in your repository and <code class="font-mono text-base text-white">pm3 apply</code> to deploy it. Next is 0.6.0.
 		</p>
 		<div class="mt-8 max-w-2xl">
 			<div class="flex h-2 overflow-hidden rounded-full bg-ink-700">
@@ -45,7 +45,7 @@
 			</div>
 			<div class="mt-3 flex flex-wrap gap-x-6 gap-y-1 font-mono text-xs text-ink-200">
 				<span>{count('shipped')} shipped</span>
-				<span>{count('next')} in progress</span>
+				{#if count('next')}<span>{count('next')} in progress</span>{/if}
 				<span>{count('planned')} planned</span>
 			</div>
 		</div>

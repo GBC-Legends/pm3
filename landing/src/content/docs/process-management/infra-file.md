@@ -6,8 +6,6 @@ order: 6
 
 # infra.pm3.kdl and pm3 apply
 
-> This page describes 0.5.0, which is not released yet. See the [roadmap](/docs/reference/roadmap/).
-
 `infra.pm3.kdl` is a file in your repository that describes every process of the project. `pm3 apply` reads it, shows what would change and makes the processes match it. New processes start, changed ones restart, the rest keep running.
 
 ```sh

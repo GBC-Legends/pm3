@@ -362,7 +362,7 @@ export class Pm3Sim {
 		}
 		const rest = all.slice(i);
 
-		if (rest[0] === '--version' || rest[0] === '-V') return [line('pm3 0.4.0')];
+		if (rest[0] === '--version' || rest[0] === '-V') return [line('pm3 0.5.0')];
 		if (rest.length === 0 || rest[0] === '--help' || rest[0] === '-h' || rest[0] === 'help') {
 			const sub = rest[0] === 'help' ? rest[1] : undefined;
 			const spec = sub ? findCommand(sub) : undefined;
@@ -1429,7 +1429,7 @@ export class Pm3Sim {
 		for (const [group, cmds] of groups) {
 			out.push(line(t(group, 'bold')));
 			for (const c of cmds) {
-				out.push(line('  ', t(c.name.padEnd(12), c.upcoming ? 'dim' : 'brand'), c.summary, c.upcoming ? t('  (0.5.0)', 'dim') : ''));
+				out.push(line('  ', t(c.name.padEnd(12), c.upcoming ? 'dim' : 'brand'), c.summary, c.upcoming ? t('  (upcoming)', 'dim') : ''));
 			}
 			out.push(line(''));
 		}
@@ -1449,7 +1449,7 @@ export class Pm3Sim {
 			line('  ', t('pm3 logs api', 'brand'), '                 read logs'),
 			line('  ', t('pm3 stop api wrker', 'brand'), '           one result line per process'),
 			line('  ', t('pm3 describe api', 'brand'), '             command, cwd, env names and log files'),
-			line('  ', t(`cat ${INFRA_FILE}`, 'brand'), '            a project file, coming in 0.5.0'),
+			line('  ', t(`cat ${INFRA_FILE}`, 'brand'), '            a project file: every process in one place'),
 			line('  ', t('pm3 apply --dry-run', 'brand'), '          what it would change; drop --dry-run to do it'),
 			line('  ', t('pm3 help <command>', 'brand'), '           options and examples'),
 			line('  ', t('clear', 'brand'), ', ', t('reset', 'brand'), '                 clear the screen / reset the demo'),

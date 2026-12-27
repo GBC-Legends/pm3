@@ -111,8 +111,8 @@
 				<code>pm3 start</code> also watches the first second for a crash unless you pass <code>--no-wait</code>.
 			</li>
 			<li class="note">
-				<strong class="text-white">Features.</strong> PM2 has cluster mode, watch mode and an ecosystem file; PM3 has
-				none of them. It keeps one strict KDL file per process instead of an ecosystem file. See the
+				<strong class="text-white">Features.</strong> PM2 has cluster mode and watch mode; PM3 has neither. Instead of
+				an ecosystem file it has <code>infra.pm3.kdl</code> and <code>pm3 apply</code>. See the
 				<a href="/roadmap/" class="link">roadmap</a>.
 			</li>
 			<li class="note">

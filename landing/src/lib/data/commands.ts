@@ -49,8 +49,6 @@ const targets = (help: string, required = true): ArgSpec => ({
 	help
 });
 
-const SOON = 'It comes with pm3 0.5.0, which is not released yet.';
-
 const BATCH =
 	'One line per process with the result and how long it took; a process that fails gets the reason and a hint under its line. The exit status is 1 if any target failed.';
 
@@ -404,8 +402,7 @@ export const COMMANDS: CommandSpec[] = [
 			{ command: 'pm3 apply --env production', note: 'With .env.production' },
 			{ command: 'pm3 apply --restart', note: 'After git pull, for new code' }
 		],
-		docs: '/docs/process-management/infra-file/',
-		upcoming: SOON
+		docs: '/docs/process-management/infra-file/'
 	},
 	{
 		name: 'export',
@@ -432,8 +429,7 @@ export const COMMANDS: CommandSpec[] = [
 			{ command: 'pm3 export -', note: 'Print it' },
 			{ command: 'pm3 export --only api,worker', note: 'Two processes' }
 		],
-		docs: '/docs/process-management/infra-file/#start-from-what-you-have',
-		upcoming: SOON
+		docs: '/docs/process-management/infra-file/#start-from-what-you-have'
 	},
 	{
 		name: 'import',
@@ -478,10 +474,10 @@ export const COMMANDS: CommandSpec[] = [
 				value: 'FILE',
 				kind: 'text',
 				placeholder: 'infra.pm3.kdl',
-				help: 'Write an infra file from the PM2 apps and stop or start nothing. Coming in 0.5.0.'
+				help: 'Write an infra file from the PM2 apps and stop or start nothing.'
 			},
-			{ flag: '--with-env', kind: 'flag', help: 'With --to: also write the variables of each app to .env.NAME. Coming in 0.5.0.' },
-			{ flag: '--force', kind: 'flag', help: 'With --to: replace files that exist. Coming in 0.5.0.' }
+			{ flag: '--with-env', kind: 'flag', help: 'With --to: also write the variables of each app to .env.NAME.' },
+			{ flag: '--force', kind: 'flag', help: 'With --to: replace files that exist.' }
 		],
 		examples: [
 			{ command: 'pm3 import --dry-run', note: 'See the plan first' },

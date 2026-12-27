@@ -11,13 +11,12 @@ export type RoadmapItem = {
 
 export const ROADMAP_STATUS: Record<RoadmapStatus, { label: string; note: string }> = {
 	shipped: { label: 'Shipped', note: 'In the current release.' },
-	next: { label: 'In progress: 0.5.0', note: 'Being built for the next release.' },
+	next: { label: 'In progress', note: 'Being built for the next release.' },
 	planned: { label: 'Planned', note: 'Agreed on, in release order.' }
 };
 
 /** What each planned release is about. */
 export const RELEASES: { version: string; theme: string }[] = [
-	{ version: '0.5.0', theme: 'infra.pm3.kdl: one-click deploy' },
 	{ version: '0.6.0', theme: 'Reliability without surprises' },
 	{ version: '0.7.0', theme: 'Zero downtime' },
 	{ version: '0.8.0', theme: 'Alerts and metrics, free' },
@@ -189,48 +188,41 @@ export const ROADMAP: RoadmapItem[] = [
 		tags: ['monitor', '0.4.0']
 	},
 
-	// 0.5.0, in progress
 	{
-		status: 'next',
-		release: '0.5.0',
+		status: 'shipped',
 		title: 'infra.pm3.kdl',
 		body: 'One file in your repository describes every process of the project, in the same strict KDL as the saved files: every setting required, a lost line is an error with its line number. Paths are relative to the file, so a checkout anywhere works.',
-		tags: ['config', 'deploy']
+		tags: ['config', 'deploy', '0.5.0']
 	},
 	{
-		status: 'next',
-		release: '0.5.0',
+		status: 'shipped',
 		title: 'pm3 apply with a plan',
 		body: 'pm3 apply reads infra.pm3.kdl, checks all of it first, then shows what changes: + new, ~ changed (and which setting), = unchanged. Only changed processes restart. --dry-run shows the plan and stops; nothing runs if any part of the file is invalid.',
-		tags: ['deploy', 'cli']
+		tags: ['deploy', 'cli', '0.5.0']
 	},
 	{
-		status: 'next',
-		release: '0.5.0',
+		status: 'shipped',
 		title: 'Ownership and --prune',
 		body: 'pm3 remembers which processes came from which infra file. pm3 apply --prune removes the ones you deleted from the file and never touches processes started by hand or by another project.',
-		tags: ['deploy']
+		tags: ['deploy', '0.5.0']
 	},
 	{
-		status: 'next',
-		release: '0.5.0',
+		status: 'shipped',
 		title: 'Environments without secrets in git',
 		body: 'Each process names its env file (.env, .env.production) relative to the infra file; pm3 apply --env production picks the variant. Values stay out of the repository; the process still sees only its own variables.',
-		tags: ['config', 'deploy']
+		tags: ['config', 'deploy', '0.5.0']
 	},
 	{
-		status: 'next',
-		release: '0.5.0',
+		status: 'shipped',
 		title: 'pm3 export and import into a file',
 		body: 'pm3 export writes infra.pm3.kdl from what runs now, and pm3 import --to infra.pm3.kdl turns a PM2 setup into one. Start from the server you have instead of a blank file.',
-		tags: ['deploy', 'migration']
+		tags: ['deploy', 'migration', '0.5.0']
 	},
 	{
-		status: 'next',
-		release: '0.5.0',
+		status: 'shipped',
 		title: 'One-click deploy recipe',
 		body: 'git pull && pm3 apply as the whole deploy: a documented GitHub Actions workflow over SSH, exit codes and --json output for CI, and a plan printed in the job log.',
-		tags: ['deploy', 'automation']
+		tags: ['deploy', 'automation', '0.5.0']
 	},
 
 	// 0.6.0
