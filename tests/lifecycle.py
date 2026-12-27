@@ -428,6 +428,16 @@ class Lifecycle(unittest.TestCase):
         self.assertIn('boom: bad config', text)
         self.assertIn('pm3 logs dies', text)
 
+    def test_start_by_name_starts_a_stopped_process(self):
+        self.start_app()
+        self.cli('stop', 'probe')
+        self.assertIn('✔ probe', self.cli('start', 'probe'))
+        self.wait_for(lambda: self.runs() == 2)
+        self.assertEqual(self.status(), 'running')
+        again = self.run_cli('start', 'probe')
+        self.assertEqual(again.returncode, 1)
+        self.assertIn("'probe' is already running", again.stderr)
+
     def test_options_after_the_program_like_pm2(self):
         self.cli('start', sys.executable, '-u', str(self.app), 'normal', 'x y',
                  '--name', 'late', '--no-wait', '--', '--name', 'kept')

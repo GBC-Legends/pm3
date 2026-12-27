@@ -163,6 +163,45 @@ pub fn start(opts: StartOptions) -> Result<()> {
         None => current.clone(),
     };
 
+    // `pm3 start api` with a saved process named api: start that one, as
+    // before, unless `api` is also a file here.
+    if args.is_empty()
+        && name.is_none()
+        && !start_helpers::has_path_separators(&program)
+        && !current.join(&program).exists()
+        && let Ok(list) = super::status::fetch()
+        && let Some(existing) = list
+            .iter()
+            .find(|p| p.name == program || p.id.to_string() == program)
+    {
+        if existing.status == crate::models::process::ProcessStatus::Running {
+            return Err(
+                ErrorReport::new(format!("'{}' is already running", existing.name))
+                    .detail("id", existing.id)
+                    .detail(
+                        "pid",
+                        existing
+                            .pid
+                            .map(|p| p.to_string())
+                            .unwrap_or_else(|| "-".into()),
+                    )
+                    .hint(format!("to restart it: pm3 restart {}", existing.name)),
+            );
+        }
+        let reply = batch::request(
+            Command::Restart {
+                targets: vec![existing.name.clone()],
+            },
+            &format!("starting {}", existing.name),
+        )?;
+        let reply = pm3_common::protocol::BatchReply {
+            action: "started".into(),
+            ..reply
+        };
+        batch::finish(&reply);
+        return Ok(());
+    }
+
     let path = Path::new(&program);
     let script = interpreter.is_some() || start_helpers::is_script_ext(path);
     let (exec_name, exec_args) = start_helpers::process_inputs(&interpreter, path, args, &program);
