@@ -272,23 +272,53 @@ pub fn start(opts: StartOptions) -> Result<()> {
 
 /// Polls the new process for about a second; a report if it died.
 pub(crate) fn watch_first_second(name: &str) -> Option<ErrorReport> {
-    let _spin = ui::Spinner::start(format!("watching {name}"));
-    let until = Instant::now() + Duration::from_millis(1200);
-    let mut info = None;
-    while Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(200));
-        let reply = send_command(Command::Describe {
-            target: name.into(),
-        })
-        .ok()?;
-        let v: serde_json::Value = serde_json::from_str(&reply).ok()?;
-        let status = v["status"].as_str().unwrap_or("").to_string();
-        if status != "running" {
-            info = Some(v);
-            break;
-        }
+    watch_first_second_of(&[name.to_string()], false)
+        .pop()
+        .map(|(_, report)| report)
+}
+
+/// Polls new processes for about a second; a report for each that died.
+/// `may_finish`: one that ended with code 0 and is not to be restarted is fine.
+pub(crate) fn watch_first_second_of(
+    names: &[String],
+    may_finish: bool,
+) -> Vec<(String, ErrorReport)> {
+    let mut dead = Vec::new();
+    if names.is_empty() {
+        return dead;
     }
-    let info = info?;
+    let _spin = ui::Spinner::start(format!("watching {}", names.join(", ")));
+    let until = Instant::now() + Duration::from_millis(1200);
+    let mut watched = names.to_vec();
+    while Instant::now() < until && !watched.is_empty() {
+        std::thread::sleep(Duration::from_millis(200));
+        let Ok(list) = super::status::fetch() else {
+            return dead;
+        };
+        watched.retain(|name| {
+            let running = list.iter().any(|p| {
+                p.name == *name && p.status == crate::models::process::ProcessStatus::Running
+            });
+            if running {
+                return true;
+            }
+            let info = send_command(Command::Describe {
+                target: name.clone(),
+            })
+            .ok()
+            .and_then(|reply| serde_json::from_str::<serde_json::Value>(&reply).ok());
+            if let Some(info) = info
+                && !(may_finish && info["status"] == "exited" && info["exit_code"] == 0)
+            {
+                dead.push((name.clone(), death_report(name, &info)));
+            }
+            false
+        });
+    }
+    dead
+}
+
+fn death_report(name: &str, info: &serde_json::Value) -> ErrorReport {
     let code = info["exit_code"]
         .as_i64()
         .or_else(|| info["last_exit"].as_i64());
@@ -307,10 +337,8 @@ pub(crate) fn watch_first_second(name: &str) -> Option<ErrorReport> {
     if let Some(file) = info["logs"]["stderr"].as_str() {
         r = r.detail("stderr log", file);
     }
-    Some(
-        r.hint(format!("full output: pm3 logs {name} --nostream -n 100"))
-            .hint(format!("definition and environment: pm3 describe {name}")),
-    )
+    r.hint(format!("full output: pm3 logs {name} --nostream -n 100"))
+        .hint(format!("definition and environment: pm3 describe {name}"))
 }
 
 /// The last `n` stderr lines (the daemon flushes its buffer first).

@@ -360,6 +360,9 @@ impl TcpCommandHandler {
             }
             Command::Dump => Self::ask(tx, |reply| RunnerCommand::Dump { reply }).await,
             Command::Revive => Self::ask(tx, |reply| RunnerCommand::Revive { reply }).await,
+            Command::Apply(request) => {
+                Self::ask(tx, |reply| RunnerCommand::Apply { request, reply }).await
+            }
             Command::Logs {
                 targets,
                 lines,

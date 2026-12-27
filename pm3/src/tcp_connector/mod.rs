@@ -1,6 +1,8 @@
+pub mod apply;
 pub mod batch;
 pub mod check;
 pub mod describe;
+pub mod export;
 pub mod import;
 pub mod logs;
 pub mod metrics;
@@ -11,7 +13,7 @@ pub mod status;
 use crate::ui;
 use crate::utils::config::Config;
 use pm3_common::crypto::DecryptError;
-use pm3_common::protocol::{Command, ErrorReport, Request, decode_reply};
+use pm3_common::protocol::{Command, ErrorReport, MAX_REQUEST_BYTES, Request, decode_reply};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::TcpStream;
 use std::path::Path;
@@ -71,7 +73,7 @@ pub fn read_error(e: std::io::Error, what: &str) -> ErrorReport {
             let mut r = ErrorReport::new("the daemon did not answer in time")
                 .detail("request", what)
                 .hint("wait longer: pm3 --timeout 300 ...");
-            if matches!(what, "stop" | "restart" | "delete" | "revive") {
+            if matches!(what, "stop" | "restart" | "delete" | "revive" | "apply") {
                 r = r.hint("stopping waits up to kill-timeout-ms (5 s by default) for each process to exit");
             }
             service_hints(r)
@@ -99,6 +101,7 @@ fn command_name(cmd: &Command) -> &'static str {
         Command::Describe { .. } => "describe",
         Command::Dump => "save",
         Command::Revive => "revive",
+        Command::Apply(_) => "apply",
     }
 }
 
@@ -111,6 +114,18 @@ pub fn open_command_stream(cmd: Command) -> Result<(BufReader<TcpStream>, [u8; 3
     let _ = stream.set_read_timeout(reply_timeout(&cmd));
     let what = command_name(&cmd);
     let line = Request::new(cmd).to_wire_line(&key);
+    if line.len() > MAX_REQUEST_BYTES {
+        // The daemon would drop the connection without a word.
+        return Err(ErrorReport::new("the request is too large for the daemon")
+            .detail("request", what)
+            .detail(
+                "size",
+                format!("{} bytes, at most {MAX_REQUEST_BYTES}", line.len()),
+            )
+            .hint(
+                "arguments and environment variables are part of it; move large values into files",
+            ));
+    }
     stream
         .write_all(line.as_bytes())
         .and_then(|_| stream.flush())
@@ -139,7 +154,8 @@ fn reply_timeout(cmd: &Command) -> Option<Duration> {
         Command::Stop { .. }
         | Command::Restart { .. }
         | Command::Delete { .. }
-        | Command::Revive => Some(Duration::from_secs(120)),
+        | Command::Revive
+        | Command::Apply(_) => Some(Duration::from_secs(120)),
         _ => Some(Duration::from_secs(10)),
     }
 }

@@ -4,7 +4,7 @@
 //! from pm3 and start it in PM2 again. The PM2 definitions are left in place
 //! (stopped) unless `--delete-from-pm2`.
 
-use crate::tcp_connector::{Result, batch, send_command, start};
+use crate::tcp_connector::{Result, batch, export, send_command, start};
 use crate::ui;
 use crate::utils::start_helpers::search_in_path;
 use crossterm::style::Color;
@@ -26,6 +26,8 @@ pub struct ImportOptions {
     pub delete_from_pm2: bool,
     pub pm2: String,
     pub yes: bool,
+    /// Write an infra file instead of moving anything.
+    pub to: Option<export::Target>,
 }
 
 /// One PM2 app, translated.
@@ -410,6 +412,9 @@ pub fn run(opts: ImportOptions) -> Result<()> {
             problems.push(r);
         }
     }
+    if let Some(target) = &opts.to {
+        return write_infra(plans, problems, target);
+    }
     // Names already taken in pm3 would start the old pm3 definition instead.
     let existing: Vec<String> = super::status::fetch()?
         .into_iter()
@@ -519,6 +524,62 @@ pub fn run(opts: ImportOptions) -> Result<()> {
         }
     } else {
         batch::finish(&reply);
+    }
+    Ok(())
+}
+
+/// `--to`: the plans as an infra file. Nothing is started or stopped, and
+/// the pm3 daemon is not needed. An app that cannot be translated is an
+/// error, not a gap in the file.
+fn write_infra(
+    plans: Vec<Plan>,
+    problems: Vec<ErrorReport>,
+    target: &export::Target,
+) -> Result<()> {
+    if !problems.is_empty() {
+        let mut report =
+            ErrorReport::new("not every PM2 app can be translated; nothing was written");
+        for p in &problems {
+            report = report.detail("problem", p);
+            report.hints.extend(p.hints.iter().cloned());
+        }
+        report.hints.dedup();
+        return Err(report.hint("or name the apps to take: pm3 import APP ... --to FILE"));
+    }
+    if plans.is_empty() {
+        return Err(ErrorReport::new("nothing to import").hint("list PM2 apps with: pm2 ls"));
+    }
+    let mut processes: Vec<ProcessConfig> = Vec::new();
+    for plan in plans {
+        let mut cfg = plan.config;
+        cfg.active = plan.online;
+        let name = cfg.proc_name.clone();
+        for w in &plan.warnings {
+            eprintln!("{} {name}: {w}", ui::paint_err(ui::WARN, Color::Yellow));
+        }
+        match processes.iter().find(|p| p.proc_name == name) {
+            None => processes.push(cfg),
+            // PM2 lists every instance of a cluster as an app of its own.
+            Some(first) if first.exec_name == cfg.exec_name && first.exec_args == cfg.exec_args => {
+                eprintln!(
+                    "{} {name}: PM2 runs several instances; the file has one process",
+                    ui::paint_err(ui::WARN, Color::Yellow)
+                );
+            }
+            Some(_) => {
+                return Err(ErrorReport::new(format!(
+                    "two different PM2 apps would both be named '{name}'; nothing was written"
+                ))
+                .hint("rename one in PM2 first: pm2 restart ID --name NEW"));
+            }
+        }
+    }
+    export::write(processes, target)?;
+    if !ui::json() && target.file.as_os_str() != "-" {
+        println!(
+            "{} stop the apps in PM2, then: pm3 apply",
+            ui::paint("next:", Color::Cyan)
+        );
     }
     Ok(())
 }

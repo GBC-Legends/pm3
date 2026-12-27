@@ -43,9 +43,17 @@ systemctl status pm3-ubuntu
 pm3 list
 ```
 
+## Updating from 0.4 to 0.5
+
+> 0.5.0 is not released yet.
+
+Saved process files keep working: `format=2` files are read as they are. The next `pm3 save` or `pm3 apply` writes them as `format=3`, with two more settings that say which [infra file](/docs/process-management/infra-file/) a process belongs to. pm3 0.4 cannot read `format=3`, so copy `~/.pm3/configs` first if you may want to go back.
+
+Two restarts of the same process at the same time used to be able to leave two copies of it running. They now happen one after the other.
+
 ## Updating from 0.3 to 0.4
 
-Saved process files keep working. Files written by 0.3 have no `format=` on the `process` line and may leave out `args` and `max-log-size-mb`; the daemon loads them with the old defaults for those two and rewrites them as `format=2` files, in which every setting is required. Run `pm3 check` to see the state of each file. See [Save and revive](/docs/process-management/save-and-revive/#older-saved-files).
+Saved process files keep working. Files written by 0.3 have no `format=` on the `process` line and may leave out `args` and `max-log-size-mb`; the daemon loads them with the old defaults for those two and rewrites them with every setting, all of which are then required. Run `pm3 check` to see the state of each file. See [Save and revive](/docs/process-management/save-and-revive/#older-saved-files).
 
 `pm3 start` keeps accepting its options before or after the program. Flags it does not know go to the program, and everything after `--` goes to the program unchanged — the way to pass the program a flag pm3 also has: `pm3 start app.js --name api -- --name x`.
 

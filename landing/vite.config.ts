@@ -6,7 +6,7 @@ import { createHighlighter } from 'shiki';
 import { defineConfig } from 'vite';
 
 const theme = 'github-dark-default';
-const langs = ['sh', 'bash', 'shell', 'ini', 'toml', 'json', 'kdl', 'text', 'js', 'python'];
+const langs = ['sh', 'bash', 'shell', 'ini', 'toml', 'json', 'kdl', 'yaml', 'text', 'js', 'python'];
 const shiki = await createHighlighter({ themes: [theme], langs });
 const loaded = new Set(shiki.getLoadedLanguages());
 

@@ -123,6 +123,8 @@ pm3 describe NAME                       # show
 pm3 metrics NAME --since 300
 pm3 monit                               # full-screen monitor
 pm3 save | revive | check               # persistence
+pm3 apply [FILE]                        # make processes match infra.pm3.kdl
+pm3 export [FILE]                       # write infra.pm3.kdl from what runs now
 pm3 import                              # move apps from PM2
 pm3 completions bash|zsh|fish|powershell|elvish
 ```
@@ -216,13 +218,13 @@ are told to update.
 #### Global options
 
 - `--json`: machine-readable output for `list`, `describe`, `metrics`, `check`,
-  `import --dry-run` and the batch commands. Errors become
+  `apply`, `export`, `import --dry-run` and the batch commands. Errors become
   `{"ok":false,"error":{"message":...,"details":...,"hints":...}}` with exit
   status 1.
 - `--no-color`: no colours. Also off with `NO_COLOR=1`, `TERM=dumb`, or when the
   output is not a terminal.
 - `--timeout DURATION`: how long to wait for the daemon (`30s`, `2m`). Default
-  10 s, 2 minutes for `stop`, `restart`, `delete` and `revive`.
+  10 s, 2 minutes for `stop`, `restart`, `delete`, `revive` and `apply`.
 
 #### Shell completions
 
@@ -255,6 +257,59 @@ PM2 definitions are left stopped unless `--delete-from-pm2`; `--pm2 PATH` names
 the pm2 binary. At the end pm3 saves its list and prints the next steps
 (`pm2 save`, `pm2 delete NAME`, `pm2 unstartup`).
 
+`pm3 import --to infra.pm3.kdl` writes a project file (below) from the PM2 apps
+instead, and stops or starts nothing.
+
+### Projects: infra.pm3.kdl
+
+One file in the repository describes every process of a project:
+
+```kdl
+process "api" format=3 {
+    exec "node"
+    args "server.js" "--port" "3000"
+    cwd "."
+    active #true
+    restart autorestart=#true max-restarts=15 min-uptime-ms=1000
+    kill-timeout-ms 5000
+    max-log-size-mb 10
+    env-file ".env"
+}
+```
+
+The rules are those of the saved files (see below): every setting is required,
+and a lost line is an error with its line number. `cwd`, `env-file` (`#null` for
+none) and an `exec` with a slash are relative to the file; an `exec` without one
+is looked up in `PATH`. `args` are passed as written. `id=` and `infra-file` are
+refused: the daemon numbers processes, and the owner is the file itself.
+
+```sh
+pm3 apply --dry-run                 # the plan only
+pm3 apply                           # + new, ~ changed (restarts), = unchanged
+pm3 apply --env production          # .env.production instead of .env
+pm3 apply --prune                   # also delete what left the file
+git pull && pm3 apply --restart     # new code: restart the unchanged ones too
+```
+
+- The whole file is checked first, including programs, directories and env
+  files. If anything is wrong, every problem is listed and nothing changes.
+- New definitions are written to `~/.pm3/configs` atomically before any
+  application is restarted, so they survive a reboot without `pm3 save`.
+- The exit status is 1 on any error, also when a process does not survive its
+  first second. `--json` prints the plan and the results.
+- The variables of the env file, on top of the usual base, become the process's
+  whole `.env`. The plan names changed variables and never shows values. With
+  `--env NAME` the variant must exist; nothing is merged or fallen back to.
+- A process belongs to the infra file it came from, by its full path.
+  `--prune` deletes only processes of this file. A name taken by a process
+  started by hand, or by another file, is an error; `--adopt` takes it over.
+
+`pm3 export [FILE] [--only NAME,...]` writes the file from the running
+processes. Variables stay out of it: `--with-env` writes them to `.env.NAME`
+files next to it (mode 0600). `pm3 check infra.pm3.kdl` checks a file without
+the daemon. A GitHub Actions recipe is in the
+[documentation](https://pm3.stegailo.com/docs/process-management/infra-file/).
+
 ### Restarts and stopping
 
 An application that exits on its own is restarted automatically, after a delay
@@ -280,7 +335,7 @@ across `pm3 save`, `pm3 revive` and daemon restarts.
 ```kdl
 // pm3 process definition. Edit it, then run `pm3 revive`.
 // Environment variables: ~/.pm3/processes/api/.env
-process "api" format=2 id=3 {
+process "api" format=3 id=3 {
     exec "/usr/bin/node"
     args "/srv/api/server.js" "--motd" "hello world"
     cwd "/srv/api"
@@ -288,12 +343,16 @@ process "api" format=2 id=3 {
     restart autorestart=#true max-restarts=15 min-uptime-ms=1000
     kill-timeout-ms 5000
     max-log-size-mb 10
+    env-file #null
+    infra-file #null
 }
 ```
 
 The format is strict. Every setting is required, each exactly once: `exec`,
 `args` (a bare `args` line when there are none), `cwd`, `active`, `restart`
-with all three properties, `kill-timeout-ms` and `max-log-size-mb`. A file that
+with all three properties, `kill-timeout-ms`, `max-log-size-mb`, and
+`env-file` and `infra-file`, which say where `pm3 apply` took the process from
+(`#null` for one started by hand). A file that
 lost a line must never silently become a different process, as it would in a
 format where a missing key falls back to a default. A missing or repeated
 setting, an unknown one (with a "did you mean"), a value out of range
@@ -301,10 +360,13 @@ setting, an unknown one (with a "did you mean"), a value out of range
 `min-uptime-ms` at most 86400000, `max-log-size-mb` 1 to 65535) or a process
 name that does not match the file name is an error with its line number.
 
-Files without `format=` were written by pm3 0.3, which left out `args` when
-empty and `max-log-size-mb` at its default: they still load with those two
-defaults, everything else is still required, and the daemon rewrites them as
-`format=2`. A higher format number is refused as written by a newer pm3.
+Files with `format=2` were written by pm3 0.4 and have no `env-file` and
+`infra-file`; everything else is required. The daemon reads them as they are, and
+the next `pm3 save` or `pm3 apply` writes `format=3`, which 0.4 cannot read. Files
+without `format=` were written by pm3 0.3, which left out `args` when empty and
+`max-log-size-mb` at its default: they still load with those two defaults, and
+the daemon rewrites them. A higher format number is refused as written by a
+newer pm3.
 
 Files are written atomically (temporary file, fsync, rename), and `pm3 save`
 swaps the whole directory at once, keeping the previous set in
@@ -317,8 +379,8 @@ with status 1 if any is invalid:
 ```text
 ✔ api.kdl  /usr/bin/node · active
 ✖ worker.kdl
-    line 7: unknown setting 'kill-timout-ms' (did you mean 'kill-timeout-ms'?); settings: exec, args, cwd, active, restart, kill-timeout-ms, max-log-size-mb
-2 checked, 1 invalid · pm3 revive changes nothing while a file is invalid
+    line 7: unknown setting 'kill-timout-ms' (did you mean 'kill-timeout-ms'?); settings: exec, args, cwd, active, restart, kill-timeout-ms, max-log-size-mb, env-file, infra-file
+2 checked, 1 invalid · pm3 revive and pm3 apply change nothing while a file is invalid
 ```
 
 `pm3 revive` is all or nothing: if any file is invalid, nothing is stopped or

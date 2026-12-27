@@ -92,6 +92,28 @@ pm2 unstartup     # stop PM2 starting at boot, when nothing is left in it
 
 `--delete-from-pm2` deletes each app from PM2 right after it runs under PM3, instead of leaving it stopped.
 
+## Into an infra file
+
+> New in 0.5.0, which is not released yet.
+
+If the project lives in a git repository, you can turn its PM2 apps into an [`infra.pm3.kdl`](/docs/process-management/infra-file/) instead of moving them right away:
+
+```sh
+cd /srv/shop
+pm3 import api worker --to infra.pm3.kdl --with-env
+```
+
+This stops and starts nothing, in PM2 or in PM3, and does not need the PM3 daemon. Values of variables are not written to the infra file. `--with-env` puts them in `.env.api` and `.env.worker` next to it, readable only by you; without it, pm3 lists the variables each file needs. Keep those files out of git.
+
+Look through both: PM2 stores the whole environment of the shell an app was started from, so there may be variables you do not need. When you are ready to switch, stop the apps in PM2 to free their ports, then apply:
+
+```sh
+pm2 stop api worker
+pm3 apply
+```
+
+`--to -` prints the file instead of writing it. If an app cannot be translated, nothing is written.
+
 ## Options
 
 | Option | Meaning |
@@ -102,11 +124,14 @@ pm2 unstartup     # stop PM2 starting at boot, when nothing is left in it
 | `--pm2 PATH` | The `pm2` command to run. Default: `pm2`. |
 | `--delete-from-pm2` | Delete each app from PM2 once it runs under PM3. |
 | `-y`, `--yes` | Do not ask before stopping PM2 apps. |
+| `--to FILE` | Write an infra file and change nothing else (0.5.0). |
+| `--with-env` | With `--to`: also write the variables of each app to `.env.NAME`. |
+| `--force` | With `--to`: replace files that exist. |
 | `--json` | Print the plan (with `--dry-run`) or the results as JSON. |
 
 ## Differences to keep in mind
 
 - As in PM2, `pm3 start server.js --name api --port 3000` works: pm3 takes the options it knows (`--name`) and passes the others (`--port 3000`) to the program. To pass the program a flag pm3 also has, put it after `--`: `pm3 start app.js --name api -- --name x`.
 - Each process gets only the variables in its own `.env` file; nothing is inherited from your shell or the daemon. See [Environment variables](/docs/configuration/environment/).
-- There is no ecosystem file. Each process has its own [KDL file](/docs/process-management/save-and-revive/#the-saved-files), written by `pm3 save` and checked by `pm3 check`.
+- Each process has its own [KDL file](/docs/process-management/save-and-revive/#the-saved-files), written by `pm3 save` and checked by `pm3 check`. The counterpart of an ecosystem file is [`infra.pm3.kdl`](/docs/process-management/infra-file/), coming in 0.5.0: it is data, not JavaScript, and every setting is required.
 - `pm3 reload` is an alias of `pm3 restart`, not a zero-downtime reload.

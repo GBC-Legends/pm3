@@ -1,3 +1,4 @@
+use pm3_common::protocol::ApplyRequest;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
@@ -55,6 +56,10 @@ pub enum RunnerCommand {
         reply: oneshot::Sender<anyhow::Result<String>>,
     },
     Revive {
+        reply: oneshot::Sender<anyhow::Result<String>>,
+    },
+    Apply {
+        request: ApplyRequest,
         reply: oneshot::Sender<anyhow::Result<String>>,
     },
 }

@@ -10,14 +10,14 @@ The full list of shipped work is on the [roadmap page](/roadmap/). Follow the [G
 
 ## 0.5.0: infra.pm3.kdl, in progress
 
-One file in your repository describes every process of the project, and `pm3 apply` deploys it.
+One file in your repository describes every process of the project, and `pm3 apply` deploys it. How it works is on the page [infra.pm3.kdl and pm3 apply](/docs/process-management/infra-file/).
 
 - **`infra.pm3.kdl`** uses the same strict KDL as the [saved files](/docs/process-management/save-and-revive/#the-saved-files): every setting required, a lost line is an error with its line number. Paths are relative to the file.
-- **`pm3 apply`** checks the whole file first, prints a plan (`+` new, `~` changed with the setting that changed, `=` unchanged) and restarts only what changed. `--dry-run` prints the plan and stops.
+- **`pm3 apply`** checks the whole file first, prints a plan (`+` new, `~` changed with the setting that changed, `=` unchanged) and restarts only what changed. `--dry-run` prints the plan and stops; `--restart` also restarts the unchanged ones, for new code.
 - **Ownership and `--prune`**: pm3 remembers which processes came from which file; `--prune` removes those you deleted from it and never touches others.
 - **Environments**: each process names its env file relative to the infra file; `pm3 apply --env production` picks `.env.production`. Values stay out of git.
 - **`pm3 export`** writes the file from what runs now; `pm3 import --to infra.pm3.kdl` does it from PM2.
-- **One-click deploy**: `git pull && pm3 apply`, with a GitHub Actions recipe, exit codes and `--json` for CI.
+- **One-click deploy**: `git pull && pm3 apply`, with a [GitHub Actions recipe](/docs/process-management/infra-file/#deploy-from-github-actions), exit codes and `--json` for CI.
 
 ## Planned
 

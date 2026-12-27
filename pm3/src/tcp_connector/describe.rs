@@ -98,6 +98,16 @@ fn render(info: &Value) -> String {
         },
     ));
     rows.push(("env file", text(&info["env_file"])));
+    if let Some(file) = cfg["infra_file"].as_str() {
+        rows.push(("infra file", file.into()));
+        rows.push((
+            "variables from",
+            cfg["env_file"]
+                .as_str()
+                .unwrap_or("- (no env-file)")
+                .to_string(),
+        ));
+    }
     rows.push((
         "autorestart",
         format!(

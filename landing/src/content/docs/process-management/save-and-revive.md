@@ -27,7 +27,7 @@ Each process has its own file, and the file name must be the process name: the p
 ```kdl
 // pm3 process definition. Edit it, then run `pm3 revive`.
 // Environment variables: ~/.pm3/processes/api/.env
-process "api" format=2 id=3 {
+process "api" format=3 id=3 {
     exec "/usr/bin/node"
     args "/srv/api/server.js" "--motd" "hello world"
     cwd "/srv/api"
@@ -35,12 +35,16 @@ process "api" format=2 id=3 {
     restart autorestart=#true max-restarts=15 min-uptime-ms=1000
     kill-timeout-ms 5000
     max-log-size-mb 10
+    env-file #null
+    infra-file #null
 }
 ```
 
+This is the format of 0.5.0. Files written by 0.4 say `format=2` and do not have the last two lines; see [older saved files](#older-saved-files).
+
 Each argument is its own string, so spaces inside one argument are preserved. A process without arguments has a bare `args` line.
 
-**In `format=2` files every setting is required, each exactly once.** There are no defaults to fall back on: a file that lost a line — through a bad edit, a cut-off copy or a full disk — must never quietly turn into a different process. In formats where a missing key falls back to a default, deleting the `active` line or the `restart` line would still load and silently change how the process runs. In PM3 it is an error that names the missing setting.
+**Every setting is required, each exactly once.** There are no defaults to fall back on: a file that lost a line — through a bad edit, a cut-off copy or a full disk — must never quietly turn into a different process. In formats where a missing key falls back to a default, deleting the `active` line or the `restart` line would still load and silently change how the process runs. In PM3 it is an error that names the missing setting.
 
 | Setting | Meaning | Allowed values |
 | --- | --- | --- |
@@ -51,8 +55,10 @@ Each argument is its own string, so spaces inside one argument are preserved. A 
 | `restart` | [Automatic restarts](/docs/process-management/start/#automatic-restarts): on or off, how many quick exits in a row are allowed, and how long a run must last to count as healthy. All three properties are required. | `autorestart=#true` or `#false`; `max-restarts` 0 to 10 000; `min-uptime-ms` 0 to 86 400 000 (one day). |
 | `kill-timeout-ms` | How long `pm3 stop` waits after `SIGTERM` before `SIGKILL`. | 0 to 3 600 000 (one hour). |
 | `max-log-size-mb` | The [log rotation](/docs/monitoring/logs/#log-rotation) size. | 1 to 65 535. |
+| `env-file` | The project's env file [`pm3 apply`](/docs/process-management/infra-file/#environments) took the variables from. A record only: the process reads its own `.env`. | An absolute path, or `#null` for a process started by hand. |
+| `infra-file` | The [infra file](/docs/process-management/infra-file/#whose-process-it-is) the process belongs to. | An absolute path, or `#null` for a process started by hand. |
 
-On the `process` line, `format=2` is the version of the file format and `id` is the process id. `id` may be left out, and the daemon then gives the process a free one. A process keeps its id across `pm3 save`, `pm3 revive` and daemon restarts.
+On the `process` line, `format=3` is the version of the file format and `id` is the process id. `id` may be left out, and the daemon then gives the process a free one. A process keeps its id across `pm3 save`, `pm3 revive` and daemon restarts.
 
 Environment variables are not part of the file: they live in the process's own [`.env`](/docs/configuration/environment/).
 
@@ -67,6 +73,8 @@ Each of these is an error with the line number:
 - a process name that does not match the file name;
 - broken KDL, such as an unclosed `{` or a cut-off string.
 
+To change a process that belongs to an infra file, edit the infra file and run `pm3 apply`: apply overwrites changes made here.
+
 ## Check the files
 
 ```sh
@@ -79,15 +87,15 @@ pm3 check ~/.pm3/configs/api.kdl
 ```text
 ✔ api.kdl  /usr/bin/node · active
 ✖ worker.kdl
-    line 7: unknown setting 'kill-timout-ms' (did you mean 'kill-timeout-ms'?); settings: exec, args, cwd, active, restart, kill-timeout-ms, max-log-size-mb
+    line 7: unknown setting 'kill-timout-ms' (did you mean 'kill-timeout-ms'?); settings: exec, args, cwd, active, restart, kill-timeout-ms, max-log-size-mb, env-file, infra-file
 ✖ web.kdl
     line 1: process "web" is missing 'kill-timeout-ms': every setting must be present (a lost line is not filled in with a default)
 ✖ cron.kdl
     line 8: max-log-size-mb must be 1 to 65535, not 0
-4 checked, 3 invalid · pm3 revive changes nothing while a file is invalid
+4 checked, 3 invalid · pm3 revive and pm3 apply change nothing while a file is invalid
 ```
 
-It exits with status 1 if any file is invalid, so it can guard a deploy script. With `--json` it prints one object per file. A file in the 0.3 format is valid and marked `pm3 0.3 format, rewritten as format=2 when the daemon loads it`; `NAME.json` and `NAME.proc` files from [older versions](#older-saved-files) are listed as converted on the next revive.
+It exits with status 1 if any file is invalid, so it can guard a deploy script. With `--json` it prints one object per file. A file in the 0.3 format is valid and marked `pm3 0.3 format, rewritten when the daemon loads it`; `NAME.json` and `NAME.proc` files from [older versions](#older-saved-files) are listed as converted on the next revive.
 
 ## Restore at boot
 
@@ -113,7 +121,9 @@ Use it to roll back after experimenting, to apply edits to the saved files, or a
 
 ## Older saved files
 
-Files saved by 0.3 have no `format=` on the `process` line. In them `args` and `max-log-size-mb` may be missing — 0.3 left them out when they were empty or at the default — and take the old defaults; every other setting is still required. The daemon rewrites such a file as `format=2` when it loads it, and `pm3 check` marks it as `pm3 0.3 format`. A file with a higher `format` number was written by a newer pm3 and is refused, with a request to update.
+Files saved by 0.4 say `format=2`. They have no `env-file` and `infra-file`, because 0.4 has no `pm3 apply`; every other setting is required, as before. The daemon reads them as they are, and the next `pm3 save` or `pm3 apply` writes `format=3`. pm3 0.4 cannot read `format=3` files, so keep a copy of `~/.pm3/configs` if you may want to go back to it.
+
+Files saved by 0.3 have no `format=` on the `process` line. In them `args` and `max-log-size-mb` may be missing — 0.3 left them out when they were empty or at the default — and take the old defaults; every other setting is still required. The daemon rewrites such a file in its own format when it loads it, and `pm3 check` marks it as `pm3 0.3 format`. A file with a higher `format` number was written by a newer pm3 and is refused, with a request to update.
 
 Definitions saved by older versions — `NAME.json` from 0.2, `NAME.proc` from 0.1 — are converted when the daemon reads them: each is written as `NAME.kdl`, its environment variables are moved into the process's `.env`, and the old file is removed. A file that cannot be read is skipped with a message in the daemon log.
 

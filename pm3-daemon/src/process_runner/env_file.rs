@@ -6,12 +6,14 @@
 //! The file is created on `pm3 start` (or when an older config is migrated)
 //! with a base taken from the daemon's environment: PATH, HOME, locale and
 //! the like, the app defaults of `pm3.env`, `PYTHONUNBUFFERED=1`, then the
-//! `--env` values. After that it belongs to the user.
+//! `--env` values. After that it belongs to the user, except for processes
+//! of an infra file: `pm3 apply` writes theirs from the project's env file.
 //!
 //! Format: `KEY=value` lines, optional `export `, `#` comments, values in
 //! double quotes (with `\n`, `\t`, `\"`, `\\`, `\$` escapes) or single quotes
 //! (literal). No `$VAR` expansion: what is written is what the process gets.
 
+use crate::utils::pm3_safe_cfg_handler::Staged;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -56,24 +58,16 @@ pub fn path(proc_name: &str) -> PathBuf {
 
 pub use pm3_common::envfile::{line, parse};
 
-fn write_private(path: &Path, text: &str) -> io::Result<()> {
+fn stage_text(path: PathBuf, text: &str) -> io::Result<Staged> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let tmp = path.with_extension("env.tmp");
-    {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&tmp)?;
-        io::Write::write_all(&mut file, text.as_bytes())?;
-        file.sync_all()?;
-    }
-    std::fs::rename(&tmp, path)
+    Staged::write(path, tmp, text, true)
+}
+
+fn write_private(path: &Path, text: &str) -> io::Result<()> {
+    stage_text(path.to_path_buf(), text)?.commit()
 }
 
 /// The base a new file starts from.
@@ -89,15 +83,61 @@ fn base() -> BTreeMap<String, String> {
     vars
 }
 
+/// The whole environment of a process from an infra file: the base, then the
+/// variables of its env file on top.
+pub fn with_base(vars: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut all = base();
+    all.extend(vars);
+    all
+}
+
+/// Prepares the `.env` of a process from an infra file, replacing all of it.
+pub fn stage(
+    proc_name: &str,
+    vars: &BTreeMap<String, String>,
+    source: Option<&Path>,
+) -> io::Result<Staged> {
+    let mut text = String::from(
+        "# Environment of this process, and all of it: nothing else is inherited.\n\
+         # Written by `pm3 apply`, which replaces this file: change the project's env file.\n",
+    );
+    if let Some(source) = source {
+        text.push_str(&format!("# Variables from: {:?}\n", source));
+    }
+    push_vars(&mut text, vars);
+    stage_text(path(proc_name), &text)
+}
+
+/// What the process's file has now; nothing if it is missing or unreadable.
+pub fn read_or_empty(proc_name: &str) -> BTreeMap<String, String> {
+    std::fs::read_to_string(path(proc_name))
+        .ok()
+        .and_then(|text| parse(&text).ok())
+        .unwrap_or_default()
+}
+
+/// The variables that are not just the base a new file gets.
+pub fn custom_keys(vars: &BTreeMap<String, String>) -> Vec<String> {
+    let base = base();
+    vars.iter()
+        .filter(|(k, v)| base.get(*k) != Some(v))
+        .map(|(k, _)| k.clone())
+        .collect()
+}
+
+fn push_vars(text: &mut String, vars: &BTreeMap<String, String>) {
+    for (k, v) in vars {
+        text.push_str(&line(k, v));
+        text.push('\n');
+    }
+}
+
 fn render(vars: &BTreeMap<String, String>) -> String {
     let mut text = String::from(
         "# Environment of this process, and all of it: nothing else is inherited.\n\
          # Edit it, then `pm3 restart NAME`. KEY=value per line; no $VAR expansion.\n",
     );
-    for (k, v) in vars {
-        text.push_str(&line(k, v));
-        text.push('\n');
-    }
+    push_vars(&mut text, vars);
     text
 }
 

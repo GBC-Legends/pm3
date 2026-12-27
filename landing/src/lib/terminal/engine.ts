@@ -9,6 +9,7 @@ import {
 	type CommandSpec,
 	type OptionSpec
 } from '#lib/data/commands.ts';
+import { DEMO_ENV_FILES, DEMO_INFRA, INFRA_FILE, renderInfra, settingsOf, type Def } from './infra.ts';
 
 export type Tone = 'ok' | 'err' | 'warn' | 'dim' | 'brand' | 'head' | 'cyan' | 'bold';
 /** `pre` on the first segment keeps the line from wrapping (tables). */
@@ -37,6 +38,9 @@ type Proc = {
 	running: boolean;
 	autorestart: boolean;
 	killTimeoutMs: number;
+	/** Absolute paths, for a process that pm3 apply created or took over. */
+	infraFile?: string;
+	envFile?: string;
 	pid: number;
 	startedAt: number;
 	cpu: number;
@@ -161,6 +165,9 @@ const SAMPLE_LOGS: LogLine[] = [
 export class Pm3Sim {
 	procs: Proc[] = [];
 	saved: Saved[] | null = null;
+	/** The demo's infra.pm3.kdl and the env files next to it. */
+	infra: Def[] = [...DEMO_INFRA];
+	envFiles: Record<string, Record<string, string>> = { ...DEMO_ENV_FILES };
 	nextId = 1;
 	nextPid = 41820;
 	user = 'deploy';
@@ -192,6 +199,8 @@ export class Pm3Sim {
 			running: o.running ?? true,
 			autorestart: o.autorestart ?? true,
 			killTimeoutMs: o.killTimeoutMs ?? 5000,
+			infraFile: o.infraFile,
+			envFile: o.envFile,
 			pid: (this.nextPid += 3 + Math.floor(Math.random() * 9)),
 			startedAt: Date.now(),
 			cpu: Math.round(Math.random() * 25) / 10,
@@ -323,7 +332,8 @@ export class Pm3Sim {
 		if (bin === 'help' || bin === '?') return this.help();
 		if (bin === 'pwd') return [line(this.cwd)];
 		if (bin === 'whoami') return [line(this.user)];
-		if (bin === 'ls') return [line(t('server.js', 'bold'), '  ', t('bin/', 'cyan'), '  package.json  app.py')];
+		if (bin === 'ls') return [line(t('server.js', 'bold'), '  ', t('bin/', 'cyan'), `  package.json  app.py  ${INFRA_FILE}`)];
+		if (bin === 'cat') return this.cat(all);
 		if (bin === 'reset') {
 			Object.assign(this, new Pm3Sim());
 			return [line(t('Demo state reset: api and worker are running.', 'dim'))];
@@ -374,12 +384,6 @@ export class Pm3Sim {
 				line("For more information, try '--help'.")
 			];
 		}
-		if (spec.upcoming) {
-			return [
-				line(t('error:', 'err'), ` unrecognized subcommand '${rest[0]}'`),
-				line(t(`pm3 ${spec.name} is not in the current release. ${spec.upcoming}`, 'dim'))
-			];
-		}
 		if (spec.name === 'start') {
 			// pm3 start parses its own words: options may follow the program.
 			return this.start(rest.slice(1));
@@ -414,7 +418,9 @@ export class Pm3Sim {
 			}
 			pos.push(w);
 		}
-		return this.exec(spec, pos, opts);
+		const out = this.exec(spec, pos, opts);
+		if (spec.upcoming && !this.json) out.push(line(t(`# A preview of pm3 ${spec.name}. ${spec.upcoming}`, 'dim')));
+		return out;
 	}
 
 	private unexpected(spec: CommandSpec, w: string): Line[] {
@@ -454,6 +460,10 @@ export class Pm3Sim {
 				return this.revive();
 			case 'check':
 				return this.check(args);
+			case 'apply':
+				return this.apply(args, opts);
+			case 'export':
+				return this.export(args, opts);
 			case 'import':
 				return this.import(opts);
 			case 'completions':
@@ -517,6 +527,7 @@ export class Pm3Sim {
 		let autorestart = true;
 		let wait = true;
 		const env: Record<string, string> = {};
+		let fileEnv: Record<string, string> | undefined;
 		let program: string | undefined;
 		let programArgs: string[] = [];
 		const spec = findCommand('start')!;
@@ -573,16 +584,16 @@ export class Pm3Sim {
 					break;
 				}
 				case '--env-file':
-					return this.error(
-						report(
-							'cannot read the --env-file',
-							[
+					fileEnv = this.envFiles[this.inProject(v) ?? ''];
+					if (!fileEnv) {
+						return this.error(
+							report('cannot read the --env-file', [
 								['file', v],
 								['cause', 'No such file or directory (os error 2)']
-							],
-							['this demo has no env files; try -e KEY=VALUE']
-						)
-					);
+							])
+						);
+					}
+					break;
 				case '--max-size':
 					maxSize = Number(v);
 					if (!Number.isInteger(maxSize) || maxSize < 1 || maxSize > 65535)
@@ -676,7 +687,7 @@ export class Pm3Sim {
 
 		const existing = this.procs.find((p) => p.name === finalName);
 		if (existing) {
-			Object.assign(existing.env, env);
+			Object.assign(existing.env, fileEnv, env);
 			if (existing.running) {
 				return this.error(
 					report(
@@ -705,7 +716,7 @@ export class Pm3Sim {
 			interpreter: runner ? (runner.startsWith('/') ? runner : `/usr/bin/${runner}`) : undefined,
 			maxSize,
 			cwd: base,
-			env: { ...this.baseEnv(), ...env },
+			env: { ...this.baseEnv(), ...fileEnv, ...env },
 			autorestart,
 			killTimeoutMs
 		});
@@ -753,6 +764,12 @@ export class Pm3Sim {
 			['cwd', p.cwd],
 			['env', Object.keys(p.env).sort().join(', ') || '- (empty environment)'],
 			['env file', `${dir}/.env`],
+			...(p.infraFile
+				? ([
+						['infra file', p.infraFile],
+						['variables from', p.envFile ?? '- (no env-file)']
+					] as [string, string][])
+				: []),
 			['autorestart', p.autorestart ? 'true (max 15 quick restarts, min uptime 1000 ms)' : 'false'],
 			['kill timeout', `${p.killTimeoutMs} ms`],
 			['stdout log', `${dir}/stdout.log`],
@@ -929,21 +946,12 @@ export class Pm3Sim {
 		return out;
 	}
 
+	private snapshot({ pid: _pid, startedAt: _at, logs: _logs, cpu: _cpu, restarts: _n, ...saved }: Proc): Saved {
+		return { ...saved, env: { ...saved.env } };
+	}
+
 	private save(): Line[] {
-		this.saved = this.procs.map(({ id, name, program, args, interpreter, maxSize, cwd, env, running, autorestart, killTimeoutMs, mem }) => ({
-			id,
-			name,
-			program,
-			args,
-			interpreter,
-			maxSize,
-			cwd,
-			env: { ...env },
-			running,
-			autorestart,
-			killTimeoutMs,
-			mem
-		}));
+		this.saved = this.procs.map((p) => this.snapshot(p));
 		if (this.json) return [line(JSON.stringify({ ok: true, saved: this.saved.length }))];
 		return [
 			line(
@@ -975,11 +983,18 @@ export class Pm3Sim {
 
 	private check(files: string[]): Line[] {
 		const saved = this.saved ?? [];
-		const wanted = files.length ? files.map((f) => f.split('/').pop() ?? f) : saved.map((s) => `${s.name}.kdl`);
+		const wanted = files.length ? files.map((f) => (this.inProject(f) === INFRA_FILE ? INFRA_FILE : (f.split('/').pop() ?? f))) : saved.map((s) => `${s.name}.kdl`);
 		if (wanted.length === 0) return [line(t('no saved definitions in ~/.pm3/configs', 'dim'))];
 		const results: { file: string; ok: boolean; name?: string; error?: string }[] = [];
 		const out: Line[] = [];
 		for (const file of wanted) {
+			if (file === INFRA_FILE) {
+				const bad = this.missingEnvFiles(this.infra, undefined);
+				results.push({ file, ok: !bad, ...(bad ? { error: bad.message } : {}) });
+				if (bad && !this.json) out.push(...this.error(bad));
+				else out.push(line(t('✔ ', 'ok'), file, t(`  infra file · ${this.infra.map((d) => d.name).join(', ')}`, 'dim')));
+				continue;
+			}
 			const s = saved.find((s) => `${s.name}.kdl` === file);
 			if (s) {
 				results.push({ file, ok: true, name: s.name });
@@ -993,8 +1008,359 @@ export class Pm3Sim {
 		const failed = results.filter((r) => !r.ok).length;
 		if (this.json) return [line(JSON.stringify({ ok: failed === 0, dir: `${this.home}/.pm3/configs`, files: results }))];
 		out.push(
-			line(t(`${wanted.length} checked, ${failed} invalid${failed ? ' · pm3 revive changes nothing while a file is invalid' : ''}`, 'dim'))
+			line(t(`${wanted.length} checked, ${failed} invalid${failed ? ' · pm3 revive and pm3 apply change nothing while a file is invalid' : ''}`, 'dim'))
 		);
+		return out;
+	}
+
+	// ── infra.pm3.kdl ──────────────────────────────────────────────
+
+	/** `path` relative to the project directory, if it is directly in it. */
+	private inProject(path: string): string | undefined {
+		const full = this.abs(path);
+		const rel = full.slice(this.cwd.length + 1);
+		return full.startsWith(`${this.cwd}/`) && !rel.includes('/') ? rel : undefined;
+	}
+
+	private cat(files: string[]): Line[] {
+		if (files.length === 0) return [line(t('usage: cat FILE', 'dim'))];
+		return files.flatMap((f) => {
+			const name = this.inProject(f) ?? '';
+			if (name === INFRA_FILE) return renderInfra(this.infra).map((l) => pre([t(l, l.startsWith('//') ? 'dim' : undefined)]));
+			const vars = this.envFiles[name];
+			if (vars) return Object.entries(vars).map(([k, v]) => line(`${k}=${v}`));
+			return [line(t(`cat: ${f}: only ${INFRA_FILE} and the .env files have contents in this demo`, 'err'))];
+		});
+	}
+
+	/** The env file a definition uses under `--env`, by name. */
+	private envFileOf(d: Def, env: string | undefined): string | undefined {
+		if (d.envFile === null) return undefined;
+		return d.envFile.replace(/^\.\//, '') + (env ? `.${env}` : '');
+	}
+
+	private missingEnvFiles(defs: Def[], env: string | undefined): Report | undefined {
+		const text = renderInfra(defs);
+		const details: [string, string][] = [];
+		for (const d of defs) {
+			const file = this.envFileOf(d, env);
+			if (file === undefined || this.envFiles[file]) continue;
+			const from = text.findIndex((l) => l.startsWith(`process "${d.name}" `));
+			const at = text.findIndex((l, i) => i > from && l.trimStart().startsWith('env-file '));
+			const why = env ? ` (--env ${env} of "${d.envFile}")` : '';
+			details.push([`line ${at + 1}`, `${d.name}: env file ${this.cwd}/${file} does not exist${why}`]);
+		}
+		if (!details.length) return undefined;
+		return report(
+			`${INFRA_FILE} is not valid (${details.length} problem${details.length === 1 ? '' : 's'}); nothing was changed`,
+			details
+		);
+	}
+
+	/** A process as a definition with absolute paths, to compare with. */
+	private definition(p: Proc): Def {
+		return {
+			name: p.name,
+			exec: p.interpreter ?? p.program,
+			args: p.interpreter ? [p.program, ...p.args] : p.args,
+			cwd: p.cwd,
+			active: p.running,
+			autorestart: p.autorestart,
+			killTimeoutMs: p.killTimeoutMs,
+			maxSize: p.maxSize ?? 10,
+			envFile: p.envFile ?? null
+		};
+	}
+
+	private apply(args: string[], opts: Record<string, string | true>): Line[] {
+		const given = args[0] ?? INFRA_FILE;
+		if (this.inProject(given) !== INFRA_FILE) {
+			return this.error(
+				report(
+					`cannot read ${given}`,
+					[['cause', 'No such file or directory (os error 2)']],
+					[`this demo has one infra file: pm3 apply ${INFRA_FILE}`]
+				)
+			);
+		}
+		const env = typeof opts['--env'] === 'string' ? opts['--env'] : undefined;
+		const bad = this.missingEnvFiles(this.infra, env);
+		if (bad) return this.error(bad);
+		const infraFile = `${this.cwd}/${INFRA_FILE}`;
+
+		const taken = this.procs.filter((p) => p.infraFile !== infraFile && this.infra.some((d) => d.name === p.name));
+		if (taken.length && !opts['--adopt']) {
+			return this.error(
+				report(
+					`${taken.length === 1 ? 'a process name is' : `${taken.length} process names are`} already taken; nothing was changed`,
+					taken.map((p) => [`${p.name} (${p.id})`, 'it was started by hand']),
+					[
+						'if they are the same processes, let this file take them over: pm3 apply --adopt (add --dry-run to see what would change)',
+						'if not, use other names in the infra file, or remove the old ones: pm3 delete NAME'
+					]
+				)
+			);
+		}
+
+		type Step = {
+			sign: '+' | '~' | '=' | '-' | '?';
+			name: string;
+			existing?: Proc;
+			fact: string;
+			settings: { setting: string; from: string; to: string }[];
+			vars: { added: string[]; changed: string[]; removed: string[] };
+			envFile?: string;
+			envKeys: string[];
+			restart: boolean;
+			run?: () => Outcome;
+		};
+		const steps: Step[] = [];
+		const none = { added: [], changed: [], removed: [] };
+		for (const d of this.infra) {
+			const file = this.envFileOf(d, env);
+			const own = file ? this.envFiles[file] : {};
+			const vars = { ...this.baseEnv(), ...own };
+			const want: Def = {
+				...d,
+				exec: d.exec.includes('/') ? this.abs(d.exec) : `/usr/bin/${d.exec}`,
+				cwd: this.abs(d.cwd),
+				envFile: file ? `${this.cwd}/${file}` : null
+			};
+			const target = {
+				program: want.exec,
+				args: want.args,
+				interpreter: undefined,
+				cwd: want.cwd,
+				autorestart: want.autorestart,
+				killTimeoutMs: want.killTimeoutMs,
+				maxSize: want.maxSize,
+				envFile: want.envFile ?? undefined,
+				infraFile,
+				env: vars
+			};
+			const p = this.procs.find((p) => p.name === d.name);
+			const common = { name: d.name, envFile: file, envKeys: Object.keys(own).sort() };
+			if (!p) {
+				steps.push({
+					...common,
+					sign: '+',
+					fact: d.active ? 'new' : 'new, not started (active #false)',
+					settings: [],
+					vars: none,
+					restart: d.active,
+					run: () => {
+						const made = this.spawn({ ...target, name: d.name, running: d.active });
+						const note = d.active ? 'created and started' : 'created; not started (active #false)';
+						return { target: d.name, id: made.id, name: d.name, ms: between(4, 12), note };
+					}
+				});
+				continue;
+			}
+			const now = settingsOf(this.definition(p));
+			const settings = settingsOf(want).flatMap(([setting, to], i) =>
+				now[i][1] === to ? [] : [{ setting, from: now[i][1], to }]
+			);
+			const changes = {
+				added: Object.keys(vars).filter((k) => !(k in p.env)),
+				changed: Object.keys(vars).filter((k) => k in p.env && p.env[k] !== vars[k]),
+				removed: Object.keys(p.env).filter((k) => !(k in vars))
+			};
+			const differs = settings.length + changes.added.length + changes.changed.length + changes.removed.length > 0;
+			if (p.infraFile !== infraFile) settings.push({ setting: 'infra-file', from: '#null', to: `"${infraFile}"` });
+			const forced = !differs && opts['--restart'] === true && d.active;
+			const restart = d.active && (differs || forced);
+			const update = settings.length > 0 || differs;
+			const verdict = !update ? 'unchanged' : restart ? 'changed, restarts' : 'changed, no restart';
+			steps.push({
+				...common,
+				sign: update ? '~' : '=',
+				existing: p,
+				fact: forced ? `${verdict} · restarted because of --restart` : verdict,
+				settings,
+				vars: changes,
+				restart,
+				run:
+					update || forced
+						? () => {
+								const wasRunning = p.running;
+								Object.assign(p, target, { running: d.active });
+								if (restart) Object.assign(p, { pid: (this.nextPid += 5), startedAt: Date.now() });
+								const note = restart ? 'restarted' : wasRunning && !d.active ? 'stopped (active #false)' : 'updated; not restarted';
+								const ms = wasRunning && (restart || !d.active) ? between(180, 460) : restart ? between(4, 12) : 0;
+								return { target: p.name, id: p.id, name: p.name, ms, note };
+							}
+						: undefined
+			});
+		}
+		const prune = opts['--prune'] === true;
+		for (const p of this.procs) {
+			if (p.infraFile !== infraFile || this.infra.some((d) => d.name === p.name)) continue;
+			steps.push({
+				sign: prune ? '-' : '?',
+				name: p.name,
+				existing: p,
+				fact: prune ? 'not in the file any more: deleted' : 'not in the file any more: kept (--prune deletes it)',
+				settings: [],
+				vars: none,
+				envKeys: [],
+				restart: false,
+				run: prune
+					? () => {
+							this.procs = this.procs.filter((x) => x !== p);
+							return { target: p.name, id: p.id, name: p.name, ms: p.running ? between(180, 460) : 0, note: 'deleted' };
+						}
+					: undefined
+			});
+		}
+
+		const changeName = { '+': 'create', '~': 'update', '=': 'unchanged', '-': 'remove', '?': 'orphan' } as const;
+		const plan = steps.map((s) => ({
+			name: s.name,
+			id: s.existing?.id ?? null,
+			change: changeName[s.sign],
+			restart: s.restart,
+			settings: s.settings,
+			env: s.vars,
+			env_file: s.envFile ? `${this.cwd}/${s.envFile}` : null,
+			env_keys: s.envKeys
+		}));
+		const head = { infra_file: infraFile, env: env ?? null };
+
+		const tones = { '+': 'ok', '~': 'warn', '=': 'dim', '-': 'err', '?': 'warn' } as const;
+		const out: Line[] = [line(t(infraFile, 'bold'), t(env ? ` · --env ${env}` : '', 'dim'))];
+		const labels = steps.map((s) => s.name + (s.existing ? ` (${s.existing.id})` : ''));
+		const width = Math.max(0, ...labels.map((l) => l.length));
+		steps.forEach((s, i) => {
+			const keys = s.sign === '+' && s.envKeys.length ? ` (${s.envKeys.join(', ')})` : '';
+			const facts = s.fact + (s.envFile ? ` · env ${s.envFile}${keys}` : '');
+			out.push(line('  ', t(s.sign, tones[s.sign]), ' ', t(labels[i].padEnd(width), 'bold'), t(`  ${facts}`, 'dim')));
+			if (s.sign !== '~') return;
+			for (const c of s.settings) {
+				out.push(line('      ', t(c.setting.padEnd(15), 'dim'), `  ${c.from || '(empty)'} → ${c.to || '(empty)'}`));
+			}
+			const names: Seg[] = [
+				...s.vars.added.map((n) => t(` +${n}`, 'ok')),
+				...s.vars.changed.map((n) => t(` ~${n}`, 'warn')),
+				...s.vars.removed.map((n) => t(` -${n}`, 'err'))
+			];
+			if (names.length) out.push(line('      ', t('variables'.padEnd(15), 'dim'), ' ', ...names));
+		});
+		const count = (sign: Step['sign']) => steps.filter((s) => s.sign === sign).length;
+		const deleted = count('-') ? `, ${count('-')} deleted` : '';
+		out.push(line(t(`plan: ${count('+')} new, ${count('~')} changed, ${count('=')} unchanged${deleted}`, 'dim')));
+
+		if (opts['--dry-run']) {
+			if (this.json) return [line(JSON.stringify({ ok: true, ...head, dry_run: true, plan }))];
+			out.push(line(t('dry run: nothing was changed', 'dim')));
+			return out;
+		}
+
+		const results = steps.flatMap((s) => (s.run ? [s.run()] : []));
+		// Like the real one, it saves its own processes and leaves the rest alone.
+		const mine = this.procs.filter((p) => p.infraFile === infraFile && this.infra.some((d) => d.name === p.name));
+		const touched = new Set([...mine.map((p) => p.name), ...steps.filter((s) => s.sign === '-').map((s) => s.name)]);
+		this.saved = [...(this.saved ?? []).filter((s) => !touched.has(s.name)), ...mine.map((p) => this.snapshot(p))];
+		if (this.json) {
+			return [line(JSON.stringify({ ok: true, ...head, dry_run: false, plan, action: 'applied', results }))];
+		}
+		if (!results.length) {
+			out.push(line(t('✔ ', 'ok'), 'nothing to do: the processes already match the file'));
+			return out;
+		}
+		out.push(line(''), ...this.batch('applied', results));
+		out.push(line(t('saved to ~/.pm3/configs; they start at boot with pm3', 'dim')));
+		return out;
+	}
+
+	private export(args: string[], opts: Record<string, string | true>): Line[] {
+		const given = args[0] ?? INFRA_FILE;
+		const stdout = given === '-';
+		const withEnv = opts['--with-env'] === true;
+		if (stdout && withEnv) {
+			return this.error(
+				report('--with-env needs a file to put the env files next to', [], ['name the infra file instead of -'])
+			);
+		}
+		let procs = this.procs;
+		if (typeof opts['--only'] === 'string') {
+			const found = this.resolve(opts['--only'].split(',').filter(Boolean));
+			if (found.missing.length) return this.error(found.missing[0].error!);
+			procs = found.procs;
+		}
+		if (!procs.length) {
+			return this.error(
+				report(
+					'pm3 manages no processes; there is nothing to export',
+					[],
+					['start some first (pm3 start ...), or take them from PM2: pm3 import --to infra.pm3.kdl']
+				)
+			);
+		}
+
+		const near = (path: string) =>
+			path === this.cwd ? '.' : path.startsWith(`${this.cwd}/`) ? `.${path.slice(this.cwd.length)}` : path;
+		const base = this.baseEnv();
+		const envFiles: [string, Record<string, string>][] = [];
+		const missing: [string, string[]][] = [];
+		const defs = procs.map((p): Def => {
+			const d = this.definition(p);
+			const own = Object.fromEntries(Object.entries(p.env).filter(([k, v]) => base[k] !== v));
+			let envFile = p.envFile ? near(p.envFile) : null;
+			if (!envFile && Object.keys(own).length) {
+				const file = `.env.${p.name}`;
+				envFile = `./${file}`;
+				if (withEnv) envFiles.push([file, own]);
+				else if (!this.envFiles[file]) missing.push([file, Object.keys(own).sort()]);
+			}
+			return {
+				...d,
+				exec: d.exec.startsWith('/usr/bin/') ? d.exec.slice('/usr/bin/'.length) : near(d.exec),
+				args: d.args.map(near),
+				cwd: near(d.cwd),
+				envFile
+			};
+		});
+		if (stdout) return renderInfra(defs).map((l) => pre([t(l, l.startsWith('//') ? 'dim' : undefined)]));
+
+		if (this.inProject(given) !== INFRA_FILE) {
+			return this.error(report(`this demo can only write ${INFRA_FILE}`, [['given', given]], ['print it instead: pm3 export -']));
+		}
+		if (!opts['--force']) {
+			const exist = [INFRA_FILE, ...envFiles.map(([f]) => f).filter((f) => this.envFiles[f])];
+			return this.error(
+				report(
+					'already exists; nothing was written',
+					[['files', exist.map((f) => `${this.cwd}/${f}`).join('\n')]],
+					['write somewhere else, or replace them: --force']
+				)
+			);
+		}
+		for (const [file, vars] of envFiles) this.envFiles = { ...this.envFiles, [file]: vars };
+		this.infra = defs;
+		const file = `${this.cwd}/${INFRA_FILE}`;
+		const names = defs.map((d) => d.name);
+		if (this.json) {
+			const json = {
+				ok: true,
+				file,
+				processes: names,
+				env_files: envFiles.map(([f]) => `${this.cwd}/${f}`),
+				missing_env_files: missing.map(([f, variables]) => ({ file: `${this.cwd}/${f}`, variables }))
+			};
+			return [line(JSON.stringify(json))];
+		}
+		const out: Line[] = [line(t('✔ ', 'ok'), `${file} written: ${names.join(', ')}`)];
+		for (const [f, vars] of envFiles) {
+			const n = Object.keys(vars).length;
+			out.push(line(t('▲ ', 'warn'), `${this.cwd}/${f} written (${n} variable${n === 1 ? '' : 's'}) · keep it out of git`));
+		}
+		for (const [f, keys] of missing) {
+			out.push(line(t('▲ ', 'warn'), `${this.cwd}/${f} does not exist yet; it needs: ${keys.join(', ')}`));
+		}
+		if (missing.length) {
+			out.push(line('  pm3 apply needs these files; --with-env --force writes them with the current values'));
+		}
+		out.push(line(t('next:', 'cyan'), ' pm3 apply --adopt --dry-run   shows what changes when the file takes these processes over'));
 		return out;
 	}
 
@@ -1063,7 +1429,7 @@ export class Pm3Sim {
 		for (const [group, cmds] of groups) {
 			out.push(line(t(group, 'bold')));
 			for (const c of cmds) {
-				out.push(line('  ', t(c.name.padEnd(12), c.upcoming ? 'dim' : 'brand'), c.summary, c.upcoming ? t('  (upcoming)', 'dim') : ''));
+				out.push(line('  ', t(c.name.padEnd(12), c.upcoming ? 'dim' : 'brand'), c.summary, c.upcoming ? t('  (0.5.0)', 'dim') : ''));
 			}
 			out.push(line(''));
 		}
@@ -1083,6 +1449,8 @@ export class Pm3Sim {
 			line('  ', t('pm3 logs api', 'brand'), '                 read logs'),
 			line('  ', t('pm3 stop api wrker', 'brand'), '           one result line per process'),
 			line('  ', t('pm3 describe api', 'brand'), '             command, cwd, env names and log files'),
+			line('  ', t(`cat ${INFRA_FILE}`, 'brand'), '            a project file, coming in 0.5.0'),
+			line('  ', t('pm3 apply --dry-run', 'brand'), '          what it would change; drop --dry-run to do it'),
 			line('  ', t('pm3 help <command>', 'brand'), '           options and examples'),
 			line('  ', t('clear', 'brand'), ', ', t('reset', 'brand'), '                 clear the screen / reset the demo'),
 			line(''),
@@ -1112,14 +1480,13 @@ export class Pm3Sim {
 		const endsWithSpace = /\s$/.test(input);
 		const words = splitWords(input);
 		const current = endsWithSpace ? '' : (words.pop() ?? '');
-		if (words.length === 0) return ['pm3', 'help', 'clear', 'reset'].filter((w) => w.startsWith(current));
+		if (words.length === 0) return ['pm3', 'help', 'cat', 'clear', 'reset'].filter((w) => w.startsWith(current));
+		if (words[0] === 'cat') return [INFRA_FILE, ...Object.keys(this.envFiles)].filter((f) => f.startsWith(current));
 		if (words[0] !== 'pm3') return [];
 		const rest = words.slice(1).filter((w) => w !== '--json' && w !== '--no-color');
 		if (rest.length === 0) {
 			if (current.startsWith('-')) return GLOBAL_OPTIONS.map((o) => o.flag).filter((f) => f.startsWith(current));
-			return COMMANDS.filter((c) => !c.upcoming)
-				.flatMap((c) => [c.name, ...c.aliases])
-				.filter((n) => n.startsWith(current));
+			return COMMANDS.flatMap((c) => [c.name, ...c.aliases]).filter((n) => n.startsWith(current));
 		}
 		const spec = findCommand(rest[0]);
 		if (!spec) return [];
@@ -1136,6 +1503,7 @@ export class Pm3Sim {
 		}
 		if (spec.name === 'completions') return SHELLS.filter((s) => s.startsWith(current));
 		if (spec.name === 'check') return (this.saved ?? []).map((s) => `${s.name}.kdl`).filter((n) => n.startsWith(current));
+		if (spec.name === 'apply' || spec.name === 'export') return [INFRA_FILE].filter((n) => n.startsWith(current) && !words.includes(n));
 		if (spec.name === 'start') return ['server.js', 'app.py', './bin/worker'].filter((n) => n.startsWith(current));
 		return [];
 	}
@@ -1147,7 +1515,7 @@ export class Pm3Sim {
 		const tokens: Token[] = [];
 		const [bin, ...all] = words;
 		if (bin !== 'pm3') {
-			if (['help', 'clear', 'reset', 'ls', 'pwd', 'whoami'].includes(bin)) return [{ text: bin, role: 'command', note: 'A built-in of this demo shell.' }];
+			if (['help', 'cat', 'clear', 'reset', 'ls', 'pwd', 'whoami'].includes(bin)) return [{ text: bin, role: 'command', note: 'A built-in of this demo shell.' }];
 			return [{ text: bin, role: 'error', note: 'Not a pm3 command. Commands here start with pm3.' }];
 		}
 		tokens.push({ text: 'pm3', role: 'binary', note: 'The CLI. It sends the command to the daemon of your Unix user over an encrypted localhost connection.' });
@@ -1175,7 +1543,7 @@ export class Pm3Sim {
 		tokens.push({
 			text: sub,
 			role: 'command',
-			note: `${spec.summary}${sub !== spec.name ? ` (alias of ${spec.name})` : ''}${spec.upcoming ? ` Upcoming: ${spec.upcoming}` : ''}`
+			note: `${spec.summary}${sub !== spec.name ? ` (alias of ${spec.name})` : ''}${spec.upcoming ? ` ${spec.upcoming}` : ''}`
 		});
 		let programSeen = false;
 		let afterSeparator = false;

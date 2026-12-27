@@ -27,7 +27,7 @@ PM3 has two parts:
 
 When something fails, `pm3` says what happened, shows the details it checked (the path it searched, the file and line, the exit code and last stderr lines) and prints a `hint:` with the command to run next.
 
-PM3 has no cluster mode, no watch mode and no ecosystem file: each process is described by its own file in `~/.pm3/configs`. The [roadmap](/docs/reference/roadmap/) lists what shipped in each release.
+PM3 has no cluster mode and no watch mode. Each process is described by its own file in `~/.pm3/configs`; from 0.5.0 a project can describe all of its processes in one [`infra.pm3.kdl`](/docs/process-management/infra-file/). The [roadmap](/docs/reference/roadmap/) lists what shipped in each release.
 
 ## Requirements
 

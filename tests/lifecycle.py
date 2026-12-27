@@ -3,8 +3,11 @@
 argument passing, SIGTERM-then-SIGKILL stops, automatic restarts, save/restore,
 stable ids, strict KDL configs and their migration, isolated per-process .env
 files, per-process metrics files, log rotation and framing, the limits of the
-CLI port, detailed errors and per-process results, and `pm3 import` from a
-stand-in pm2."""
+CLI port, detailed errors and per-process results, `pm3 import` from a
+stand-in pm2, and infra.pm3.kdl: `pm3 apply`, `pm3 export`, `pm3 import --to`.
+
+Names of tests after the options run only those (each has its own daemon and
+HOME, so several runs can go side by side)."""
 import argparse
 import gzip
 import json
@@ -21,6 +24,7 @@ import unittest
 parser = argparse.ArgumentParser()
 parser.add_argument('--cli', required=True)
 parser.add_argument('--daemon', required=True)
+parser.add_argument('tests', nargs='*', help='e.g. Lifecycle.test_apply_dry_run_changes_nothing')
 options = parser.parse_args()
 CLI, DAEMON = str(Path(options.cli).resolve()), str(Path(options.daemon).resolve())
 
@@ -48,6 +52,17 @@ if mode == 'chunky':
         sys.stdout.write(f'part{i}-'); sys.stdout.flush(); time.sleep(.03)
         sys.stdout.write(f'end{i}\n'); sys.stdout.flush()
     sys.stdout.write('prompt> '); sys.stdout.flush()
+while True: time.sleep(.05)
+'''
+
+# A process of an infra file: notes every start with its arguments and variables.
+WORKER = r'''
+import json, os, signal, sys, time
+with open(f'runs-{sys.argv[1]}', 'a') as f:
+    f.write(json.dumps({'pid': os.getpid(), 'args': sys.argv[2:], 'env': dict(os.environ)}) + '\n')
+if 'crash' in sys.argv: sys.exit('worker crashed on purpose')
+if 'once' in sys.argv: sys.exit(0)
+if 'slow' in sys.argv: signal.signal(signal.SIGTERM, lambda *_: (time.sleep(.3), sys.exit(0)))
 while True: time.sleep(.05)
 '''
 
@@ -270,7 +285,7 @@ class Lifecycle(unittest.TestCase):
         self.start_daemon()
         self.wait_for(lambda: self.runs() == 2)
         self.assertEqual(self.describe()['id'], probe_id)
-        self.assertIn(f'process "probe" format=2 id={probe_id} {{', (self.home/'.pm3/configs/probe.kdl').read_text())
+        self.assertIn(f'process "probe" format=3 id={probe_id} {{', (self.home/'.pm3/configs/probe.kdl').read_text())
         self.cli('start', '/bin/sleep', '--name', 'later', '--', '1000')
         self.assertGreater(int(self.describe('later')['id']), int(probe_id))
         self.cli('delete', 'later')
@@ -324,7 +339,7 @@ class Lifecycle(unittest.TestCase):
         self.wait_for(lambda: (self.home/'env.json').exists())
         self.assertEqual(json.loads((self.home/'env.json').read_text())['greeting'], 'from json')
         self.assertFalse((configs/'probe.json').exists())
-        self.assertIn('process "probe" format=2 id=7 {', (configs/'probe.kdl').read_text())
+        self.assertIn('process "probe" format=3 id=7 {', (configs/'probe.kdl').read_text())
         self.assertNotIn('GREETING', (configs/'probe.kdl').read_text())
         self.assertFalse((self.home/'.pm3/metrics.db').exists())
         self.assertEqual(self.describe()['id'], '7')
@@ -342,7 +357,7 @@ class Lifecycle(unittest.TestCase):
         self.start_daemon()
         self.wait_for(lambda: (self.home/'pid').exists())
         upgraded = (configs/'probe.kdl').read_text()
-        self.assertIn('process "probe" format=2 id=9 {', upgraded)
+        self.assertIn('process "probe" format=3 id=9 {', upgraded)
         self.assertIn('max-log-size-mb 10', upgraded)
         self.assertEqual(self.describe()['id'], '9')
 
@@ -535,6 +550,379 @@ else:
         env = (self.home/'.pm3/processes/web/.env').read_text()
         self.assertNotIn('PM2_HOME', env)
 
+    # --- infra.pm3.kdl ---
+
+    def project(self, name='shop'):
+        """A project directory with worker.py and env files."""
+        project = self.home/name
+        project.mkdir()
+        (project/'worker.py').write_text(WORKER)
+        (project/'.env').write_text('GREETING=dev\nTOKEN=dev-secret\n')
+        (project/'.env.production').write_text('GREETING=prod\nTOKEN=prod-secret\n')
+        # Runs before cleanup(), which kills the daemon and would orphan them.
+        self.addCleanup(self.run_cli, 'delete', 'all', '--yes')
+        return project
+
+    def block(self, name, args='', **settings):
+        lines = {'exec': f'"{sys.executable}"', 'args': f'"-u" "worker.py" "{name}" {args}'.rstrip(), 'cwd': '"."',
+                 'active': '#true', 'restart': 'autorestart=#true max-restarts=15 min-uptime-ms=1000',
+                 'kill-timeout-ms': '5000', 'max-log-size-mb': '10', 'env-file': '".env"'}
+        lines.update({k.replace('_', '-'): v for k, v in settings.items()})
+        return (f'process "{name}" format=3 {{\n'
+                + ''.join(f'    {k} {v}\n' for k, v in lines.items() if v is not None) + '}\n')
+
+    def write_infra(self, project, *blocks):
+        (project/'infra.pm3.kdl').write_text(''.join(blocks))
+
+    def apply(self, project, *args):
+        return self.run_cli('apply', str(project/'infra.pm3.kdl'), *args)
+
+    def apply_json(self, project, *args):
+        result = self.apply(project, '--json', *args)
+        reply = json.loads(result.stdout)
+        self.assertEqual(result.returncode, 0 if reply['ok'] else 1, result.stdout+result.stderr)
+        return reply
+
+    def changes(self, reply):
+        return {e['name']: e['change'] for e in reply['plan']}
+
+    def worker_runs(self, project, name):
+        path = project/f'runs-{name}'
+        return [json.loads(l) for l in path.read_text().splitlines()] if path.exists() else []
+
+    def wait_runs(self, project, name, count):
+        self.wait_for(lambda: len(self.worker_runs(project, name)) >= count)
+        runs = self.worker_runs(project, name)
+        self.assertEqual(len(runs), count)
+        return runs[-1]
+
+    def state(self):
+        """Everything apply may change: processes, saved files, .env files."""
+        files = {str(p): p.read_text() for pattern in ('configs/*', 'processes/*/.env')
+                 for p in (self.home/'.pm3').glob(pattern)}
+        return [(p['id'], p['name'], p['pid']) for p in json.loads(self.cli('list', '--json'))], files
+
+    def test_apply_creates_then_changes_nothing(self):
+        project = self.project()
+        self.write_infra(project, self.block('api', '"a b" ""'), self.block('jobs', active='#false', env_file='#null'))
+        out = self.apply(project)
+        self.assertEqual(out.returncode, 0, out.stdout+out.stderr)
+        self.assertRegex(out.stdout, r'\+ api +new · env \.env \(GREETING, TOKEN\)')
+        self.assertRegex(out.stdout, r'\+ jobs +new, not started')
+        self.assertIn('✔ api', out.stdout)
+        self.assertNotIn('secret', out.stdout+out.stderr)
+        run = self.wait_runs(project, 'api', 1)
+        self.assertEqual(run['args'], ['a b', ''])
+        self.assertEqual((run['env']['GREETING'], run['env']['TOKEN']), ('dev', 'dev-secret'))
+        self.assertNotIn('LEAK_FROM_DAEMON', run['env'])
+        self.assertEqual(self.proc('jobs')['status'], 'stopped')
+        self.assertFalse((project/'runs-jobs').exists())
+
+        saved = (self.home/'.pm3/configs/api.kdl').read_text()
+        self.assertIn(f'infra-file "{project}/infra.pm3.kdl"', saved)
+        self.assertIn(f'env-file "{project}/.env"', saved)
+        self.assertNotIn('secret', saved)
+        self.assertEqual((self.home/'.pm3/processes/api/.env').stat().st_mode & 0o777, 0o600)
+        self.assertIn('infra file', self.cli('describe', 'api'))
+
+        before = self.state()
+        for args in ([], ['--prune']):
+            reply = self.apply_json(project, *args)
+            self.assertEqual(self.changes(reply), {'api': 'unchanged', 'jobs': 'unchanged'})
+            self.assertEqual(reply['results'], [])
+        self.assertIn('nothing to do', self.apply(project).stdout)
+        # From the project directory, without naming the file.
+        here = subprocess.run([CLI, 'apply'], env=self.env, cwd=project, text=True, capture_output=True, timeout=30)
+        self.assertEqual(here.returncode, 0, here.stderr)
+        self.assertEqual(self.state(), before)
+        self.assertEqual(len(self.worker_runs(project, 'api')), 1)
+        # New code, same definition.
+        reply = self.apply_json(project, '--restart')
+        self.assertEqual([r['name'] for r in reply['results']], ['api'])
+        self.wait_runs(project, 'api', 2)
+
+    def test_apply_dry_run_changes_nothing(self):
+        project = self.project()
+        self.write_infra(project, self.block('api'))
+        before = self.state()
+        out = self.apply(project, '--dry-run')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn('+ api', out.stdout)
+        self.assertIn('dry run: nothing was changed', out.stdout)
+        self.assertEqual(self.state(), before)
+        self.apply_json(project)
+        self.write_infra(project, self.block('api', kill_timeout_ms='1234'))
+        before = self.state()
+        reply = self.apply_json(project, '--dry-run', '--prune', '--restart')
+        self.assertEqual(self.changes(reply), {'api': 'update'})
+        self.assertNotIn('results', reply)
+        self.assertEqual(self.state(), before)
+        self.assertEqual(len(self.worker_runs(project, 'api')), 1)
+
+    def test_apply_restarts_only_what_changed(self):
+        project = self.project()
+        self.write_infra(project, self.block('api'), self.block('web'))
+        self.apply_json(project)
+        self.wait_runs(project, 'api', 1)
+        web = self.proc('web')
+        api_id = self.proc('api')['id']
+        self.write_infra(project, self.block('api', '"--port" "3000"', kill_timeout_ms='7000'), self.block('web'))
+        out = self.apply(project)
+        self.assertEqual(out.returncode, 0, out.stdout+out.stderr)
+        self.assertRegex(out.stdout, r'~ api \(\d+\) +changed, restarts')
+        self.assertRegex(out.stdout, r'args +"-u" "worker.py" "api" → "-u" "worker.py" "api" "--port" "3000"')
+        self.assertRegex(out.stdout, r'kill-timeout-ms +5000 → 7000')
+        self.assertRegex(out.stdout, r'= web \(\d+\) +unchanged')
+        self.assertEqual(self.wait_runs(project, 'api', 2)['args'], ['--port', '3000'])
+        self.assertEqual((self.proc('web')['pid'], self.proc('api')['id']), (web['pid'], api_id))
+        self.assertIn('kill-timeout-ms 7000', (self.home/'.pm3/configs/api.kdl').read_text())
+        # The file is the truth about running and stopped, too.
+        self.cli('stop', 'web')
+        out = self.apply(project).stdout
+        self.assertRegex(out, r'active +#false → #true')
+        self.assertEqual(self.proc('web')['status'], 'running')
+        self.write_infra(project, self.block('api', active='#false'), self.block('web'))
+        self.apply_json(project)
+        self.assertEqual(self.proc('api')['status'], 'stopped')
+
+    def test_apply_refuses_an_invalid_file_as_a_whole(self):
+        project = self.project()
+        self.write_infra(project, self.block('api'))
+        self.apply_json(project)
+        before = self.state()
+        self.write_infra(project,
+                         self.block('api', kill_timeout_ms=None),
+                         self.block('new', cwd='"nowhere"', env_file='".env.missing"'),
+                         self.block('fine'))
+        for args in ([], ['--dry-run'], ['--prune']):
+            out = self.apply(project, *args)
+            self.assertEqual(out.returncode, 1)
+            self.assertIn("(3 problems); nothing was changed", out.stderr)
+            self.assertIn('line 1 ', out.stderr)
+            self.assertIn("missing 'kill-timeout-ms'", out.stderr)
+            self.assertIn("new: 'cwd' is not a directory", out.stderr)
+            self.assertIn('.env.missing does not exist', out.stderr)
+        self.assertEqual(len(json.loads(self.apply(project, '--json').stdout)['error']['details']), 3)
+        check = self.run_cli('check', str(project/'infra.pm3.kdl'))
+        self.assertEqual(check.returncode, 1, check.stdout)
+        whole = self.block('api')
+        (project/'infra.pm3.kdl').write_text(whole[:len(whole)//2])
+        self.assertEqual(self.apply(project).returncode, 1)
+        self.assertEqual(self.state(), before)
+        self.assertEqual(self.run_cli('apply', 'nothing-here.kdl').returncode, 1)
+
+    def test_apply_prunes_only_its_own_processes(self):
+        shop, blog = self.project('shop'), self.project('blog')
+        self.write_infra(shop, self.block('api'), self.block('old'))
+        self.write_infra(blog, self.block('blog'))
+        self.start_app()
+        self.apply_json(shop)
+        self.apply_json(blog)
+        self.write_infra(shop, self.block('api'))
+        out = self.apply(shop).stdout
+        self.assertRegex(out, r'\? old \(\d+\) +not in the file any more: kept')
+        self.assertEqual(self.proc('old')['status'], 'running')
+        others = [self.proc(n) ['pid'] for n in ('probe', 'blog', 'api')]
+        self.assertRegex(self.apply(shop, '--prune', '--dry-run').stdout, r'- old \(\d+\) +not in the file')
+        self.assertEqual(self.proc('old')['status'], 'running')
+        old = self.worker_runs(shop, 'old')[-1]['pid']
+        reply = self.apply_json(shop, '--prune')
+        self.assertEqual(self.changes(reply), {'api': 'unchanged', 'old': 'remove'})
+        names = [p['name'] for p in json.loads(self.cli('list', '--json'))]
+        self.assertEqual(sorted(names), ['api', 'blog', 'probe'])
+        self.assertEqual([self.proc(n)['pid'] for n in ('probe', 'blog', 'api')], others)
+        self.assertFalse(Path(f'/proc/{old}').exists())
+        self.assertFalse((self.home/'.pm3/configs/old.kdl').exists())
+        self.assertFalse((self.home/'.pm3/processes/old/.env').exists())
+
+    def test_apply_refuses_taken_names_unless_adopting(self):
+        shop, blog = self.project('shop'), self.project('blog')
+        self.start_app()
+        self.write_infra(blog, self.block('web'))
+        self.apply_json(blog)
+        self.write_infra(shop, self.block('probe'), self.block('web'), self.block('api'))
+        before = self.state()
+        out = self.apply(shop)
+        self.assertEqual(out.returncode, 1)
+        self.assertIn('2 process names are already taken; nothing was changed', out.stderr)
+        self.assertIn('it was started by hand', out.stderr)
+        self.assertIn(f'it belongs to {blog}/infra.pm3.kdl', out.stderr)
+        self.assertIn('pm3 apply --adopt', out.stderr)
+        self.assertEqual(self.state(), before)
+        reply = self.apply_json(shop, '--adopt')
+        self.assertEqual(self.changes(reply), {'probe': 'update', 'web': 'update', 'api': 'create'})
+        self.wait_runs(shop, 'probe', 1)
+        self.assertEqual(self.changes(self.apply_json(shop)), dict.fromkeys(['probe', 'web', 'api'], 'unchanged'))
+        # blog lost it, and pruning there does not reach into shop.
+        self.assertEqual(self.apply(blog).returncode, 1)
+
+    def test_apply_env_files_and_variants(self):
+        project = self.project()
+        self.write_infra(project, self.block('api'))
+        self.apply_json(project)
+        self.wait_runs(project, 'api', 1)
+        out = self.apply(project, '--env', 'production')
+        self.assertIn('--env production', out.stdout)
+        self.assertRegex(out.stdout, r'env-file +"[^"]*/\.env" → "[^"]*/\.env\.production"')
+        self.assertRegex(out.stdout, r'variables +~GREETING ~TOKEN')
+        self.assertNotIn('secret', out.stdout+out.stderr)
+        self.assertEqual(self.wait_runs(project, 'api', 2)['env']['GREETING'], 'prod')
+        self.assertEqual(self.changes(self.apply_json(project, '--env', 'production')), {'api': 'unchanged'})
+        # Only the contents change: still a change, with a restart.
+        (project/'.env.production').write_text('GREETING=prod\nPORT=1\n')
+        reply = self.apply_json(project, '--env', 'production')
+        self.assertEqual(reply['plan'][0]['env'], {'added': ['PORT'], 'changed': [], 'removed': ['TOKEN']})
+        env = self.wait_runs(project, 'api', 3)['env']
+        self.assertEqual(env['PORT'], '1')
+        self.assertNotIn('TOKEN', env)
+        # A missing variant is an error, never the base file instead.
+        out = self.apply(project, '--env', 'staging')
+        self.assertEqual(out.returncode, 1)
+        self.assertIn('.env.staging does not exist', out.stderr)
+        (project/'.env').write_text('NOT A VARIABLE\n')
+        self.assertIn('line 1: expected KEY=value', self.apply(project).stderr)
+        self.assertEqual(len(self.worker_runs(project, 'api')), 3)
+
+    def test_apply_survives_a_daemon_restart(self):
+        project = self.project()
+        self.start_app()  # never saved: gone after the restart
+        self.write_infra(project, self.block('api'), self.block('old'), self.block('jobs', active='#false'))
+        self.apply_json(project)
+        self.wait_runs(project, 'api', 1)
+        ids = {n: self.proc(n)['id'] for n in ('api', 'old', 'jobs')}
+        self.stop_daemon()
+        self.start_daemon()
+        self.wait_runs(project, 'api', 2)
+        self.assertEqual({p['name']: p['id'] for p in json.loads(self.cli('list', '--json'))}, ids)
+        self.assertEqual(self.proc('jobs')['status'], 'stopped')
+        self.assertEqual(set(self.changes(self.apply_json(project)).values()), {'unchanged'})
+        self.assertEqual(len(self.worker_runs(project, 'api')), 2)
+        # Ownership came back too.
+        self.write_infra(project, self.block('api'), self.block('jobs', active='#false'))
+        self.assertEqual(self.changes(self.apply_json(project, '--prune'))['old'], 'remove')
+        self.cli('save')
+        self.cli('revive')
+        self.assertEqual(set(self.changes(self.apply_json(project)).values()), {'unchanged'})
+
+    def test_apply_reports_crashes_and_starts_them_again(self):
+        project = self.project()
+        never = 'autorestart=#false max-restarts=0 min-uptime-ms=0'
+        self.write_infra(project, self.block('bad', '"crash"', restart='autorestart=#true max-restarts=0 min-uptime-ms=1000'),
+                         self.block('job', '"once"', restart=never), self.block('api'))
+        out = self.apply(project)
+        self.assertEqual(out.returncode, 1, out.stdout)
+        self.assertIn('✖ bad', out.stdout)
+        self.assertIn('worker crashed on purpose', out.stdout)
+        self.assertIn('✔ job', out.stdout)  # ran to its end, as it should
+        self.assertIn('✔ api', out.stdout)
+        # Not running is not "nothing to do"; a finished job is.
+        reply = self.apply_json(project)
+        self.assertFalse(reply['ok'])
+        self.assertEqual([r['name'] for r in reply['results']], ['bad'])
+        self.assertEqual(len(self.worker_runs(project, 'bad')), 2)
+        self.assertEqual(len(self.worker_runs(project, 'job')), 1)
+
+    def test_apply_changes_nothing_when_a_file_cannot_be_written(self):
+        project = self.project()
+        self.write_infra(project, self.block('api'), self.block('web'))
+        self.apply_json(project)
+        before = self.state()
+        self.write_infra(project, self.block('api', kill_timeout_ms='1'), self.block('web', kill_timeout_ms='1'),
+                         self.block('new'))
+        # The second definition cannot be written: its temporary name is a directory.
+        blocker = self.home/'.pm3/configs/.web.kdl.tmp'
+        blocker.mkdir()
+        out = self.apply(project)
+        self.assertEqual(out.returncode, 1)
+        self.assertIn('cannot write the new definitions; nothing was changed', out.stderr)
+        blocker.rmdir()
+        self.assertEqual(self.state(), before)
+        self.assertEqual(list((self.home/'.pm3').rglob('*.tmp')), [])
+        self.assertEqual(self.changes(self.apply_json(project)), {'api': 'update', 'web': 'update', 'new': 'create'})
+
+    def test_two_applies_at_once_leave_one_copy(self):
+        project = self.project()
+        self.write_infra(project, self.block('api', '"slow"'))
+        self.apply_json(project)
+        both = [subprocess.Popen([CLI, 'apply', str(project/'infra.pm3.kdl'), '--restart', '--no-wait'], env=self.env,
+                                 cwd=self.home, stdout=subprocess.DEVNULL) for _ in range(4)]
+        self.assertEqual([p.wait(timeout=30) for p in both], [0]*4)
+        pid = self.proc('api')['pid']
+        self.wait_for(lambda: pid in [r['pid'] for r in self.worker_runs(project, 'api')])
+        time.sleep(.5)  # a second copy would have written its line by now
+        alive = [r['pid'] for r in self.worker_runs(project, 'api') if Path(f"/proc/{r['pid']}").exists()]
+        self.assertEqual(alive, [pid])
+
+    def test_format_2_files_of_0_4_work_and_are_kept_until_saved(self):
+        self.start_app()
+        self.cli('save')
+        saved = self.home/'.pm3/configs/probe.kdl'
+        now = saved.read_text()
+        self.assertIn('infra-file #null', now)
+        self.stop_daemon()
+        old = ''.join(l for l in now.replace('format=3', 'format=2').splitlines(True)
+                      if not l.strip().startswith(('env-file', 'infra-file')))
+        saved.write_text(old)
+        self.assertIn('✔ probe.kdl', self.cli('check'))
+        self.start_daemon()
+        self.assertEqual(self.proc()['status'], 'running')
+        # The installer may roll back to 0.4, which could not read format 3.
+        self.assertEqual(saved.read_text(), old)
+        self.cli('save')
+        self.assertEqual(saved.read_text(), now)
+
+    def test_export_and_adopt_keep_the_processes_as_they_are(self):
+        project = self.project()
+        self.cli('start', sys.executable, '--name', 'api', '--cwd', str(project), '-e', 'TOKEN=the secret',
+                 '--', '-u', str(project/'worker.py'), 'api')
+        self.cli('start', sys.executable, '--name', 'other', '--cwd', str(project), '--', '-u', 'worker.py', 'other')
+        self.wait_runs(project, 'api', 1)
+        file = project/'infra.pm3.kdl'
+        out = self.cli('export', str(file))
+        self.assertIn('.env.api does not exist yet; it needs: TOKEN', out)
+        text = file.read_text()
+        self.assertNotIn('secret', text+out)
+        self.assertIn('cwd "."', text)
+        self.assertIn('args "-u" "./worker.py" "api"', text)
+        self.assertIn('env-file "./.env.api"', text)
+        self.assertIn('env-file #null', text)  # 'other' has only what every process gets
+        # The variables cannot get lost: apply insists on the file.
+        self.assertIn('.env.api does not exist', self.apply(project, '--adopt').stderr)
+        again = self.run_cli('export', str(file), '--with-env')
+        self.assertEqual(again.returncode, 1)
+        self.assertIn('already exists; nothing was written', again.stderr)
+        self.assertFalse((project/'.env.api').exists())
+        self.cli('export', str(file), '--with-env', '--force')
+        self.assertEqual((project/'.env.api').read_text().splitlines()[1:], ['TOKEN="the secret"'])
+        self.assertEqual((project/'.env.api').stat().st_mode & 0o777, 0o600)
+
+        reply = self.apply_json(project, '--adopt')
+        self.assertEqual(self.changes(reply), {'api': 'update', 'other': 'update'})
+        self.assertTrue(all(e['env'] == {'added': [], 'changed': [], 'removed': []} for e in reply['plan']))
+        self.assertEqual(self.wait_runs(project, 'api', 2)['env']['TOKEN'], 'the secret')
+        self.assertEqual(self.changes(self.apply_json(project)), {'api': 'unchanged', 'other': 'unchanged'})
+        only = self.cli('export', '-', '--only', 'other')
+        self.assertIn('process "other"', only)
+        self.assertNotIn('process "api"', only)
+        self.assertEqual(self.run_cli('export', '-', '--only', 'othr').returncode, 1)
+
+    def test_import_to_a_file_starts_nothing(self):
+        project = self.project()
+        app = lambda name, script: {'name': name, 'pm2_env': {
+            'pm_exec_path': str(script), 'pm_cwd': str(project), 'exec_interpreter': sys.executable,
+            'args': [name], 'status': 'online', 'env': {'TOKEN': 'pm2-secret', 'PM2_HOME': '/x'}}}
+        dump = self.home/'dump.pm2'
+        dump.write_text(json.dumps([app('api', project/'worker.py')]))
+        file = project/'infra.pm3.kdl'
+        out = self.cli('import', '--from', str(dump), '--to', str(file), '--with-env')
+        self.assertNotIn('secret', out+file.read_text())
+        self.assertIn('args "./worker.py" "api"', file.read_text())
+        self.assertEqual((project/'.env.api').read_text().splitlines()[1:], ['TOKEN=pm2-secret'])
+        self.assertEqual(json.loads(self.cli('list', '--json')), [])
+        self.assertFalse((project/'runs-api').exists())
+        self.apply_json(project)
+        self.assertEqual(self.wait_runs(project, 'api', 1)['env']['TOKEN'], 'pm2-secret')
+
 
 if __name__ == '__main__':
-    unittest.main(argv=[sys.argv[0]], verbosity=2)
+    unittest.main(argv=[sys.argv[0], *options.tests], verbosity=2)
