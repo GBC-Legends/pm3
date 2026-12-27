@@ -18,6 +18,7 @@ use crate::config::ProcessConfig;
 use crate::crypto::{DecryptError, decrypt_wire_line, encrypt_reply_to_token};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const PROTOCOL_VERSION: u8 = 3;
@@ -83,6 +84,8 @@ pub enum Command {
     },
     Dump,
     Revive,
+    /// Make the processes of one infra file match it: `OK <ApplyReply>`.
+    Apply(ApplyRequest),
 }
 
 fn yes() -> bool {
@@ -182,6 +185,89 @@ pub struct BatchReply {
     /// Past tense of the action: "started", "stopped", ...
     pub action: String,
     pub results: Vec<TargetOutcome>,
+}
+
+/// `pm3 apply`: a whole infra file, already checked and with absolute paths.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApplyRequest {
+    /// Canonical path of the file: the owner of its processes.
+    pub infra_file: PathBuf,
+    /// Every process in it; `env` holds the variables of its env file.
+    pub processes: Vec<ProcessConfig>,
+    /// Delete this file's processes that are no longer in it.
+    pub prune: bool,
+    /// Take over processes of the same names that were started by hand or
+    /// belong to another file, instead of refusing.
+    pub adopt: bool,
+    /// Also restart running processes whose definition did not change.
+    pub restart: bool,
+    /// Only make the plan.
+    pub dry_run: bool,
+}
+
+/// What `apply` does (or would do) with one process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PlanChange {
+    /// `+` In the file, not in pm3 yet.
+    Create,
+    /// `~` Differs from the file.
+    Update,
+    /// `=` Already as the file says.
+    Unchanged,
+    /// `-` No longer in the file; deleted (`--prune`).
+    Remove,
+    /// No longer in the file, but kept (no `--prune`).
+    Orphan,
+}
+
+/// One setting that differs, as written in KDL.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SettingChange {
+    pub setting: String,
+    pub from: String,
+    pub to: String,
+}
+
+/// Names of the variables that differ. Values are secrets and stay out.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct EnvChange {
+    pub added: Vec<String>,
+    pub changed: Vec<String>,
+    pub removed: Vec<String>,
+}
+
+impl EnvChange {
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.changed.is_empty() && self.removed.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlanEntry {
+    pub name: String,
+    /// `None` for a process that does not exist yet.
+    pub id: Option<u64>,
+    pub change: PlanChange,
+    /// Whether the application is started or restarted.
+    pub restart: bool,
+    /// `Update`: what differs.
+    pub settings: Vec<SettingChange>,
+    pub env: EnvChange,
+    /// The env file used and the names of the variables in it.
+    pub env_file: Option<PathBuf>,
+    pub env_keys: Vec<String>,
+    /// Why something happens that the change alone does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Reply of `apply`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApplyReply {
+    pub plan: Vec<PlanEntry>,
+    /// One outcome per process that was touched; `None` for a dry run.
+    pub applied: Option<BatchReply>,
 }
 
 /// One `LOG` message body (after `LOG `), parsed.
@@ -313,6 +399,24 @@ mod tests {
         let back = decode_request(&KEY, &line, req.ts).unwrap();
         assert_eq!(back, req);
         assert_eq!(back.id.len(), 24);
+    }
+
+    #[test]
+    fn apply_requests_survive_the_wire() {
+        let root = if cfg!(windows) { "C:\\x" } else { "/x" };
+        let mut cfg = ProcessConfig::new("a".into(), root.into(), root.into(), vec!["".into()]);
+        cfg.env_file = Some(root.into());
+        cfg.env.insert("K".into(), "v".into());
+        let req = Request::new(Command::Apply(ApplyRequest {
+            infra_file: root.into(),
+            processes: vec![cfg],
+            prune: true,
+            adopt: false,
+            restart: false,
+            dry_run: true,
+        }));
+        let back = decode_request(&KEY, &req.to_wire_line(&KEY), req.ts).unwrap();
+        assert_eq!(back, req);
     }
 
     #[test]

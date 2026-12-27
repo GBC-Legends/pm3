@@ -54,6 +54,14 @@ pub struct ProcessConfig {
     /// Grace period between SIGTERM and SIGKILL on stop/restart.
     #[serde(default = "default_kill_timeout")]
     pub kill_timeout_ms: u64,
+    /// The project's env file `pm3 apply` took the variables from. Only says
+    /// where they came from: the process reads its own `.env`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_file: Option<PathBuf>,
+    /// The `infra.pm3.kdl` (canonical path) this process belongs to.
+    /// `None`: started by hand, `pm3 apply` leaves it alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub infra_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -111,43 +119,62 @@ impl ProcessConfig {
             max_log_size: None,
             restart: RestartPolicy::default(),
             kill_timeout_ms: DEFAULT_KILL_TIMEOUT_MS,
+            env_file: None,
+            infra_file: None,
         }
     }
 
     /// Checks everything the daemon relies on before starting or saving.
     pub fn validate(&self) -> Result<(), String> {
-        validate_proc_name(&self.proc_name)?;
-        absolute("exec_dir", &self.exec_dir)?;
-        absolute("exec_name", &self.exec_name)?;
+        match self.problems().into_iter().next() {
+            Some(first) => Err(first),
+            None => Ok(()),
+        }
+    }
+
+    /// Everything [`validate`](Self::validate) rejects, not just the first.
+    pub fn problems(&self) -> Vec<String> {
+        let mut found = Vec::new();
+        found.extend(validate_proc_name(&self.proc_name).err());
+        found.extend(absolute("exec_dir", &self.exec_dir).err());
+        found.extend(absolute("exec_name", &self.exec_name).err());
         if let Some(mb) = self.max_log_size
             && !(1..=MAX_LOG_SIZE_MB).contains(&mb)
         {
-            return Err(format!(
+            found.push(format!(
                 "max-log-size-mb must be 1 to {MAX_LOG_SIZE_MB}, not {mb}"
             ));
         }
         if self.kill_timeout_ms > MAX_KILL_TIMEOUT_MS {
-            return Err(format!(
+            found.push(format!(
                 "kill-timeout-ms must be at most {MAX_KILL_TIMEOUT_MS} (1 hour), not {}",
                 self.kill_timeout_ms
             ));
         }
         if self.restart.max_restarts > MAX_RESTARTS_LIMIT {
-            return Err(format!(
+            found.push(format!(
                 "max-restarts must be at most {MAX_RESTARTS_LIMIT}, not {}",
                 self.restart.max_restarts
             ));
         }
         if self.restart.min_uptime_ms > MAX_MIN_UPTIME_MS {
-            return Err(format!(
+            found.push(format!(
                 "min-uptime-ms must be at most {MAX_MIN_UPTIME_MS} (1 day), not {}",
                 self.restart.min_uptime_ms
             ));
         }
-        for (key, value) in &self.env {
-            validate_env(key, value)?;
+        if let Some(p) = &self.env_file {
+            found.extend(absolute("env-file", p).err());
         }
-        Ok(())
+        if let Some(p) = &self.infra_file {
+            found.extend(absolute("infra-file", p).err());
+        }
+        found.extend(
+            self.env
+                .iter()
+                .filter_map(|(k, v)| validate_env(k, v).err()),
+        );
+        found
     }
 
     /// Size in bytes at which each log file is rotated.

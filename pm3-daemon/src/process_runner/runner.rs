@@ -47,6 +47,53 @@ fn outcome(target: &str, p: Option<&PmProcess>) -> TargetOutcome {
     }
 }
 
+/// Starts `op` on every process at once; the future yields one outcome per
+/// process, in the order given. `op` returns `Ok(Some(note))` to add
+/// something to a success ("was not running").
+pub(super) fn batch<F, Fut>(
+    procs: Vec<Arc<PmProcess>>,
+    op: F,
+) -> impl std::future::Future<Output = Vec<TargetOutcome>> + Send + 'static
+where
+    F: Fn(Arc<PmProcess>) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Option<String>>> + Send + 'static,
+{
+    let mut set = JoinSet::new();
+    for (order, p) in procs.into_iter().enumerate() {
+        let base = outcome(&p.proc_name, Some(&p));
+        let fut = op(p);
+        set.spawn(async move {
+            let started = std::time::Instant::now();
+            let result = fut.await;
+            (order, base, started.elapsed(), result)
+        });
+    }
+    async move {
+        let mut results = Vec::new();
+        while let Some(res) = set.join_next().await {
+            match res {
+                Ok((order, mut o, took, result)) => {
+                    o.ms = took.as_millis() as u64;
+                    match result {
+                        Ok(note) => o.note = note,
+                        Err(e) => {
+                            o.error = Some(crate::command_handler::tcp_listener::report_of(&e))
+                        }
+                    }
+                    results.push((order, o));
+                }
+                Err(e) => {
+                    let mut o = outcome("?", None);
+                    o.error = Some(ErrorReport::new(format!("internal task failed: {e}")));
+                    results.push((usize::MAX, o));
+                }
+            }
+        }
+        results.sort_by_key(|(order, _)| *order);
+        results.into_iter().map(|(_, o)| o).collect()
+    }
+}
+
 /// Ids for processes created from saved configs: each keeps its saved id
 /// unless another config already took it or, on `revive`, a previous process
 /// with a different name had it (its late log output must not land in the new
@@ -77,7 +124,7 @@ fn assign_ids(configs: &[PmProcessConfig], previous: &HashMap<u64, Arc<str>>) ->
 
 /// Drops what the daemon keeps about a removed process: log bookkeeping (its
 /// `pm3 logs` readers get EOF) and its metrics history. Log files stay.
-async fn forget(subs: &mpsc::Sender<LoggingSubscriptionAction>, idx: u64) {
+pub(super) async fn forget(subs: &mpsc::Sender<LoggingSubscriptionAction>, idx: u64) {
     let _ = subs.send(LoggingSubscriptionAction::Forget { idx }).await;
     if let Err(e) = MetricsService::forget(idx).await {
         eprintln!("[pm3] could not drop metrics of process {idx}: {e}");
@@ -275,12 +322,9 @@ impl ProcessRunner {
         }
     }
 
-    /// Runs `op` for every process concurrently, off the dispatch loop, then
-    /// replies with a summary. Waiting for applications to exit never blocks
-    /// other commands or monitoring.
-    /// Runs `op` on every process at once and replies with one outcome per
-    /// target, in the order given. `op` returns `Ok(Some(note))` when there
-    /// was nothing to do ("was not running").
+    /// Runs [`batch`] off the dispatch loop and replies with its outcomes,
+    /// then `missing`. Waiting for applications to exit never blocks other
+    /// commands or monitoring.
     fn spawn_batch<F, Fut>(
         procs: Vec<Arc<PmProcess>>,
         missing: Vec<TargetOutcome>,
@@ -291,39 +335,9 @@ impl ProcessRunner {
         F: Fn(Arc<PmProcess>) -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<Option<String>>> + Send + 'static,
     {
-        let mut set = JoinSet::new();
-        for (order, p) in procs.into_iter().enumerate() {
-            let base = outcome(&p.proc_name, Some(&p));
-            let fut = op(p);
-            set.spawn(async move {
-                let started = std::time::Instant::now();
-                let result = fut.await;
-                (order, base, started.elapsed(), result)
-            });
-        }
+        let results = batch(procs, op);
         tokio::spawn(async move {
-            let mut results = Vec::new();
-            while let Some(res) = set.join_next().await {
-                match res {
-                    Ok((order, mut o, took, result)) => {
-                        o.ms = took.as_millis() as u64;
-                        match result {
-                            Ok(note) => o.note = note,
-                            Err(e) => {
-                                o.error = Some(crate::command_handler::tcp_listener::report_of(&e))
-                            }
-                        }
-                        results.push((order, o));
-                    }
-                    Err(e) => {
-                        let mut o = outcome("?", None);
-                        o.error = Some(ErrorReport::new(format!("internal task failed: {e}")));
-                        results.push((usize::MAX, o));
-                    }
-                }
-            }
-            results.sort_by_key(|(order, _)| *order);
-            let mut all: Vec<TargetOutcome> = results.into_iter().map(|(_, o)| o).collect();
+            let mut all = results.await;
             all.extend(missing);
             let _ = reply.send(Ok(batch_json(action, all)));
         });
@@ -347,6 +361,9 @@ impl ProcessRunner {
                 // `--env` values go into the process's `.env` file (created
                 // here for a new process), not into its definition.
                 let overrides = std::mem::take(&mut config.env);
+                // Only `apply` makes processes that belong to a file.
+                config.env_file = None;
+                config.infra_file = None;
                 let overrides_created_env = !env_file::path(&config.proc_name).exists();
                 if let Err(e) = env_file::prepare(&config.proc_name, &overrides) {
                     let _ = reply.send(Err(e));
@@ -622,6 +639,10 @@ impl ProcessRunner {
                 }
                 Ok(())
             }
+            RunnerCommand::Apply { request, reply } => {
+                self.apply(request, reply).await;
+                Ok(())
+            }
         }
     }
 
@@ -646,14 +667,11 @@ impl ProcessRunner {
         out["config"] = serde_json::to_value(&config)?;
         // Names only: values can be secrets.
         let env_path = env_file::path(&config.proc_name);
-        let keys: Vec<String> = match std::fs::read_to_string(&env_path) {
-            Ok(text) => env_file::parse(&text)
-                .map(|v| v.into_keys().collect())
-                .unwrap_or_default(),
-            Err(_) => Vec::new(),
-        };
+        let vars = env_file::read_or_empty(&config.proc_name);
         out["env_file"] = serde_json::json!(env_path);
-        out["env_keys"] = serde_json::json!(keys);
+        out["env_keys"] = serde_json::json!(vars.keys().collect::<Vec<_>>());
+        // Those `pm3 export` has to keep; the rest every process gets.
+        out["env_custom_keys"] = serde_json::json!(env_file::custom_keys(&vars));
         Ok(out.to_string())
     }
 

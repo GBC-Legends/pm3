@@ -24,6 +24,9 @@ pub struct PmProcess {
     pub idx: u64,
     pub proc_name: Arc<str>,
     inner: Mutex<PmProcessInner>,
+    /// Held while the application is stopped and started again, so two
+    /// restarts at once cannot both start a copy.
+    cycling: Mutex<()>,
 }
 
 #[derive(Debug)]
@@ -251,6 +254,7 @@ impl PmProcess {
         PmProcess {
             idx,
             proc_name,
+            cycling: Mutex::new(()),
             inner: Mutex::new(PmProcessInner {
                 config: cfg,
                 handle: None,
@@ -287,13 +291,21 @@ impl PmProcess {
         let failure = |cause: &dyn std::fmt::Display| spawn_report(cfg, &env_path, cause);
 
         if !filename_abs.exists() {
-            return Err(failure(&"the executable does not exist")
+            let report = failure(&"the executable does not exist");
+            if let Some(file) = &cfg.infra_file {
+                return Err(report.hint(infra_hint("exec", file)).into());
+            }
+            return Err(report
                 .hint("the path was fixed when the process was created; if the program moved or was reinstalled, create it again: pm3 delete NAME, then pm3 start ...")
                 .hint(format!("or edit `exec` in ~/.pm3/configs/{}.kdl and run pm3 revive", cfg.proc_name))
                 .into());
         }
         if !cfg.exec_dir.is_dir() {
-            return Err(failure(&"the working directory (cwd) does not exist")
+            let report = failure(&"the working directory (cwd) does not exist");
+            if let Some(file) = &cfg.infra_file {
+                return Err(report.hint(infra_hint("cwd", file)).into());
+            }
+            return Err(report
                 .hint(format!(
                     "create it, or change `cwd` in ~/.pm3/configs/{}.kdl and run pm3 revive",
                     cfg.proc_name
@@ -301,13 +313,10 @@ impl PmProcess {
                 .into());
         }
 
-        let (stdout, stderr) = LoggingService::get_logging_pair(
-            self.idx,
-            &cfg.proc_name,
-            cfg.max_log_size,
-        )
-        .map_err(|e| {
-            failure(&format_args!("cannot open its log files: {e:#}"))
+        let (stdout, stderr) =
+            LoggingService::get_logging_pair(self.idx, &cfg.proc_name, cfg.max_log_size).map_err(
+                |e| {
+                    failure(&format_args!("cannot open its log files: {e:#}"))
                 .detail(
                     "logs",
                     LoggingService::log_paths(&cfg.proc_name)
@@ -319,7 +328,8 @@ impl PmProcess {
                 .hint(
                     "check that ~/.pm3/processes is writable by this user and the disk is not full",
                 )
-        })?;
+                },
+            )?;
 
         // The process's whole environment is its `.env` file.
         let env = super::env_file::load(&cfg.proc_name).map_err(|e| {
@@ -473,8 +483,49 @@ impl PmProcess {
     /// Stops (if needed) and starts the application again, by hand.
     pub async fn restart(&self) -> anyhow::Result<()> {
         self.set_desired_active(true).await;
-        self.terminate(None).await?;
+        self.cycle(None).await
+    }
+
+    /// Stops the application (if it runs), waiting `grace` or its
+    /// `kill-timeout-ms`, and starts it again unless it was stopped or
+    /// deleted meanwhile.
+    pub async fn cycle(&self, grace: Option<Duration>) -> anyhow::Result<()> {
+        let _cycling = self.cycling.lock().await;
+        self.terminate(grace).await?;
+        if !self.config().await.active {
+            return Ok(());
+        }
         self.awake().await
+    }
+
+    /// Replaces the definition; the running application keeps the old one
+    /// until it is restarted. The id stays.
+    pub async fn set_config(&self, mut config: PmProcessConfig) {
+        config.id = Some(self.idx);
+        let mut guard = self.inner.lock().await;
+        guard.config = config;
+        guard.fast_exits = 0;
+        guard.restarts = 0;
+        if !guard.config.active {
+            guard.restart_at = None;
+        }
+    }
+
+    /// The status of a process that should be running but is not, and will not
+    /// start again by itself. One that ran to its end (`autorestart=#false`)
+    /// has done what it should.
+    pub async fn stalled(&self) -> Option<&'static str> {
+        let guard = self.inner.lock().await;
+        if !guard.config.active {
+            return None;
+        }
+        match guard.process_status {
+            PmProcessStatus::Errored(_) => Some("gave up after repeated crashes"),
+            PmProcessStatus::InitializingFailed
+            | PmProcessStatus::Stopped
+            | PmProcessStatus::Disabled => Some("not running"),
+            _ => None,
+        }
     }
 
     /// One runner tick: performs a due automatic restart, or checks whether the
@@ -620,6 +671,13 @@ async fn terminate_child(
     // No process group (Windows): there is no SIGTERM equivalent.
     let _ = (group, grace, name);
     child.kill().await
+}
+
+fn infra_hint(setting: &str, infra_file: &Path) -> String {
+    format!(
+        "restore it, or change `{setting}` in {} and run pm3 apply there",
+        infra_file.display()
+    )
 }
 
 /// "cannot start NAME" with what was being started.

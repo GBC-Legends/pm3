@@ -1,7 +1,8 @@
 //! `pm3 check`: reads the saved definitions the way `pm3 revive` will, here,
-//! without the daemon, and says what is wrong in each file.
+//! without the daemon, and says what is wrong in each file. Also takes
+//! `infra.pm3.kdl` files, read the way `pm3 apply` will.
 
-use crate::tcp_connector::Result;
+use crate::tcp_connector::{Result, apply};
 use crate::ui;
 use crate::utils::pm3_safe_dir::pm3_home_dir_safe;
 use crossterm::style::Color;
@@ -54,6 +55,35 @@ pub fn run(files: Vec<PathBuf>) -> Result<()> {
             }
             continue;
         }
+        if shown.ends_with(".pm3.kdl") && path.parent() != Some(dir.as_path()) {
+            // A project's infra file, as `pm3 apply` reads it.
+            match apply::read(path, None) {
+                Ok(infra) => {
+                    let names: Vec<&str> = infra
+                        .processes
+                        .iter()
+                        .map(|c| c.proc_name.as_str())
+                        .collect();
+                    results
+                        .push(serde_json::json!({ "file": path, "ok": true, "processes": names }));
+                    if !ui::json() {
+                        println!(
+                            "{} {shown}  {}",
+                            ui::paint(ui::OK, Color::Green),
+                            ui::dim(format!("infra file · {}", names.join(", ")))
+                        );
+                    }
+                }
+                Err(e) => {
+                    failed += 1;
+                    results.push(serde_json::json!({ "file": path, "ok": false, "error": e }));
+                    if !ui::json() {
+                        println!("{}", ui::render_error(&e));
+                    }
+                }
+            }
+            continue;
+        }
         let stem = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -84,9 +114,7 @@ pub fn run(files: Vec<PathBuf>) -> Result<()> {
                     }
                     .to_string();
                     if legacy {
-                        state.push_str(
-                            " · pm3 0.3 format, rewritten as format=2 when the daemon loads it",
-                        );
+                        state.push_str(" · pm3 0.3 format, rewritten when the daemon loads it");
                     }
                     println!(
                         "{} {shown}  {}",
@@ -118,7 +146,7 @@ pub fn run(files: Vec<PathBuf>) -> Result<()> {
     } else {
         let mut summary = format!("{} checked, {failed} invalid", files.len());
         if failed > 0 {
-            summary.push_str(" · pm3 revive changes nothing while a file is invalid");
+            summary.push_str(" · pm3 revive and pm3 apply change nothing while a file is invalid");
         }
         println!("{}", ui::dim(summary));
     }

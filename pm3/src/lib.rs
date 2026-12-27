@@ -4,7 +4,9 @@ mod ui;
 mod utils;
 
 use crate::tcp_connector::Result;
-use crate::tcp_connector::{batch, check, describe, import, logs, metrics, monitor, start, status};
+use crate::tcp_connector::{
+    apply, batch, check, describe, export, import, logs, metrics, monitor, start, status,
+};
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use pm3_common::protocol::{Command, ErrorReport};
 use std::path::PathBuf;
@@ -68,7 +70,11 @@ pub enum Commands {
     /// Replace the running set with the saved definitions
     #[command(alias = "resurrect")]
     Revive,
-    /// Check the saved definitions in ~/.pm3/configs without the daemon
+    /// Make the processes match infra.pm3.kdl: show the plan, then carry it out
+    Apply(ApplyArgs),
+    /// Write infra.pm3.kdl from the processes pm3 has now
+    Export(ExportArgs),
+    /// Check the saved definitions (or an infra.pm3.kdl) without the daemon
     Check(CheckArgs),
     /// Move processes from PM2 to pm3, one at a time
     Import(ImportArgs),
@@ -177,8 +183,49 @@ pub struct LogsArgs {
 }
 
 #[derive(Args, Debug)]
+pub struct ApplyArgs {
+    /// The project's infra file; its paths are relative to its directory
+    #[arg(default_value = pm3_common::infra::FILE_NAME)]
+    pub file: PathBuf,
+    /// Use the env files of this environment: `.env` becomes `.env.NAME`
+    #[arg(long, value_name = "NAME")]
+    pub env: Option<String>,
+    /// Show the plan and change nothing
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Delete processes of this file that are no longer in it
+    #[arg(long)]
+    pub prune: bool,
+    /// Also restart processes whose definition did not change (new code)
+    #[arg(long)]
+    pub restart: bool,
+    /// Take over processes of the same names started by hand or by another file
+    #[arg(long)]
+    pub adopt: bool,
+    /// Return at once instead of watching the first second for a crash
+    #[arg(long)]
+    pub no_wait: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct ExportArgs {
+    /// The file to write (`-`: print it)
+    #[arg(default_value = pm3_common::infra::FILE_NAME)]
+    pub file: PathBuf,
+    /// Only this process, by name or id (repeatable, or a,b,c)
+    #[arg(long, value_name = "NAME", value_delimiter = ',')]
+    pub only: Vec<String>,
+    /// Also write the variables of each process to .env.NAME next to the file
+    #[arg(long)]
+    pub with_env: bool,
+    /// Replace files that exist
+    #[arg(long)]
+    pub force: bool,
+}
+
+#[derive(Args, Debug)]
 pub struct CheckArgs {
-    /// Files to check (default: every ~/.pm3/configs/*.kdl)
+    /// Files to check, also infra.pm3.kdl (default: every ~/.pm3/configs/*.kdl)
     pub files: Vec<PathBuf>,
 }
 
@@ -201,6 +248,15 @@ pub struct ImportArgs {
     /// Do not ask before stopping PM2 apps
     #[arg(long, short)]
     pub yes: bool,
+    /// Write an infra file (`-`: print it) and leave PM2 and pm3 alone
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["delete_from_pm2", "dry_run"])]
+    pub to: Option<PathBuf>,
+    /// With --to: also write the variables of each app to .env.NAME next to it
+    #[arg(long, requires = "to")]
+    pub with_env: bool,
+    /// With --to: replace files that exist
+    #[arg(long, requires = "to")]
+    pub force: bool,
 }
 
 #[derive(Args, Debug)]
@@ -401,6 +457,23 @@ fn dispatch(cmd: Commands) -> Result<()> {
         }),
         Commands::Metrics(a) => metrics::request_metrics(a.program, a.since),
         Commands::Describe(a) => describe::describe_program(a.program),
+        Commands::Apply(a) => apply::run(apply::ApplyOptions {
+            file: a.file,
+            env: a.env,
+            prune: a.prune,
+            adopt: a.adopt,
+            restart: a.restart,
+            dry_run: a.dry_run,
+            wait: !a.no_wait,
+        }),
+        Commands::Export(a) => export::run(export::ExportOptions {
+            target: export::Target {
+                file: a.file,
+                with_env: a.with_env,
+                force: a.force,
+            },
+            only: a.only,
+        }),
         Commands::Check(a) => check::run(a.files),
         Commands::Import(a) => import::run(import::ImportOptions {
             apps: a.apps,
@@ -409,6 +482,11 @@ fn dispatch(cmd: Commands) -> Result<()> {
             delete_from_pm2: a.delete_from_pm2,
             pm2: a.pm2,
             yes: a.yes,
+            to: a.to.map(|file| export::Target {
+                file,
+                with_env: a.with_env,
+                force: a.force,
+            }),
         }),
         Commands::Monit => monitor::open_monitor()
             .map_err(|e| ErrorReport::new("the monitor stopped").detail("cause", e)),
