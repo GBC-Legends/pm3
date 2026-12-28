@@ -2,7 +2,8 @@
 	import { onMount } from 'svelte';
 
 	// A short session replayed in the hero. Commands are real pm3 commands; the
-	// table follows the CLI's own `pm3 list` columns.
+	// table is drawn like the CLI's own `pm3 list`: a frame, the same columns
+	// and the totals in its last row.
 	const steps: { cmd: string; list?: boolean }[] = [
 		{ cmd: 'pm3 start --name api ./server.js' },
 		{ cmd: 'pm3 start --name worker ./bin/worker' },
@@ -12,10 +13,87 @@
 		{ cmd: 'pm3 save' }
 	];
 
-	const rows = [
-		{ id: 1, name: 'api', status: '● running', running: true, restarts: 0, cpu: '▁  0.7%', mem: '▅  38.4 MB', uptime: '3d 2h', pid: '41822', user: 'deploy' },
-		{ id: 2, name: 'worker', status: '● running', running: true, restarts: 0, cpu: '▂  2.2%', mem: '█  61.2 MB', uptime: '3d 2h', pid: '41830', user: 'deploy' },
-		{ id: 3, name: 'cron-sync', status: '○ stopped', running: false, restarts: 0, cpu: '-', mem: '-', uptime: '-', pid: '-', user: '-' }
+	type Seg = { text: string; cls?: string };
+
+	const DIM = 'text-ink-300';
+	const OK = 'text-accent-400';
+	const columns: { head: string; right?: boolean }[] = [
+		{ head: 'ID', right: true },
+		{ head: 'NAME' },
+		{ head: 'STATUS' },
+		{ head: 'RST', right: true },
+		{ head: 'CPU', right: true },
+		{ head: 'MEM', right: true },
+		{ head: 'UPTIME' },
+		{ head: 'PID', right: true },
+		{ head: 'USER' }
+	];
+	const dash: Seg = { text: '-', cls: DIM };
+	const rows: Seg[][] = [
+		[
+			{ text: '1', cls: DIM },
+			{ text: 'api', cls: 'text-white' },
+			{ text: '● running', cls: OK },
+			{ text: '0', cls: DIM },
+			{ text: '0.7%', cls: OK },
+			{ text: '38.4 MB', cls: OK },
+			{ text: '3d 2h' },
+			{ text: '41822' },
+			{ text: 'deploy' }
+		],
+		[
+			{ text: '2', cls: DIM },
+			{ text: 'worker', cls: 'text-white' },
+			{ text: '● running', cls: OK },
+			{ text: '0', cls: DIM },
+			{ text: '2.2%', cls: OK },
+			{ text: '61.2 MB', cls: OK },
+			{ text: '3d 2h' },
+			{ text: '41830' },
+			{ text: 'deploy' }
+		],
+		[{ text: '3', cls: DIM }, { text: 'cron-sync', cls: 'text-white' }, { text: '○ stopped', cls: DIM }, { text: '0', cls: DIM }, dash, dash, dash, dash, dash]
+	];
+	const totals: Seg[] = [
+		{ text: '2 running', cls: OK },
+		{ text: ' · ', cls: DIM },
+		{ text: '1 stopped', cls: DIM },
+		{ text: '   CPU ', cls: DIM },
+		{ text: '2.9%' },
+		{ text: '   MEM ', cls: DIM },
+		{ text: '99.6 MB' }
+	];
+
+	// The table as lines of coloured pieces, frame included. Like pm3 on a
+	// narrow terminal, the narrow one leaves out PID and USER.
+	function table(count: number): Seg[][] {
+		const cols = columns.slice(0, count);
+		const cells = rows.map((r) => r.slice(0, count));
+		const widths = cols.map((c, i) => Math.max(c.head.length, ...cells.map((r) => r[i].text.length)));
+		const inner = widths.reduce((a, w) => a + w, 0) + 3 * widths.length - 3;
+		const rule = (l: string, m: string, r: string): Seg[] => [{ text: l + widths.map((w) => '─'.repeat(w + 2)).join(m) + r, cls: DIM }];
+		const row = (line: Seg[]): Seg[] => [
+			{ text: '│', cls: DIM },
+			...line.flatMap((c, i) => {
+				const pad = { text: ' '.repeat(widths[i] - c.text.length) };
+				return [{ text: ' ' }, ...(cols[i].right ? [pad, c] : [c, pad]), { text: ' ' }, { text: '│', cls: DIM }];
+			})
+		];
+		const used = totals.reduce((a, s) => a + s.text.length, 0);
+		return [
+			rule('┌', '┬', '┐'),
+			row(cols.map((c) => ({ text: c.head, cls: 'text-cyan-300' }))),
+			rule('├', '┼', '┤'),
+			...cells.map(row),
+			rule('├', '┴', '┤'),
+			[{ text: '│ ', cls: DIM }, ...totals, { text: ' '.repeat(inner - used) }, { text: ' │', cls: DIM }],
+			[{ text: `└${'─'.repeat(inner + 2)}┘`, cls: DIM }]
+		];
+	}
+	// The full table where the terminal is wide (sm to xl), the narrow one elsewhere.
+	const tables = [
+		{ lines: table(columns.length), cls: 'hidden sm:block xl:hidden' },
+		{ lines: table(columns.length - 2), cls: 'sm:hidden xl:block' }
 	];
 
 	// Server-rendered and no-JS state: the whole session, already played.
@@ -95,31 +173,13 @@
 						></span>{/if}
 				</p>
 				{#if s.list && i < step}
-					<table class="my-2 text-left whitespace-nowrap text-ink-100">
-						<thead>
-							<tr class="text-cyan-300">
-								{#each ['ID', 'NAME', 'STATUS', '↺', 'CPU', 'MEM', 'UPTIME', 'PID', 'USER'] as column (column)}
-									<th class="py-0.5 pr-4 font-normal">{column}</th>
-								{/each}
-							</tr>
-						</thead>
-						<tbody>
-							{#each rows as row (row.id)}
-								<tr>
-									<td class="py-0.5 pr-4 text-right">{row.id}</td>
-									<td class="py-0.5 pr-4 text-white">{row.name}</td>
-									<td class="py-0.5 pr-4 {row.running ? 'text-accent-400' : 'text-ink-300'}">{row.status}</td>
-									<td class="py-0.5 pr-4 text-right">{row.restarts}</td>
-									<td class="py-0.5 pr-4">{row.cpu}</td>
-									<td class="py-0.5 pr-4">{row.mem}</td>
-									<td class="py-0.5 pr-4">{row.uptime}</td>
-									<td class="py-0.5 pr-4 text-right">{row.pid}</td>
-									<td class="py-0.5 pr-4">{row.user}</td>
-								</tr>
+					{#each tables as variant, v (v)}
+						<div class="my-2 leading-[1.3] text-ink-100 {variant.cls}">
+							{#each variant.lines as segs, n (n)}
+								<p class="whitespace-pre">{#each segs as seg, k (k)}<span class={seg.cls}>{seg.text}</span>{/each}</p>
 							{/each}
-						</tbody>
-					</table>
-					<p class="mb-2 text-ink-300">2 running · 1 stopped&nbsp;&nbsp;&nbsp;CPU 2.9%&nbsp;&nbsp;&nbsp;MEM 99.6 MB</p>
+						</div>
+					{/each}
 				{/if}
 			{/if}
 		{/each}

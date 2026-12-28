@@ -35,7 +35,7 @@ pub fn render(reply: &BatchReply) -> String {
             None => {
                 let mut line = format!(
                     "{} {} {}",
-                    ui::paint(ui::OK, Color::Green),
+                    ui::paint(ui::ok_mark(), Color::Green),
                     label(o),
                     reply.action
                 );
@@ -50,7 +50,7 @@ pub fn render(reply: &BatchReply) -> String {
             Some(e) => {
                 out.push(format!(
                     "{} {}  {}",
-                    ui::paint(ui::FAIL, Color::Red),
+                    ui::paint(ui::fail_mark(), Color::Red),
                     label(o),
                     ui::paint(&e.message, Color::Red)
                 ));
@@ -85,7 +85,7 @@ pub fn render(reply: &BatchReply) -> String {
                 ui::paint(format!("{failed} failed"), Color::Red)
             ));
         }
-        out.push(ui::dim("─".repeat(24)));
+        out.push(ui::dim(ui::glyphs().frame[1].repeat(24)));
         out.push(summary);
     }
     out.join("\n")
@@ -156,7 +156,7 @@ fn confirm_delete_all() -> Result<()> {
     }
     eprint!(
         "{} delete all {} processes ({})? Their .env files and metrics go too. [y/N] ",
-        ui::paint_err(ui::WARN, Color::Yellow),
+        ui::paint_err(ui::warn_mark(), Color::Yellow),
         names.len(),
         names.join(", ")
     );
@@ -206,10 +206,10 @@ mod tests {
             action: "stopped".into(),
             results: vec![o("api", 1), skipped, missing],
         };
-        let text = render(&reply);
-        assert!(text.contains("✔ api (1) stopped in 412 ms"), "{text}");
+        let text = ui::with_look(false, &ui::UNICODE, || render(&reply));
+        assert!(text.contains("√ api (1) stopped in 412 ms"), "{text}");
         assert!(text.contains("· was not running"), "{text}");
-        assert!(text.contains("✖ wrker  no process named 'wrker'"), "{text}");
+        assert!(text.contains("× wrker  no process named 'wrker'"), "{text}");
         assert!(
             text.contains("    processes  api (1), worker (2)"),
             "{text}"

@@ -70,9 +70,9 @@ impl Printer {
             ui::id_color(id),
         ));
         let bar = if stderr {
-            ui::paint("┃", Color::Red)
+            ui::paint(ui::glyphs().err_bar, Color::Red)
         } else {
-            ui::dim("│")
+            ui::dim(ui::glyphs().out_bar)
         };
         Some(format!("{prefix} {bar} {body}"))
     }
@@ -197,7 +197,7 @@ mod tests {
         );
         assert_eq!(
             p.line(1, true, None, "boom").unwrap(),
-            "--:--:-- api    ┃ boom"
+            "--:--:-- api    ║ boom"
         );
         let only_err = Printer {
             stderr_only: Some(true),

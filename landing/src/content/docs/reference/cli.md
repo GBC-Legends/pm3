@@ -52,9 +52,9 @@ See [Starting processes](/docs/process-management/start/#automatic-restarts) for
 `start`, `stop`, `restart`, `delete`, `flush`, `reset` and `revive` print one line per process, with the time it took or a note:
 
 ```text
-✔ api (1) restarted in 412 ms
-✔ web (2) stopped · was not running
-✖ wrker  no process named 'wrker'
+√ api (1) restarted in 412 ms
+√ web (2) stopped · was not running
+× wrker  no process named 'wrker'
     processes  api (1), web (2), worker (3)
     hint: did you mean 'worker'?
 ────────────────────────
@@ -75,11 +75,13 @@ pm3 show 3
 CPU and memory are for the whole process tree; with more than one process the part of the first one is added:
 
 ```text
-last restart  memory 812.0 MiB over max-memory 500M for 3 samples in a row · 2m 3s ago
-         cpu  12.0% (first process 0.1%)
-      memory  120.4 MiB for 3 processes (first one 3.3 MiB)
-  max memory  500M (restart after 3 samples in a row above it)
-        cron  0 3 * * * · next 2026-12-28 03:00
+┌──────────────┬──────────────────────────────────────────────────────────────────────────┐
+│ last restart │ memory 812.0 MiB over max-memory 500M for 3 samples in a row · 2m 3s ago │
+│ cpu          │ 12.0% (first process 0.1%)                                               │
+│ memory       │ 120.4 MiB for 3 processes (first one 3.3 MiB)                            │
+│ max memory   │ 500M (restart after 3 samples in a row above it)                         │
+│ cron         │ 0 3 * * * · next 2026-12-28 03:00                                        │
+└──────────────┴──────────────────────────────────────────────────────────────────────────┘
 ```
 
 A full example is under [Inspecting a process](/docs/process-management/start/#inspecting-a-process).
@@ -130,14 +132,20 @@ pm3 metrics api
 pm3 metrics 2 --since 300
 ```
 
-`pm3 metrics` takes one process name or ID and prints the samples from the last `--since` seconds (default 60), oldest first, for the whole process tree, with a bar for CPU and memory and a footer with the average and peak:
+`pm3 metrics` takes one process name or ID and prints the samples from the last `--since` seconds (default 60), oldest first, for the whole process tree, as a table with the average and peak in its last rows. CPU and memory turn yellow and red at the same levels as in [`pm3 list`](/docs/process-management/list/):
 
 ```text
-TIME (UTC)   CPU            MEM
-09:14:01     ▁    0.7%   ▇   38.4 MB
-09:14:02     ▂    1.2%   ▇   38.5 MB
-09:14:03     ▁    0.6%   █   38.9 MB
-3 samples · CPU avg 0.8% peak 1.2% · MEM peak 38.9 MB
+┌────────────┬──────┬─────────┐
+│ TIME (UTC) │  CPU │     MEM │
+├────────────┼──────┼─────────┤
+│ 09:14:01   │ 0.7% │ 38.4 MB │
+│ 09:14:02   │ 1.2% │ 38.5 MB │
+│ 09:14:03   │ 0.6% │ 38.9 MB │
+├────────────┴──────┴─────────┤
+│ 3 samples                   │
+│ CPU avg 0.8% peak 1.2%      │
+│ MEM peak 38.9 MB            │
+└─────────────────────────────┘
 ```
 
 The daemon records one sample per second and keeps 24 hours of history in `~/.pm3/processes/NAME/metrics.pm3m`, a fixed-size (864 KiB) columnar ring file with one column each for timestamps, CPU and memory. A new sample overwrites the one from the same second a day earlier, so the file never grows and needs no cleanup. `pm3 delete` removes it. How this file compares with the SQLite store of 0.2 is on the [benchmarks page](/benchmarks/#metrics-store).
@@ -226,7 +234,7 @@ When a command fails, `pm3` prints a block to standard error and exits with stat
 The daemon is not running:
 
 ```text
-✖ pm3: the pm3 daemon is not running
+× pm3: the pm3 daemon is not running
   address    127.0.0.1:41235
   cause      Connection refused (os error 111)
   port from  /home/deploy/.pm3/config.proc (written 2h 4m ago)
@@ -237,7 +245,7 @@ The daemon is not running:
 The program is not on `PATH`. The directories searched are listed, and a file of that name in the current directory is pointed out:
 
 ```text
-✖ pm3: command 'worker' was not found
+× pm3: command 'worker' was not found
   searched PATH  /usr/local/bin
                  /usr/bin
                  /bin

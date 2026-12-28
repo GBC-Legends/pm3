@@ -1,5 +1,7 @@
 use crate::tcp_connector::{Result, send_command};
 use crate::ui;
+use crate::utils::grid::{Cell, Column, Give, Grid};
+use crossterm::style::Color;
 use pm3_common::protocol::{Command, ErrorReport};
 use serde_json::Value;
 
@@ -11,7 +13,7 @@ pub fn describe_program(target: String) -> Result<()> {
     if ui::json() {
         println!("{info}");
     } else {
-        println!("{}", render(&info));
+        println!("{}", render(&info, ui::width()));
     }
     Ok(())
 }
@@ -73,7 +75,7 @@ fn quote(arg: &str) -> String {
     }
 }
 
-fn render(info: &Value) -> String {
+fn render(info: &Value, width: usize) -> String {
     let cfg = &info["config"];
     let logs = &info["logs"];
     let mut rows: Vec<(&str, String)> = Vec::new();
@@ -211,11 +213,24 @@ fn render(info: &Value) -> String {
         ));
     }
 
-    let width = rows.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
-    rows.iter()
-        .map(|(k, v)| format!("{}  {v}", ui::dim(format!("{k:>width$}"))))
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut grid =
+        Grid::new(vec![Column::left(""), Column::left("").give(Give::Wrap)]).without_header();
+    for (k, v) in rows {
+        let value = Cell::new(v);
+        let value = match k {
+            "name" => value.bold(),
+            "status" => value.color(match text(&info["status"]).as_str() {
+                "running" => Color::Green,
+                "restarting" => Color::Magenta,
+                "errored" => Color::Red,
+                "exited" if info["exit_code"].as_i64() != Some(0) => Color::Red,
+                _ => Color::DarkGrey,
+            }),
+            _ => value,
+        };
+        grid.row(vec![Cell::new(k).color(Color::DarkGrey), value]);
+    }
+    grid.render(width).trim_end().to_string()
 }
 
 #[cfg(test)]
@@ -235,7 +250,8 @@ mod tests {
                        "restart": {"autorestart": true, "max_restarts": 15, "min_uptime_ms": 1000},
                        "kill_timeout_ms": 5000}
         });
-        let out = render(&info);
+        let out = ui::with_look(false, &ui::UNICODE, || render(&info, 120));
+        let out = flat(&out);
         assert!(
             out.contains("command  /usr/bin/node server.js 'a b'"),
             "{out}"
@@ -253,7 +269,9 @@ mod tests {
         tree["last_restart"] = serde_json::json!({"reason": "cron \"0 3 * * *\"", "at": 0});
         tree["config"]["max_memory"] = serde_json::json!(524288000);
         tree["config"]["stop_exit_codes"] = serde_json::json!([0, 2]);
-        let out = render(&tree);
+        let framed = ui::with_look(false, &ui::UNICODE, || render(&tree, 120));
+        assert!(framed.starts_with("┌─"), "{framed}");
+        let out = flat(&framed);
         for want in [
             "memory  10.0 MiB for 3 processes (first one 1.0 MiB)",
             "last restart  cron \"0 3 * * *\" · ",
@@ -262,5 +280,33 @@ mod tests {
         ] {
             assert!(out.contains(want), "{want} in\n{out}");
         }
+    }
+
+    /// The table as `key  value` lines, for matching.
+    fn flat(table: &str) -> String {
+        table
+            .lines()
+            .filter(|l| l.starts_with('│'))
+            .map(|l| {
+                let cells: Vec<&str> = l.trim_matches('│').split('│').map(str::trim).collect();
+                cells.join("  ")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn long_values_wrap_inside_the_frame() {
+        let info = serde_json::json!({
+            "id": 1, "name": "api", "status": "running", "logs": {},
+            "config": {"exec_name": "/usr/bin/python3", "exec_args": ["-m", "service.main", "--config", "/etc/service/production-settings.toml", "--workers", "8"]}
+        });
+        let out = ui::with_look(false, &ui::UNICODE, || render(&info, 60));
+        assert!(
+            out.lines()
+                .all(|l| unicode_width::UnicodeWidthStr::width(l) == 60),
+            "{out}"
+        );
+        assert!(out.contains("│ command"), "{out}");
     }
 }

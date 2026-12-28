@@ -4,6 +4,7 @@
 
 use crate::tcp_connector::{Result, batch, start};
 use crate::ui::{self, Spinner};
+use crate::utils::grid::{Cell, Column, Footer, Give, Grid};
 use crate::utils::start_helpers::search_in_path;
 use crossterm::style::Color;
 use pm3_common::config::ProcessConfig;
@@ -102,19 +103,20 @@ fn near(path: &Path, dir: &Path) -> String {
 
 fn env_names(change: &EnvChange) -> String {
     let mut parts = Vec::new();
-    for (sign, names, color) in [
-        ("+", &change.added, Color::Green),
-        ("~", &change.changed, Color::Yellow),
-        ("-", &change.removed, Color::Red),
+    for (sign, names) in [
+        ("+", &change.added),
+        ("~", &change.changed),
+        ("-", &change.removed),
     ] {
-        parts.extend(names.iter().map(|n| ui::paint(format!("{sign}{n}"), color)));
+        parts.extend(names.iter().map(|n| format!("{sign}{n}")));
     }
     parts.join(" ")
 }
 
-fn render_entry(e: &PlanEntry, dir: &Path, width: usize) -> String {
+/// One plan line: the sign, the process and what happens to it, with the
+/// changed settings and variables on lines of their own.
+fn plan_row(e: &PlanEntry, dir: &Path) -> Vec<Cell> {
     let id = e.id.map(|id| format!(" ({id})")).unwrap_or_default();
-    let label = format!("{:<width$}", format!("{}{id}", e.name));
     let (sign, color) = match e.change {
         PlanChange::Create => ("+", Color::Green),
         PlanChange::Update => ("~", Color::Yellow),
@@ -139,14 +141,16 @@ fn render_entry(e: &PlanEntry, dir: &Path, width: usize) -> String {
         }
         facts.push(env);
     }
-    let mut out = format!(
-        "  {} {}  {}",
-        ui::paint(sign, color),
-        ui::bold(label),
-        ui::dim(facts.join(" · "))
-    );
-    let env = env_names(&e.env);
+    let mut change = facts.join(&format!(" {} ", ui::glyphs().dot));
     if e.change == PlanChange::Update {
+        let width = e
+            .settings
+            .iter()
+            .map(|c| c.setting.len())
+            .chain([if env_names(&e.env).is_empty() { 0 } else { 9 }])
+            .max()
+            .unwrap_or(0);
+        let arrow = ui::glyphs().arrow;
         for c in &e.settings {
             let none = |v: &str| {
                 if v.is_empty() {
@@ -155,38 +159,53 @@ fn render_entry(e: &PlanEntry, dir: &Path, width: usize) -> String {
                     v.to_string()
                 }
             };
-            out.push_str(&format!(
-                "\n      {}  {} → {}",
-                ui::dim(format!("{:<15}", c.setting)),
+            change.push_str(&format!(
+                "\n  {:<width$}  {} {arrow} {}",
+                c.setting,
                 none(&c.from),
                 none(&c.to)
             ));
         }
+        let env = env_names(&e.env);
         if !env.is_empty() {
-            out.push_str(&format!(
-                "\n      {}  {env}",
-                ui::dim(format!("{:<15}", "variables"))
-            ));
+            change.push_str(&format!("\n  {:<width$}  {env}", "variables"));
         }
     }
-    out
+    let change = Cell::new(change);
+    vec![
+        Cell::new(sign).color(color),
+        Cell::new(format!("{}{id}", e.name)).bold(),
+        if e.change == PlanChange::Unchanged {
+            change.color(Color::DarkGrey)
+        } else {
+            change
+        },
+    ]
 }
 
 pub(crate) fn render_plan(plan: &[PlanEntry], infra: &Infra, env: Option<&str>) -> String {
+    render_plan_in(plan, infra, env, ui::width())
+}
+
+pub(crate) fn render_plan_in(
+    plan: &[PlanEntry],
+    infra: &Infra,
+    env: Option<&str>,
+    width: usize,
+) -> String {
     let dir = infra.file.parent().unwrap_or(&infra.file);
     let mut out = ui::bold(infra.file.display().to_string());
     if let Some(env) = env {
-        out.push_str(&ui::dim(format!(" · --env {env}")));
+        out.push_str(&ui::dim(format!(" {} --env {env}", ui::glyphs().dot)));
     }
     out.push('\n');
-    let width = plan
-        .iter()
-        .map(|e| e.name.len() + e.id.map_or(0, |id| id.to_string().len() + 3))
-        .max()
-        .unwrap_or(0);
+    let mut grid = Grid::new(vec![
+        Column::left(" "),
+        Column::left("PROCESS").give(Give::Cut),
+        Column::left("CHANGE").give(Give::Wrap),
+    ]);
     for e in plan {
-        out.push_str(&render_entry(e, dir, width));
-        out.push('\n');
+        grid.row(plan_row(e, dir));
     }
     let count = |change| plan.iter().filter(|e| e.change == change).count();
     let mut parts = vec![
@@ -197,7 +216,11 @@ pub(crate) fn render_plan(plan: &[PlanEntry], infra: &Infra, env: Option<&str>) 
     if count(PlanChange::Remove) > 0 {
         parts.push(format!("{} deleted", count(PlanChange::Remove)));
     }
-    out.push_str(&ui::dim(format!("plan: {}", parts.join(", "))));
+    grid.footer(Footer::new(&[(
+        format!("plan: {}", parts.join(", ")),
+        Some(Color::DarkGrey),
+    )]));
+    out.push_str(grid.render(width).trim_end());
     out
 }
 
@@ -235,7 +258,7 @@ pub fn run(opts: ApplyOptions) -> Result<()> {
     if !infra.outdated.is_empty() && !ui::json() {
         println!(
             "{} {} in the pm3 0.5 format (format=3): read with the new settings off.\n  After this apply, write the file anew with every setting: pm3 export {} --only {} --force",
-            ui::paint(ui::WARN, Color::Yellow),
+            ui::paint(ui::warn_mark(), Color::Yellow),
             infra.outdated.join(", "),
             opts.file.display(),
             infra
@@ -309,7 +332,7 @@ pub fn run(opts: ApplyOptions) -> Result<()> {
     } else if applied.results.is_empty() {
         println!(
             "{} nothing to do: the processes already match the file",
-            ui::paint(ui::OK, Color::Green)
+            ui::paint(ui::ok_mark(), Color::Green)
         );
     } else {
         println!("\n{}", batch::render(&applied));
@@ -363,18 +386,41 @@ mod tests {
             processes: vec![],
             outdated: vec![],
         };
-        let text = render_plan(&plan, &infra, Some("production"));
-        for want in [
-            "/srv/shop/infra.pm3.kdl · --env production",
-            "  + api         new · env .env.production (PORT)",
-            "  ~ worker (3)  changed, restarts",
-            "      args             (empty) → \"-v\"",
-            "      variables        -OLD",
-            "  = web (4)     unchanged",
-            "  ? gone (5)    not in the file any more: kept",
-            "plan: 1 new, 1 changed, 1 unchanged",
-        ] {
-            assert!(text.contains(want), "{want:?} in\n{text}");
-        }
+        let text = ui::with_look(false, &ui::UNICODE, || {
+            render_plan_in(&plan, &infra, Some("production"), 80)
+        });
+        assert_eq!(
+            text,
+            "\
+/srv/shop/infra.pm3.kdl · --env production
+┌───┬────────────┬─────────────────────────────────────────────────────┐
+│   │ PROCESS    │ CHANGE                                              │
+├───┼────────────┼─────────────────────────────────────────────────────┤
+│ + │ api        │ new · env .env.production (PORT)                    │
+│ ~ │ worker (3) │ changed, restarts                                   │
+│   │            │   args       (empty) → \"-v\"                         │
+│   │            │   variables  -OLD                                   │
+│ = │ web (4)    │ unchanged                                           │
+│ ? │ gone (5)   │ not in the file any more: kept (--prune deletes it) │
+├───┴────────────┴─────────────────────────────────────────────────────┤
+│ plan: 1 new, 1 changed, 1 unchanged                                  │
+└──────────────────────────────────────────────────────────────────────┘",
+            "\n{text}"
+        );
+        // Narrow: the change text wraps inside the frame.
+        let narrow = ui::with_look(false, &ui::UNICODE, || {
+            render_plan_in(&plan, &infra, None, 50)
+        });
+        assert!(
+            narrow
+                .lines()
+                .skip(1)
+                .all(|l| unicode_width::UnicodeWidthStr::width(l) <= 50),
+            "{narrow}"
+        );
+        assert!(
+            narrow.contains("│   │            │ kept (--prune deletes it)     │"),
+            "{narrow}"
+        );
     }
 }

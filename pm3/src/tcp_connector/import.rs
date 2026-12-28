@@ -368,7 +368,7 @@ fn load(opts: &ImportOptions) -> Result<(Vec<Value>, Option<PathBuf>)> {
 fn preview(plan: &Plan) -> String {
     let mut out = format!(
         "{} {}  {}\n",
-        ui::paint("▸", Color::Cyan),
+        ui::paint(ui::glyphs().running, Color::Cyan),
         ui::bold(&plan.config.proc_name),
         ui::dim(format!(
             "from PM2 '{}'{} · {}",
@@ -391,7 +391,10 @@ fn preview(plan: &Plan) -> String {
         }
     ));
     for w in &plan.warnings {
-        out.push_str(&format!("    {} {w}\n", ui::paint(ui::WARN, Color::Yellow)));
+        out.push_str(&format!(
+            "    {} {w}\n",
+            ui::paint(ui::warn_mark(), Color::Yellow)
+        ));
     }
     out
 }
@@ -410,7 +413,7 @@ fn confirm(n: usize, live: bool) -> Result<()> {
     };
     eprint!(
         "{} move {n} app{} ({what})? [y/N] ",
-        ui::paint_err(ui::WARN, Color::Yellow),
+        ui::paint_err(ui::warn_mark(), Color::Yellow),
         if n == 1 { "" } else { "s" }
     );
     let _ = std::io::stderr().flush();
@@ -551,7 +554,7 @@ pub fn run(opts: ImportOptions) -> Result<()> {
             println!();
             println!(
                 "{} saved to ~/.pm3/configs (one .kdl file each); they start at boot with pm3",
-                ui::paint(ui::OK, Color::Green)
+                ui::paint(ui::ok_mark(), Color::Green)
             );
             if pm2.is_some() {
                 let mut next =
@@ -605,7 +608,10 @@ fn write_infra(
         cfg.active = plan.online;
         let name = cfg.proc_name.clone();
         for w in &plan.warnings {
-            eprintln!("{} {name}: {w}", ui::paint_err(ui::WARN, Color::Yellow));
+            eprintln!(
+                "{} {name}: {w}",
+                ui::paint_err(ui::warn_mark(), Color::Yellow)
+            );
         }
         match processes.iter().find(|p| p.proc_name == name) {
             None => processes.push(cfg),
@@ -613,7 +619,7 @@ fn write_infra(
             Some(first) if first.exec_name == cfg.exec_name && first.exec_args == cfg.exec_args => {
                 eprintln!(
                     "{} {name}: PM2 runs several instances; the file has one process",
-                    ui::paint_err(ui::WARN, Color::Yellow)
+                    ui::paint_err(ui::warn_mark(), Color::Yellow)
                 );
             }
             Some(_) => {

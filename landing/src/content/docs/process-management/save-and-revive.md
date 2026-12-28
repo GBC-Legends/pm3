@@ -95,12 +95,12 @@ pm3 check ~/.pm3/configs/api.kdl
 `pm3 check` reads the files the same way `pm3 revive` will, but locally, without the daemon. Run it after editing a file:
 
 ```text
-✔ api.kdl  /usr/bin/node · active
-✖ worker.kdl
+√ api.kdl  /usr/bin/node · active
+× worker.kdl
     line 10: unknown setting 'kill-timout-ms' (did you mean 'kill-timeout-ms'?); settings: exec, args, cwd, active, restart, stop-exit-codes, kill-timeout-ms, max-memory, cron, max-log-size-mb, log-timestamps, log-dir, env-file, infra-file
-✖ web.kdl
+× web.kdl
     line 1: process "web" is missing 'kill-timeout-ms': every setting must be present (a lost line is not filled in with a default)
-✖ cron.kdl
+× cron.kdl
     line 13: max-log-size-mb must be 1 to 65535, not 0
 4 checked, 3 invalid · pm3 revive and pm3 apply change nothing while a file is invalid
 ```

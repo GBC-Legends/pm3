@@ -316,7 +316,7 @@ fn reply_error(reply: &str) -> Option<ErrorReport> {
 
 /// Log panel lines for a failed action: what failed, then the report's facts and hints.
 fn report_lines(headline: &str, report: &ErrorReport) -> Vec<String> {
-    let mut lines = vec![format!("✗ {headline}")];
+    let mut lines = vec![format!("× {headline}")];
     lines.extend(report.details.iter().map(|(k, v)| format!("    {k}: {v}")));
     lines.extend(report.hints.iter().map(|h| format!("    hint: {h}")));
     lines
@@ -1500,7 +1500,7 @@ fn draw_logs_panel(f: &mut ratatui::Frame<'_>, area: Rect, app: &mut App) {
     }
     match (&app.mode, &app.filter) {
         (Mode::Filter(input), _) => heading.push(Span::styled(
-            format!("· /{input}▏ "),
+            format!("· /{input}│ "),
             Style::new().fg(CYAN).add_modifier(Modifier::BOLD),
         )),
         (_, Some(filter)) => {
@@ -1833,7 +1833,7 @@ fn draw_cpu_chart(f: &mut ratatui::Frame<'_>, area: Rect, app: &App) {
 
     let chart = Chart::new(vec![
         Dataset::default()
-            .marker(Marker::Braille)
+            .marker(Marker::HalfBlock)
             .graph_type(GraphType::Line)
             .style(Style::new().fg(BRAND))
             .data(&data),
@@ -1872,7 +1872,7 @@ fn draw_mem_chart(f: &mut ratatui::Frame<'_>, area: Rect, app: &App) {
 
     let chart = Chart::new(vec![
         Dataset::default()
-            .marker(Marker::Braille)
+            .marker(Marker::HalfBlock)
             .graph_type(GraphType::Line)
             .style(Style::new().fg(CYAN))
             .data(&data),
@@ -1969,7 +1969,7 @@ fn draw_footer(f: &mut ratatui::Frame<'_>, area: Rect, app: &App) {
                 Paragraph::new(Line::from(vec![
                     key(" / ".into()),
                     Span::styled(tail.clone(), Style::new().fg(TEXT)),
-                    Span::styled("▏", Style::new().fg(BRAND)),
+                    Span::styled("│", Style::new().fg(BRAND)),
                 ])),
                 area,
             );
@@ -2585,7 +2585,7 @@ mod tests {
         assert_eq!(
             report_lines("stop api (3) failed: cannot stop api", &failed),
             vec![
-                "✗ stop api (3) failed: cannot stop api",
+                "× stop api (3) failed: cannot stop api",
                 "    cause: access denied",
                 "    hint: run as the owner",
             ]

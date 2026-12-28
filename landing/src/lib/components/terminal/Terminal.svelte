@@ -153,7 +153,7 @@
 					</p>
 				{/if}
 				{#each entry.out as l, j (j)}
-					<p class={l[0]?.pre ? 'whitespace-pre' : 'break-words whitespace-pre-wrap'}>{#each l as seg, k (k)}<span class={seg.tone ? TONE_CLASS[seg.tone] : 'text-ink-100'}
+					<p class={l[0]?.frame ? 'leading-[1.3] whitespace-pre' : l[0]?.pre ? 'whitespace-pre' : 'break-words whitespace-pre-wrap'}>{#each l as seg, k (k)}<span class={seg.tone ? TONE_CLASS[seg.tone] : 'text-ink-100'}
 								>{seg.text}</span
 							>{/each}{#if l.length === 0}&nbsp;{/if}</p>
 				{/each}

@@ -49,7 +49,7 @@ pub fn run(files: Vec<PathBuf>) -> Result<()> {
             if !ui::json() {
                 println!(
                     "{} {shown}  {}",
-                    ui::paint(ui::WARN, Color::Yellow),
+                    ui::paint(ui::warn_mark(), Color::Yellow),
                     ui::dim("older format; converted to .kdl on the next revive")
                 );
             }
@@ -79,7 +79,7 @@ pub fn run(files: Vec<PathBuf>) -> Result<()> {
                         }
                         println!(
                             "{} {shown}  {}",
-                            ui::paint(ui::OK, Color::Green),
+                            ui::paint(ui::ok_mark(), Color::Green),
                             ui::dim(note)
                         );
                     }
@@ -134,7 +134,7 @@ pub fn run(files: Vec<PathBuf>) -> Result<()> {
                     }
                     println!(
                         "{} {shown}  {}",
-                        ui::paint(ui::OK, Color::Green),
+                        ui::paint(ui::ok_mark(), Color::Green),
                         ui::dim(format!("{} · {state}", cfg.exec_name.display()))
                     );
                 }
@@ -143,7 +143,7 @@ pub fn run(files: Vec<PathBuf>) -> Result<()> {
                 failed += 1;
                 results.push(serde_json::json!({ "file": path, "ok": false, "error": e }));
                 if !ui::json() {
-                    println!("{} {shown}", ui::paint(ui::FAIL, Color::Red));
+                    println!("{} {shown}", ui::paint(ui::fail_mark(), Color::Red));
                     println!("    {}", ui::paint(&e, Color::Red));
                 }
             }

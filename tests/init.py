@@ -97,7 +97,7 @@ class Init(unittest.TestCase):
         self.answer(child, 'Add another process?', ENTER)               # no
         child.expect_exact('format=4')
         child.expect_exact('pm3 apply --dry-run')
-        child.expect(r'\+ web')
+        child.expect(r'\+ │ web')
         self.answer(child, 'What next?', ENTER)                         # write and apply
         child.expect(pexpect.EOF, timeout=30)
         child.close()

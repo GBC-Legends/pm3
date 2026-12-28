@@ -17,6 +17,15 @@ In release order, without dates.
 - **Platforms**: `pm3 run` in containers, macOS (launchd), Windows service, OpenRC.
 - **Later**: `pm3-web`, a panel for many servers.
 
+## 0.6.1
+
+A CLI that reads the same in every terminal. See [Listing processes](/docs/process-management/list/).
+
+- **`pm3 list` is a bordered table again**, with the totals in its last row. `pm3 describe`, the `pm3 apply` plan and `pm3 metrics` use the same frame.
+- **Characters from the console fonts of Windows and PuTTY** only, so nothing shows as an empty box over SSH: `√` and `×` on result lines, `◊ restarting`, `○ exited`, a red `║` for standard error in `pm3 logs`.
+- **The restarts column is `RST`** and the small CPU and memory bars are gone; CPU and memory turn yellow and red when they are high.
+- **Plain ASCII** with `TERM=dumb`, a locale without UTF-8 or `PM3_GLYPHS=ascii`; `PM3_GLYPHS=unicode` forces box drawing.
+
 ## 0.6.0
 
 Restarts you can control and numbers you can trust. See [Starting processes](/docs/process-management/start/#automatic-restarts) and [Logs](/docs/monitoring/logs/).

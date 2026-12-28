@@ -254,7 +254,7 @@ export const COMMANDS: CommandSpec[] = [
 		group: 'Processes',
 		summary: 'Show every process with its state, CPU and memory.',
 		details:
-			'Prints a table with ID, NAME, STATUS, ↺ (restarts), CPU and MEM with small bars, UPTIME, PID and USER; PID and USER are left out on terminals narrower than 96 columns. STATUS is ● running, ○ stopped, ◌ exited, ↻ restarting or ✖ errored, with the last exit code in parentheses where there is one. A footer counts the statuses and adds up CPU and memory. With --json it prints the list as JSON.',
+			'Prints a bordered table with ID, NAME, STATUS, RST (restarts), CPU, MEM, UPTIME, PID and USER. STATUS is ● running, ○ stopped, ○ exited, ◊ restarting or × errored, with the last exit code in parentheses where there is one. CPU and MEM turn yellow and red when they are high. The last row counts the statuses and adds up CPU and memory. On a narrow terminal PID and USER are left out, then long names are cut. TERM=dumb, a locale without UTF-8 or PM3_GLYPHS=ascii gives a plain ASCII table. With --json it prints the list as JSON.',
 		args: [],
 		options: [],
 		examples: [
@@ -303,7 +303,7 @@ export const COMMANDS: CommandSpec[] = [
 		group: 'Logs and monitoring',
 		summary: 'Print recent log lines and follow new output.',
 		details:
-			'Each line is prefixed with the process name and │, in a colour that stays the same for each process; stderr lines are marked with a red ┃. Press Ctrl+C to stop following. With no targets, every process is shown. With --since or --grep it searches the current files and their gzip archives instead, prints the matching lines and exits.',
+			'Each line is prefixed with the process name and │, in a colour that stays the same for each process; stderr lines are marked with a red ║. Press Ctrl+C to stop following. With no targets, every process is shown. With --since or --grep it searches the current files and their gzip archives instead, prints the matching lines and exits.',
 		args: [targets('Names or IDs. Leave empty for every process.', false)],
 		options: [
 			{
@@ -377,7 +377,7 @@ export const COMMANDS: CommandSpec[] = [
 		group: 'Logs and monitoring',
 		summary: 'Print recent CPU and memory samples for one process.',
 		details:
-			'The daemon records one sample per second for the whole process tree and keeps 24 hours of history in a fixed-size file per process, ~/.pm3/processes/NAME/metrics.pm3m. Prints one row per sample with the time (UTC), CPU and memory with small bars, and a footer with the average and peak.',
+			'The daemon records one sample per second for the whole process tree and keeps 24 hours of history in a fixed-size file per process, ~/.pm3/processes/NAME/metrics.pm3m. Prints a table: one row per sample with the time (UTC), CPU and memory, and the average and peak in its last rows.',
 		args: [
 			{
 				name: 'TARGET',

@@ -742,7 +742,13 @@ fn dry_run(file: &Path, parsed: &infra::Parsed) -> std::result::Result<String, S
         processes: parsed.processes.clone(),
         outdated: Vec::new(),
     };
-    Ok(apply::render_plan(&reply.plan, &infra, None))
+    // Shown inside cliclack's frame, three columns in.
+    Ok(apply::render_plan_in(
+        &reply.plan,
+        &infra,
+        None,
+        ui::width().saturating_sub(3),
+    ))
 }
 
 fn write(file: &Path, text: &str) -> Result<()> {
@@ -751,6 +757,29 @@ fn write(file: &Path, text: &str) -> Result<()> {
             .detail("file", file.display())
             .detail("cause", e)
     })
+}
+
+/// cliclack's look with the step marks that the console fonts of Windows and
+/// PuTTY have: its own `◆ ◇` show as empty boxes there.
+struct ConsoleFonts;
+
+impl cliclack::Theme for ConsoleFonts {
+    fn state_symbol(&self, state: &cliclack::ThemeState) -> String {
+        let g = ui::glyphs();
+        let mark = match state {
+            cliclack::ThemeState::Active => g.running,
+            cliclack::ThemeState::Cancel => g.fail,
+            cliclack::ThemeState::Submit => g.ok,
+            cliclack::ThemeState::Error(_) => g.warn,
+        };
+        self.state_symbol_color(state).apply_to(mark).to_string()
+    }
+    fn active_symbol(&self) -> String {
+        console::style(ui::glyphs().running).green().to_string()
+    }
+    fn submit_symbol(&self) -> String {
+        console::style(ui::glyphs().ok).green().to_string()
+    }
 }
 
 pub fn run(opts: InitOptions) -> Result<()> {
@@ -845,7 +874,7 @@ fn defaults(
     if !ui::json() {
         println!(
             "{} {} written: {name} ({})",
-            ui::paint(ui::OK, crossterm::style::Color::Green),
+            ui::paint(ui::ok_mark(), crossterm::style::Color::Green),
             file.display(),
             run.line()
         );
@@ -881,6 +910,7 @@ fn interview(
     candidates: &[Candidate],
     add: bool,
 ) -> std::io::Result<Result<()>> {
+    cliclack::set_theme(ConsoleFonts);
     cliclack::intro("pm3 init")?;
     let shown = file
         .strip_prefix(std::env::current_dir().unwrap_or_default())

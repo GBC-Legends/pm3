@@ -272,6 +272,12 @@ export const ROADMAP: RoadmapItem[] = [
 		body: 'An interactive builder for infra.pm3.kdl: it finds what the project can run, asks about restarts, a memory limit and a schedule, checks every answer on the spot, shows the file and the plan, and applies it.',
 		tags: ['deploy', 'cli', '0.6.0']
 	},
+	{
+		status: 'shipped',
+		title: 'A table that reads everywhere',
+		body: 'pm3 list is a bordered table again, with the totals in its last row; describe, the apply plan and metrics use the same frame. Only characters that the console fonts of Windows and PuTTY have, so nothing shows as an empty box over SSH. The restarts column is RST, the small bars are gone, and colour marks high CPU and memory. TERM=dumb and locales without UTF-8 get plain ASCII.',
+		tags: ['cli', '0.6.1']
+	},
 
 	// 0.7.0
 	{
