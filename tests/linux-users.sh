@@ -27,7 +27,7 @@ DAEMON="$WORK/pm3-daemon"
 cd "$WORK"
 mkdir -p "$WORK/root/.pm3" "$WORK/app/.pm3"
 chmod 0700 "$WORK/root/.pm3" "$WORK/app/.pm3"
-printf 'APP_SETTING=per-user-test\n' > "$WORK/app/.pm3/pm3.env"
+printf 'env {\n    APP_SETTING "per-user-test"\n}\n' > "$WORK/app/.pm3/pm3.kdl"
 chown -R "nobody:$(id -gn nobody)" "$WORK/app"
 systemd-run --unit="$ROOT_UNIT" --property=User=root --property=KillMode=mixed \
     --property="WorkingDirectory=$WORK" --setenv="HOME=$WORK/root" --setenv=PM3_RESTORE=1 "$DAEMON"
@@ -44,23 +44,23 @@ ready() {
     exit 1
 }
 ready
-root_port=$(sed -n 's/^port=//p' "$WORK/root/.pm3/config.proc")
-app_port=$(sed -n 's/^port=//p' "$WORK/app/.pm3/config.proc")
+root_port=$(sed -n 's/^port //p' "$WORK/root/.pm3/daemon.kdl")
+app_port=$(sed -n 's/^port //p' "$WORK/app/.pm3/daemon.kdl")
 test "$root_port" != "$app_port"
 # The HTTP API is compiled out by default: nothing is published or listening.
-if grep -q '^api_addr=' "$WORK/root/.pm3/config.proc" "$WORK/app/.pm3/config.proc"; then
+if grep -q '^api ' "$WORK/root/.pm3/daemon.kdl" "$WORK/app/.pm3/daemon.kdl"; then
     echo 'HTTP API address published without the http-api feature' >&2; exit 1
 fi
-if grep -q '^PM3_API_PORT=' "$WORK/root/.pm3/pm3.env" 2>/dev/null; then
-    echo 'PM3_API_PORT written without the http-api feature' >&2; exit 1
+if grep -q '^api-port' "$WORK/root/.pm3/pm3.kdl" 2>/dev/null; then
+    echo 'api-port written without the http-api feature' >&2; exit 1
 fi
-test "$(stat -c %u "$WORK/app/.pm3/config.proc")" = "$(id -u nobody)"
-test "$(stat -c %a "$WORK/root/.pm3/config.proc")" = 600
+test "$(stat -c %u "$WORK/app/.pm3/daemon.kdl")" = "$(id -u nobody)"
+test "$(stat -c %a "$WORK/root/.pm3/daemon.kdl")" = 600
 test "$(stat -c %a "$WORK/app/.pm3")" = 700
 if runuser -u nobody -- env HOME="$WORK/root" "$CLI" ping >/dev/null 2>&1; then echo 'cross-user control allowed' >&2; exit 1; fi
-cp "$WORK/root/.pm3/config.proc" "$WORK/before.proc"
+cp "$WORK/root/.pm3/daemon.kdl" "$WORK/before.kdl"
 if HOME="$WORK/root" "$DAEMON" > "$WORK/duplicate.log" 2>&1; then exit 1; fi
-cmp "$WORK/before.proc" "$WORK/root/.pm3/config.proc"
+cmp "$WORK/before.kdl" "$WORK/root/.pm3/daemon.kdl"
 grep -q 'already owns' "$WORK/duplicate.log"
 root_cli start /bin/sleep 600 --name root-only
 if app_cli list | grep -q root-only; then echo 'users share process lists' >&2; exit 1; fi
@@ -96,9 +96,9 @@ if HOME="$WORK/missing" "$CLI" ping > "$WORK/error" 2>&1; then exit 1; fi
 test ! -e "$WORK/missing"
 if "$CLI" --instance default list >/dev/null 2>&1; then exit 1; fi
 mkdir -p "$WORK/bad/.pm3"
-echo 'PM3_PORT=invalid' > "$WORK/bad/.pm3/pm3.env"
+echo 'port "invalid"' > "$WORK/bad/.pm3/pm3.kdl"
 if HOME="$WORK/bad" "$DAEMON" > "$WORK/bad.log" 2>&1; then exit 1; fi
-grep -q 'invalid PM3_PORT' "$WORK/bad.log"
+grep -q 'pm3.kdl' "$WORK/bad.log"
 systemctl stop "$ROOT_UNIT" "$USER_UNIT"
 ! kill -0 "$app_child" 2>/dev/null
 echo 'Real per-user systemd isolation, restore, environment and cleanup tests passed'

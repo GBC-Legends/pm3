@@ -26,8 +26,10 @@
 		{ feature: 'Project file in the repository', pm3: yes('infra.pm3.kdl, applied with a plan'), pm2: yes('ecosystem.config.js') },
 		{ feature: 'JSON output for scripts', pm3: yes('--json'), pm2: yes('pm2 jlist') },
 		{ feature: 'Memory limit and cron restarts', pm3: yes('Whole process tree'), pm2: yes() },
-		{ feature: 'Watch mode', pm3: soon('Planned for 0.7.0'), pm2: yes() },
-		{ feature: 'Cluster mode and zero-downtime reload', pm3: soon('Planned for 0.7.0'), pm2: yes() },
+		{ feature: 'Watch mode', pm3: no(), pm2: yes() },
+		{ feature: 'Several instances, reloaded one by one', pm3: yes('cluster: a port per instance'), pm2: yes('Node.js cluster: one shared port') },
+		{ feature: 'Scheduled jobs with history', pm3: yes('Retries, timeout, per-run logs'), pm2: text('cron_restart only') },
+		{ feature: 'Health checks', pm3: yes('HTTP, TCP, command, sd_notify'), pm2: text('wait_ready, Node.js only') },
 		{ feature: 'Crash alerts, Prometheus, long metrics history', pm3: soon('Planned for 0.8.0, free'), pm2: text('Paid (PM2 Plus)') }
 	];
 </script>
@@ -76,7 +78,7 @@
 			</table>
 		</div>
 		<p class="mt-6 text-center text-sm text-ink-300">
-			PM3 is not a drop-in replacement for PM2: there is no cluster mode or watch mode, and options differ.
+			PM3 is not a drop-in replacement for PM2: there is no watch mode, a cluster gives each instance its own port instead of sharing one, and options differ.
 			<a href="/docs/getting-started/migrating-from-pm2/" class="underline underline-offset-4 hover:text-ink-100">pm3 import</a>
 			moves your PM2 apps over one at a time. See the
 			<a href="/docs/reference/cli/" class="underline underline-offset-4 hover:text-ink-100">CLI reference</a>, and

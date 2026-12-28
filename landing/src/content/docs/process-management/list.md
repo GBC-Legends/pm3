@@ -1,6 +1,6 @@
 ---
 title: Listing processes
-description: See every process the daemon manages with pm3 list.
+description: See every project, process, cluster and job the daemon manages with pm3 list.
 order: 2
 ---
 
@@ -12,39 +12,103 @@ pm3 list
 
 `pm3 ls` and `pm3 status` are aliases.
 
-The output is a bordered table with one row per process and the totals in its last row:
+The output is a tree. Each [project](/docs/process-management/projects/) has a header line with its name, its file, how many of its processes are up, its jobs and its CPU and memory. Its processes, clusters and jobs are listed below it, and the instances of each cluster below the cluster. Entities started by hand come last, under `no project`, and the totals are in the last row:
 
 ```text
-┌────┬────────┬───────────────┬─────┬──────┬─────────┬────────┬──────┬──────┐
-│ ID │ NAME   │ STATUS        │ RST │  CPU │     MEM │ UPTIME │  PID │ USER │
-├────┼────────┼───────────────┼─────┼──────┼─────────┼────────┼──────┼──────┤
-│  1 │ api    │ ● running     │   0 │ 3.1% │ 84.0 MB │ 2h 4m  │ 4121 │ app  │
-│  2 │ worker │ × errored (1) │  15 │    - │       - │ -      │    - │ app  │
-│  3 │ cron   │ ○ stopped     │   0 │    - │       - │ -      │    - │ -    │
-├────┴────────┴───────────────┴─────┴──────┴─────────┴────────┴──────┴──────┤
-│ 1 running · 1 errored · 1 stopped   CPU 3.1%   MEM 84.0 MB                │
-└───────────────────────────────────────────────────────────────────────────┘
+┌─────┬─────────────┬─────────┬───────────────┬─────┬───────┬──────────┬──────────────┬───────────┬───────┐
+│ ID  │ NAME        │ TYPE    │ STATUS        │ RST │   CPU │      MEM │ UPTIME       │ PORT      │   PID │
+├─────┴─────────────┴─────────┴───────────────┴─────┴───────┴──────────┴──────────────┴───────────┴───────┤
+│ shop  /srv/shop/infra.pm3.kdl                                  5/5 up · 1 job   CPU 18.0%  MEM 398.7 MB │
+├─────┬─────────────┬─────────┬───────────────┬─────┬───────┬──────────┬──────────────┬───────────┬───────┤
+│ 1   │ ├─ api      │ process │ ● running     │   0 │  3.1% │  88.2 MB │ 2d 4h        │           │ 31204 │
+│ 2   │ ├─ web      │ cluster │ ● 4/4 healthy │   2 │ 14.9% │ 310.5 MB │ 2d 4h        │ 3000-3003 │       │
+│ 2:0 │ │  ├─ web:0 │         │ ● healthy     │   0 │  3.8% │  77.9 MB │ 2d 4h        │ 3000      │ 31210 │
+│ 2:1 │ │  ├─ web:1 │         │ ● healthy     │   2 │  3.6% │  76.1 MB │ 41m 12s      │ 3001      │ 31877 │
+│ 2:2 │ │  ├─ web:2 │         │ ● healthy     │   0 │  3.9% │  78.4 MB │ 2d 4h        │ 3002      │ 31214 │
+│ 2:3 │ │  └─ web:3 │         │ ● healthy     │   0 │  3.6% │  78.1 MB │ 2d 4h        │ 3003      │ 31216 │
+│ 3   │ └─ backup   │ job     │ √ ok 03:00    │     │     - │        - │ next 20h 44m │           │     - │
+├─────┴─────────────┴─────────┴───────────────┴─────┴───────┴──────────┴──────────────┴───────────┴───────┤
+│ no project                                                                                              │
+├─────┬─────────────┬─────────┬───────────────┬─────┬───────┬──────────┬──────────────┬───────────┬───────┤
+│ 10  │ └─ scratch  │ process │ × exited (1)  │   3 │     - │        - │ -            │           │     - │
+├─────┴─────────────┴─────────┴───────────────┴─────┴───────┴──────────┴──────────────┴───────────┴───────┤
+│ 1 project · 5 running · 1 failed · 1 job                                        CPU 18.0%  MEM 398.7 MB │
+└─────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
 | Column | Meaning |
 | --- | --- |
-| `ID` | Numeric ID. Use it, or the name, in other commands. It stays the same across `pm3 save`, `pm3 revive` and daemon restarts. |
-| `NAME` | The process name. |
-| `STATUS` | The state, with the last exit code in parentheses where there is one. See [Statuses](#statuses). |
-| `RST` | How many times PM3 restarted the process after it exited on its own. Yellow when it is above zero. |
-| `CPU` | Current CPU usage of the whole [process tree](#cpu-and-memory). Yellow from 50 %, red from 85 %. |
+| `ID` | Numeric ID. Use it, or the name, in other commands. It stays the same across `pm3 save`, `pm3 revive` and daemon restarts. A cluster has one ID; its instances are `ID:0`, `ID:1` and so on. |
+| `NAME` | The name, in the tree of its project. Instances are named `web:0`, `web:1`. |
+| `TYPE` | `process`, `cluster` or `job`. |
+| `STATUS` | The state. See [Statuses](#statuses). |
+| `RST` | How many times PM3 restarted the process after it exited on its own; for a cluster, the sum of its instances. Yellow when it is above zero. |
+| `CPU` | Current CPU usage of the whole [process tree](#cpu-and-memory); for a cluster, of all its instances. Yellow from 50 %, red from 85 %. |
 | `MEM` | Current memory usage of the whole process tree. Yellow from 512 MB, red from 2 GB. |
-| `UPTIME` | How long it has been running. |
+| `UPTIME` | How long it has been running. For a job, how long the current run has been going, or the time to the next run: `next 20h 44m`. |
+| `PORT` | The port of a process or an instance; the range of a cluster. |
 | `PID` | Operating system process ID while running, otherwise `-`. |
-| `USER` | The account the process runs as. |
 
-The last row counts processes per status and adds up the CPU and memory of the running ones. Without a terminal, or with `NO_COLOR` set, the table is the same, without colours.
+The last row counts processes and instances per state, then jobs, and adds up the CPU and memory of everything running. Without a terminal, or with `NO_COLOR` set, the table is the same, without colours.
 
-When the table is wider than the terminal, `PID` and `USER` are left out first; if it is still too wide, long names are cut with `…`. The frame always stays closed.
+When the table is wider than the terminal, `TYPE`, `RST`, `PORT` and `PID` are left out, and the type and port go after the name: `web  cluster ×4`, `web:0  :3000`, `backup  job`. The file of each project is dropped from its header. If it is still too wide, long names are cut with `…`. The frame always stays closed.
 
 The frame uses box drawing characters that the console fonts of Windows and PuTTY have, so the table reads the same in a Linux terminal and over SSH from Windows. With `TERM=dumb`, a locale without UTF-8 (such as `LANG=C`), or `PM3_GLYPHS=ascii`, pm3 prints a plain ASCII table instead (`+----+`, `|`). `PM3_GLYPHS=unicode` forces box drawing.
 
-For scripts, `pm3 list --json` prints an array with one object per process (`id`, `name`, `status`, `pid`, `uptime_secs`, `cpu_percent`, `mem_bytes`, `user`, `exit_code`, `restarts`, `last_exit`).
+## Choosing what to show
+
+```sh
+pm3 ls @shop           # one project
+pm3 ls shop/api web    # some entities, by name or ID
+pm3 ls --compact       # clusters without their instances
+pm3 ls --projects      # one line per project
+pm3 ls --flat          # no tree: one line per process or instance
+```
+
+- `--compact` shows each cluster on one line. An instance that is not running as it should, because it stopped, crashed, or is unhealthy or still starting, is still shown below it.
+- `--projects` shows one line per project: its name, file, how many processes are up, its jobs, CPU and memory.
+- `--flat` shows the table of pm3 0.6, one line per process or instance, with the user each runs as:
+
+```text
+┌─────┬────────┬───────────────┬─────┬──────┬─────────┬─────────┬──────┬──────┐
+│  ID │ NAME   │ STATUS        │ RST │  CPU │     MEM │ UPTIME  │  PID │ USER │
+├─────┼────────┼───────────────┼─────┼──────┼─────────┼─────────┼──────┼──────┤
+│   1 │ api    │ ● running     │   0 │ 3.1% │ 84.0 MB │ 2h 4m   │ 4121 │ app  │
+│ 2:0 │ web:0  │ ● running     │   0 │ 3.8% │ 77.9 MB │ 2h 4m   │ 4130 │ app  │
+│ 2:1 │ web:1  │ ● running     │   1 │ 3.6% │ 76.1 MB │ 41m 12s │ 4877 │ app  │
+│   3 │ worker │ × errored (1) │  15 │    - │       - │ -       │    - │ app  │
+│   4 │ cron   │ ○ stopped     │   0 │    - │       - │ -       │    - │ -    │
+├─────┴────────┴───────────────┴─────┴──────┴─────────┴─────────┴──────┴──────┤
+│ 3 running · 1 errored · 1 stopped   CPU 10.5%   MEM 238.0 MB                │
+└─────────────────────────────────────────────────────────────────────────────┘
+```
+
+When a cluster runs more or fewer instances than its project file says, after a [`pm3 scale`](/docs/process-management/clusters/#scale), its status is marked with `*`, and a note under the table says what the next `pm3 up` will do.
+
+## JSON output
+
+For scripts, `pm3 ls --json` prints an object:
+
+```json
+{
+  "projects": [
+    {
+      "name": "shop", "file": "/srv/shop/infra.pm3.kdl",
+      "up": 5, "total": 5, "jobs": 1, "cpu_percent": 18.0, "mem_bytes": 418067251,
+      "entities": [ ... ]
+    }
+  ],
+  "entities": [ ... ]
+}
+```
+
+`projects[].entities` are the entities of each project, and the top-level `entities` those without a project. A process or a job has `id`, `name`, `kind`, `project`, `status`, `health`, `port`, `active`, `pid`, `uptime_secs`, `cpu_percent`, `mem_bytes`, `user`, `exit_code`, `restarts` and `last_exit`. A job also has `last_run` (`result`: `ok`, `failed` or `running`, and `started_at`) and `next_run`, in Unix seconds. A cluster has `id`, `name`, `kind`, `status`, `base_port`, `declared_instances` (what its file says, when that differs), its total `cpu_percent` and `mem_bytes`, and `instances`, one object per instance as for a process, with its `instance` number.
+
+`pm3 ls --flat --json` prints an array with one object per process or instance, as 0.6 did, with `kind`, `project`, `instance`, `port`, `health` and `active` added:
+
+```sh
+pm3 ls --flat --json | jq -r '.[] | select(.status != "running") | .name'
+```
 
 ## CPU and memory
 
@@ -67,7 +131,13 @@ Memory is the sum of the resident memory (RSS) of each process. Workers forked f
 - **○ stopped** — you stopped it with `pm3 stop` (or it was saved as stopped), or it exited with one of its [`--stop-exit-codes`](/docs/process-management/start/#automatic-restarts), shown in parentheses.
 - **◊ restarting** — the process exited on its own and PM3 is about to start it again. The code of the last exit is shown in parentheses, for example `◊ restarting (1)`. Restarts wait 100 ms, doubling on each quick exit up to 15 s, and never less than `--restart-delay`.
 - **× errored** — the process exited quickly (within a second of starting) 15 times in a row, or the number set with `--max-restarts`, so PM3 stopped trying. Fix the cause — `pm3 logs NAME --err` shows why it exited — then run `pm3 restart NAME`. `pm3 reset NAME` sets the counters back to zero.
-- **○ exited** — the process ended by itself and automatic restarts are turned off for it (`pm3 start --no-autorestart`). The exit code is shown in parentheses.
+- **○ exited** — the process ended by itself and automatic restarts are turned off for it (`pm3 start --no-autorestart`, or `restart "never"`). The exit code is shown in parentheses; a code other than 0 is shown as `× exited (1)` and counts as failed.
+
+With a [health check](/docs/process-management/health/#states), a running process shows its health instead: **● healthy**, **× unhealthy** or **◊ starting**.
+
+A cluster shows how many of its instances are healthy, or running when it has no health check: **● 4/4 healthy**; **◊ 3/4 running** when only some are; **× 0/4 running** when none is and one failed.
+
+A [job](/docs/process-management/jobs/) shows its last run: **√ ok 03:00** or **× failed 03:00**, with the local time it started; **◊ running** while a run is going on; **○ never** before its first run.
 
 ## Details of one process
 

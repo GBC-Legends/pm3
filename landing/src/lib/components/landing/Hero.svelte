@@ -28,7 +28,7 @@
 					rel="noopener"
 					class="mb-7 inline-flex items-center gap-2 rounded-full border border-ink-500 bg-ink-800/80 py-1 pr-3 pl-1 text-xs text-ink-100 transition-colors hover:border-brand-400/60"
 				>
-					<span class="rounded-full bg-brand-500/20 px-2 py-0.5 font-mono text-[11px] text-brand-200">v0.6.1</span>
+					<span class="rounded-full bg-brand-500/20 px-2 py-0.5 font-mono text-[11px] text-brand-200">v0.7.0</span>
 					Open source · written in Rust
 					<ArrowRight size={13} class="text-ink-300" />
 				</a>
@@ -41,7 +41,8 @@
 				</p>
 
 				<p class="mt-6 max-w-xl text-lg leading-relaxed text-ink-100">
-					PM3 starts your apps, captures their logs and brings them back after a reboot. Each Unix user gets one small
+					PM3 starts your apps, scheduled jobs and clusters from one short project file, captures their logs and brings them
+					back after a reboot. Each Unix user gets one small
 					daemon under systemd, driven from the CLI verbs you already know from PM2.
 				</p>
 

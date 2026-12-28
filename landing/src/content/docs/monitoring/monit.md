@@ -12,10 +12,16 @@ pm3 monit
 
 `pm3 monit` (or `pm3 monitor`) opens a full-screen dashboard in your terminal. It shows:
 
-- **Processes** — every process with its status, CPU and memory; the selected one drives the other panels.
+- **Processes** — every process, cluster and job with its status, CPU and memory, as the same tree as [`pm3 ls`](/docs/process-management/list/): each project under its name, with its entities below it, and those without a project last. The selected one drives the other panels.
 - **CPU** and **Memory** — charts of the last 30 seconds for the selected process, with the current value in the title. They count the whole [process tree](/docs/process-management/list/#cpu-and-memory): the program and every process it started.
 - **Details** — status, PID, uptime, restarts, CPU, memory, user and last exit code.
 - **Logs** — the last 200 lines and then new output as it arrives. Long lines wrap; timestamps are dimmed, level words such as `ERROR` and `WARN` are coloured, and lines from stderr are marked with a red bar on the left.
+
+## Projects and clusters
+
+A cluster is shown folded, as one line with its number of instances: `web ×4 +`. Press `Enter` or `→` to show its instances below it, and `←` or `Enter` again to hide them. An instance that is not running as it should, because it stopped, crashed, or is unhealthy or still starting, is shown even when its cluster is folded.
+
+With a cluster selected, the charts and the log panel show all its instances, and `s`, `r` and `d` act on the whole cluster. Select an instance to see only that one; `s` and `r` then act on it. Hiding the instances while one is selected moves the selection to its cluster.
 
 ## Keys
 
@@ -24,6 +30,7 @@ pm3 monit
 | `?` | Show the keys; any key closes the help |
 | `↑` / `k` | Select the previous process |
 | `↓` / `j` | Select the next process |
+| `Enter` / `→` / `←` | Show or hide the instances of a cluster |
 | `o` | Sort the process list: by id, CPU, memory or name |
 | `s` | Stop the selected process |
 | `r` | Restart the selected process |

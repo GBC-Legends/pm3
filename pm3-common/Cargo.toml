@@ -11,9 +11,7 @@ chacha20poly1305.workspace = true
 # Saved process definitions (configs/NAME.kdl).
 kdl = { version = "6.7.1", default-features = false, features = ["span"] }
 rand_core.workspace = true
+# `health ... { body-regex "..." }`.
+regex-lite = "0.1"
 serde.workspace = true
 serde_json.workspace = true
-
-[target.'cfg(unix)'.dependencies]
-# localtime_r: cron schedules and log timestamps follow the server's time zone.
-libc = "0.2"

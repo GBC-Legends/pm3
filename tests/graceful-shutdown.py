@@ -54,7 +54,7 @@ class Shutdown(unittest.TestCase):
         self.addCleanup(self.cleanup)
         self.writer = self.home/'writer.py'
         self.writer.write_text(WRITER)
-        self.wait_for(lambda: (self.home/'.pm3/config.proc').exists())
+        self.wait_for(lambda: (self.home/'.pm3/daemon.kdl').exists())
         self.cli('ping')
 
     def cleanup(self):

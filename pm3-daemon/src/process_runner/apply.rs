@@ -1,22 +1,27 @@
-//! `pm3 apply`: makes the processes of one infra file match it.
+//! `pm3 up` (and `pm3 apply`): makes the entities of one project file
+//! match it.
 //!
 //! The CLI sends the whole file, checked and with absolute paths. Here it is
 //! compared with what pm3 has, then either only reported (`--dry-run`) or
 //! carried out in this order:
 //!
-//! 1. every new definition and `.env` is written next to its final place and
-//!    synced; if one cannot be written, nothing has changed;
+//! 1. every new definition, `.env` and the project manifest is written next
+//!    to its final place and synced; if one cannot be written, nothing has
+//!    changed;
 //! 2. they are renamed into place, so a reboot from here on brings back the
 //!    new set;
 //! 3. the applications are started, restarted or stopped, off the dispatch
-//!    loop.
+//!    loop, in layers by `depends-on`: an entity starts once what it depends
+//!    on is ready (healthy, or up for its min-uptime). Instances of a
+//!    cluster are restarted one at a time.
 //!
-//! A process belongs to the file it was applied from (`infra-file` in its
-//! definition). Those of other files, and those started by hand, are never
-//! changed or deleted; if the file wants one of their names, nothing is
-//! applied unless `adopt` is set.
+//! An entity belongs to its project (`project` in its definition). Those of
+//! other projects, and those started by hand, are never changed or deleted;
+//! if the file wants one of their names, nothing is applied unless `adopt`
+//! is set.
 
-use super::runner::{ProcessRunner, batch, forget};
+use super::projects::{layers, stage_manifest};
+use super::runner::{ProcessRunner, forget, outcome};
 use super::{env_file, idx};
 use crate::metrics::metrics_service::MetricsService;
 use crate::models::pm3_config::PmProcessConfig;
@@ -24,38 +29,60 @@ use crate::process_runner::pm3_process::{PmProcess, RestartReason};
 use crate::utils::pm3_safe_cfg_handler::{
     Staged, configs_dir, recover_interrupted_save, remove_config, stage_config, sync_dir,
 };
-use pm3_common::kdl_config::settings_of;
+use pm3_common::config::Kind;
+use pm3_common::daemon_files::ProjectManifest;
+use pm3_common::format::lines as settings_of;
 use pm3_common::protocol::{
     ApplyReply, ApplyRequest, BatchReply, EnvChange, ErrorReport, PlanChange, PlanEntry,
-    SettingChange,
+    SettingChange, TargetOutcome,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 /// What to do with the application once the files are in place.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Step {
     Create,
     /// Stop it, allowing the time its previous definition allowed, then
-    /// start the current definition.
+    /// start the current definition; instance by instance for a cluster.
     Restart(Duration),
     Stop(Duration),
     Start,
     Remove,
-    /// Only pm3's own records change.
+    /// Another kind (process, job, cluster): the old copies go, new ones start.
+    Replace(Duration),
+    /// Only pm3's own records change, and maybe the number of instances.
     Record,
 }
 
-/// A process of the file, next to the one pm3 has under that name.
+/// An entity of the file, next to what pm3 has under that name.
 struct Wanted {
     config: PmProcessConfig,
     env: BTreeMap<String, String>,
-    existing: Option<Arc<PmProcess>>,
+    /// Its copies, by instance.
+    existing: Vec<Arc<PmProcess>>,
     entry: PlanEntry,
     step: Option<Step>,
+}
+
+/// One entity's share of the work after the files are written.
+struct Action {
+    name: String,
+    id: u64,
+    kind: Kind,
+    depends_on: Vec<String>,
+    step: Step,
+    /// Copies that stay and are restarted, stopped or started.
+    kept: Vec<Arc<PmProcess>>,
+    /// New copies, started after `kept`.
+    added: Vec<Arc<PmProcess>>,
+    /// Copies that go.
+    removed: Vec<Arc<PmProcess>>,
+    /// Something else waits for it to be ready.
+    awaited: bool,
 }
 
 fn setting_changes(current: &PmProcessConfig, wanted: &PmProcessConfig) -> Vec<SettingChange> {
@@ -88,20 +115,26 @@ fn env_change(current: &BTreeMap<String, String>, wanted: &BTreeMap<String, Stri
     change
 }
 
-fn owner(infra_file: Option<&Path>) -> String {
-    match infra_file {
-        None => "it was started by hand".into(),
-        Some(file) if file.exists() => format!("it belongs to {}", file.display()),
-        Some(file) => format!("it belongs to {} (no longer there)", file.display()),
+fn owner(project: Option<&str>, infra_file: Option<&Path>) -> String {
+    match (project, infra_file) {
+        (_, None) => "it was started by hand".into(),
+        (Some(p), Some(file)) if file.exists() => {
+            format!("it belongs to project {p} ({})", file.display())
+        }
+        (None, Some(file)) if file.exists() => format!("it belongs to {}", file.display()),
+        (_, Some(file)) => format!("it belongs to {} (no longer there)", file.display()),
     }
 }
 
 /// Requests come from this account's CLI, but the files written from them
 /// decide what runs at boot: check them like files.
 fn check(req: &ApplyRequest) -> Result<(), ErrorReport> {
-    let mut report = ErrorReport::new("the infra file is not valid; nothing was changed");
+    let mut report = ErrorReport::new("the project file is not valid; nothing was changed");
     if !req.infra_file.is_absolute() {
-        report = report.detail("infra file", "its path must be absolute");
+        report = report.detail("project file", "its path must be absolute");
+    }
+    if let Err(e) = pm3_common::config::validate_proc_name(&req.project) {
+        report = report.detail("project", e);
     }
     let mut names = HashSet::new();
     for cfg in &req.processes {
@@ -112,14 +145,194 @@ fn check(req: &ApplyRequest) -> Result<(), ErrorReport> {
             report = report.detail(&cfg.proc_name, "is defined twice");
         }
     }
+    let deps: HashMap<&str, &[String]> = req
+        .processes
+        .iter()
+        .map(|c| (c.proc_name.as_str(), c.depends_on.as_slice()))
+        .collect();
+    if let Some(cycle) = pm3_common::infra::find_cycle(&deps) {
+        report = report.detail("depends-on", format!("a cycle: {}", cycle.join(" -> ")));
+    }
     if req.processes.is_empty() {
-        report = report.detail("infra file", "it has no processes");
+        report = report.detail("project file", "it has nothing to run");
     }
     if report.details.is_empty() {
         Ok(())
     } else {
         Err(report)
     }
+}
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 { "" } else { "s" }
+}
+
+/// Carries out one entity's action. Errors say what went wrong.
+async fn act(
+    a: &Action,
+    subs: &tokio::sync::mpsc::Sender<
+        crate::logging::logging_subscription::LoggingSubscriptionAction,
+    >,
+) -> anyhow::Result<String> {
+    for p in &a.removed {
+        p.set_desired_active(false).await;
+        p.terminate(None).await?;
+        forget(subs, p.idx).await;
+    }
+    let active = match a.kept.first().or(a.added.first()) {
+        Some(p) => p.config().await.active,
+        None => false,
+    };
+    let rolling = a.kept.len() > 1 || (a.kept.len() == 1 && !a.added.is_empty());
+    let mut note = match a.step {
+        Step::Create if !active => "created; not started (active #false)".to_string(),
+        Step::Create => "created and started".to_string(),
+        Step::Restart(grace) => {
+            for p in &a.kept {
+                p.cycle(Some(grace), RestartReason::Apply).await?;
+                if rolling {
+                    p.wait_ready().await?;
+                }
+            }
+            if rolling {
+                format!(
+                    "restarted {} instance{} one by one",
+                    a.kept.len(),
+                    plural(a.kept.len())
+                )
+            } else {
+                "restarted".to_string()
+            }
+        }
+        Step::Start => {
+            for p in &a.kept {
+                if p.stalled().await.is_some() {
+                    p.cycle(None, RestartReason::Apply).await?;
+                }
+            }
+            "was not running; started".to_string()
+        }
+        Step::Stop(grace) => {
+            for p in &a.kept {
+                p.terminate(Some(grace)).await?;
+            }
+            "stopped (active #false)".to_string()
+        }
+        Step::Remove => {
+            for p in &a.kept {
+                p.set_desired_active(false).await;
+                p.terminate(None).await?;
+                forget(subs, p.idx).await;
+            }
+            env_file::remove(&a.name);
+            "deleted".to_string()
+        }
+        Step::Replace(_) => format!("now a {}", a.kind),
+        Step::Record => "updated; not restarted".to_string(),
+    };
+    if !matches!(a.step, Step::Stop(_) | Step::Remove) && active && a.kind != Kind::Job {
+        for p in &a.added {
+            p.awake().await?;
+            if rolling {
+                p.wait_ready().await?;
+            }
+        }
+    }
+    if a.step != Step::Create && a.step != Step::Remove {
+        if !a.added.is_empty() {
+            note.push_str(&format!(
+                "; {} instance{} added",
+                a.added.len(),
+                plural(a.added.len())
+            ));
+        }
+        if !a.removed.is_empty() && !matches!(a.step, Step::Replace(_)) {
+            note.push_str(&format!(
+                "; {} instance{} removed",
+                a.removed.len(),
+                plural(a.removed.len())
+            ));
+        }
+    }
+    if a.awaited && active && !matches!(a.step, Step::Stop(_) | Step::Remove) {
+        for p in a.kept.iter().chain(&a.added) {
+            p.wait_ready().await?;
+        }
+        note.push_str("; ready");
+    }
+    Ok(note)
+}
+
+/// Runs the actions layer by layer; one that fails holds back what
+/// depends on it.
+async fn carry_out(
+    actions: Vec<Action>,
+    subs: tokio::sync::mpsc::Sender<
+        crate::logging::logging_subscription::LoggingSubscriptionAction,
+    >,
+) -> Vec<TargetOutcome> {
+    let deps: Vec<(String, Vec<String>)> = actions
+        .iter()
+        .map(|a| (a.name.clone(), a.depends_on.clone()))
+        .collect();
+    let mut by_name: HashMap<String, Action> =
+        actions.into_iter().map(|a| (a.name.clone(), a)).collect();
+    let order: Vec<String> = deps.iter().map(|(n, _)| n.clone()).collect();
+    let mut failed: HashSet<String> = HashSet::new();
+    let mut results: HashMap<String, TargetOutcome> = HashMap::new();
+    for layer in layers(&deps) {
+        let mut set = tokio::task::JoinSet::new();
+        for name in layer {
+            let Some(a) = by_name.remove(&name) else {
+                continue;
+            };
+            let first = a
+                .kept
+                .first()
+                .or(a.added.first())
+                .or(a.removed.first())
+                .cloned();
+            let mut o = outcome(&a.name, first.as_deref());
+            o.name = Some(a.name.clone());
+            o.id = Some(a.id);
+            if let Some(dep) = a.depends_on.iter().find(|d| failed.contains(*d)) {
+                o.error = Some(
+                    ErrorReport::new(format!("{} was not started", a.name))
+                        .detail("because", format!("{dep}, which it depends on, failed")),
+                );
+                failed.insert(a.name.clone());
+                results.insert(a.name.clone(), o);
+                continue;
+            }
+            let subs = subs.clone();
+            set.spawn(async move {
+                let started = Instant::now();
+                let r = act(&a, &subs).await;
+                o.ms = started.elapsed().as_millis() as u64;
+                match r {
+                    Ok(note) => o.note = Some(note),
+                    Err(e) => {
+                        o.error = Some(ErrorReport::new(format!("{e:#}")).hint(format!(
+                            "see what it printed: pm3 logs {} --nostream",
+                            a.name
+                        )))
+                    }
+                }
+                o
+            });
+        }
+        while let Some(Ok(o)) = set.join_next().await {
+            let name = o.target.clone();
+            if o.error.is_some() {
+                failed.insert(name.clone());
+            }
+            results.insert(name, o);
+        }
+    }
+    order
+        .into_iter()
+        .filter_map(|n| results.remove(&n))
+        .collect()
 }
 
 impl ProcessRunner {
@@ -135,49 +348,12 @@ impl ProcessRunner {
                     applied: None,
                 }));
             }
-            Ok((plan, Some(steps))) => {
+            Ok((plan, Some(actions))) => {
                 let subs = self.subs_sender.clone();
-                let by_id: HashMap<u64, Step> = steps.iter().map(|(p, s)| (p.idx, *s)).collect();
-                let procs = steps.into_iter().map(|(p, _)| p).collect();
-                let results = batch(procs, move |p| {
-                    let step = by_id[&p.idx];
-                    let subs = subs.clone();
-                    async move {
-                        let note = match step {
-                            Step::Create if !p.config().await.active => {
-                                "created; not started (active #false)"
-                            }
-                            Step::Create => {
-                                p.awake().await?;
-                                "created and started"
-                            }
-                            Step::Restart(grace) => {
-                                p.cycle(Some(grace), RestartReason::Apply).await?;
-                                "restarted"
-                            }
-                            Step::Start => {
-                                p.cycle(None, RestartReason::Apply).await?;
-                                "was not running; started"
-                            }
-                            Step::Stop(grace) => {
-                                p.terminate(Some(grace)).await?;
-                                "stopped (active #false)"
-                            }
-                            Step::Remove => {
-                                p.terminate(None).await?;
-                                forget(&subs, p.idx).await;
-                                env_file::remove(&p.proc_name);
-                                "deleted"
-                            }
-                            Step::Record => "updated; not restarted",
-                        };
-                        Ok(Some(note.to_string()))
-                    }
-                });
                 tokio::spawn(async move {
                     let applied = BatchReply {
                         action: "applied".into(),
-                        results: results.await,
+                        results: carry_out(actions, subs).await,
                     };
                     let _ = reply.send(json(&ApplyReply {
                         plan,
@@ -191,38 +367,50 @@ impl ProcessRunner {
         }
     }
 
+    /// Whether an entity of `current` belongs to the project of `req`.
+    fn mine(current: &PmProcessConfig, req: &ApplyRequest) -> bool {
+        if current.infra_file.as_ref() == Some(&req.infra_file) {
+            return true;
+        }
+        // The same project from a file that moved.
+        current.project.as_deref() == Some(req.project.as_str())
+            && current.infra_file.as_ref().is_some_and(|f| !f.exists())
+    }
+
     /// Compares, writes the files and updates the process list. Returns the
-    /// plan and, unless it is a dry run, what is left to do per process.
-    #[allow(clippy::type_complexity)]
+    /// plan and, unless it is a dry run, what is left to do per entity.
     async fn plan_and_commit(
         &mut self,
         req: ApplyRequest,
-    ) -> anyhow::Result<(Vec<PlanEntry>, Option<Vec<(Arc<PmProcess>, Step)>>)> {
+    ) -> anyhow::Result<(Vec<PlanEntry>, Option<Vec<Action>>)> {
         check(&req)?;
+        let entities = Self::entities(&self.processes);
         let mut wanted = Vec::with_capacity(req.processes.len());
         let mut taken = Vec::new();
-        for mut config in req.processes {
+        for mut config in req.processes.clone() {
             let from_file = std::mem::take(&mut config.env);
             config.id = None;
+            config.instance = None;
             config.infra_file = Some(req.infra_file.clone());
-            let existing = self
-                .processes
+            config.project = Some(req.project.clone());
+            let existing: Vec<Arc<PmProcess>> = entities
                 .iter()
-                .find(|p| *p.proc_name == *config.proc_name)
-                .cloned();
-            if let Some(p) = &existing {
+                .find(|(_, copies)| *copies[0].proc_name == *config.proc_name)
+                .map(|(_, copies)| copies.clone())
+                .unwrap_or_default();
+            if let Some(p) = existing.first() {
                 let current = p.config().await;
-                if current.infra_file != config.infra_file && !req.adopt {
+                if !Self::mine(&current, &req) && !req.adopt {
                     taken.push((
-                        format!("{} ({})", p.proc_name, p.idx),
-                        owner(current.infra_file.as_deref()),
+                        format!("{} ({})", p.proc_name, p.id),
+                        owner(current.project.as_deref(), current.infra_file.as_deref()),
                     ));
                     continue;
                 }
             }
             wanted.push(self.compare(config, from_file, existing, req.restart).await);
         }
-        // Two processes writing the same log files would mix them up.
+        // Two entities writing the same log files would mix them up.
         for w in &wanted {
             let Some(dir) = &w.config.log_dir else {
                 continue;
@@ -239,10 +427,10 @@ impl ProcessRunner {
                     )
                     .detail(&w.config.proc_name, format!("log-dir {}", dir.display()))
                     .detail(
-                        format!("{} ({})", p.proc_name, p.idx),
+                        format!("{} ({})", p.proc_name, p.id),
                         "already writes its logs there",
                     )
-                    .hint("give each process its own log-dir")
+                    .hint("give each one its own log-dir")
                     .into());
                 }
             }
@@ -251,28 +439,31 @@ impl ProcessRunner {
             let mut report = ErrorReport::new(format!(
                 "{} already taken; nothing was changed",
                 if taken.len() == 1 {
-                    "a process name is".to_string()
+                    "a name is".to_string()
                 } else {
-                    format!("{} process names are", taken.len())
+                    format!("{} names are", taken.len())
                 }
             ));
             report.details = taken;
             return Err(report
-                .hint("if they are the same processes, let this file take them over: pm3 apply --adopt (add --dry-run to see what would change)")
-                .hint("if not, use other names in the infra file, or remove the old ones: pm3 delete NAME")
+                .hint("if they are the same processes, let this project take them over: pm3 up --adopt (add --dry-run to see what would change)")
+                .hint("if not, use other names in the project file, or remove the old ones: pm3 delete NAME")
                 .into());
         }
 
         let mut plan: Vec<PlanEntry> = wanted.iter().map(|w| w.entry.clone()).collect();
-        let mut gone = Vec::new();
-        for p in &self.processes {
-            let mine = p.config().await.infra_file.as_ref() == Some(&req.infra_file);
-            if !mine || wanted.iter().any(|w| w.entry.name == *p.proc_name) {
+        let mut gone: Vec<Vec<Arc<PmProcess>>> = Vec::new();
+        for (id, copies) in &entities {
+            let current = copies[0].config().await;
+            if !Self::mine(&current, &req)
+                || wanted.iter().any(|w| w.entry.name == *copies[0].proc_name)
+            {
                 continue;
             }
             plan.push(PlanEntry {
-                name: p.proc_name.to_string(),
-                id: Some(p.idx),
+                name: copies[0].proc_name.to_string(),
+                id: Some(*id),
+                kind: current.kind,
                 change: if req.prune {
                     PlanChange::Remove
                 } else {
@@ -286,7 +477,7 @@ impl ProcessRunner {
                 note: None,
             });
             if req.prune {
-                gone.push(Arc::clone(p));
+                gone.push(copies.clone());
             }
         }
         if req.dry_run {
@@ -295,75 +486,138 @@ impl ProcessRunner {
 
         // 1. Everything on disk, not in place yet.
         let dir = configs_dir();
-        let staged = stage_all(&mut wanted, &dir).map_err(|e| {
-            ErrorReport::new("cannot write the new definitions; nothing was changed")
-                .detail("cause", format!("{e:#}"))
-                .hint("check that ~/.pm3 is writable by this user and the disk is not full")
-        })?;
+        let manifest = ProjectManifest {
+            name: req.project.clone(),
+            file: req.infra_file.clone(),
+            entities: wanted.iter().map(|w| w.config.proc_name.clone()).collect(),
+            instances: wanted
+                .iter()
+                .filter(|w| w.config.kind == Kind::Cluster)
+                .map(|w| (w.config.proc_name.clone(), w.config.instances))
+                .collect(),
+        };
+        let staged = stage_all(&mut wanted, &dir)
+            .and_then(|mut s| {
+                s.push(stage_manifest(&manifest)?);
+                Ok(s)
+            })
+            .map_err(|e| {
+                ErrorReport::new("cannot write the new definitions; nothing was changed")
+                    .detail("cause", format!("{e:#}"))
+                    .hint("check that ~/.pm3 is writable by this user and the disk is not full")
+            })?;
         // 2. In place: from here on a reboot starts the new set.
         for file in staged {
             let path = file.path().display().to_string();
             file.commit().map_err(|e| {
-                ErrorReport::new("could not put every new definition in place; no process was restarted")
+                ErrorReport::new("could not put every new definition in place; nothing was restarted")
                     .detail("file", path)
                     .detail("cause", e)
-                    .hint("each file is still either the old or the new one; fix the cause and run pm3 apply again")
+                    .hint("each file is still either the old or the new one; fix the cause and run pm3 up again")
             })?;
         }
-        for p in &gone {
-            remove_config(&p.proc_name, &dir);
+        for copies in &gone {
+            remove_config(&copies[0].proc_name, &dir);
         }
         sync_dir(&dir);
 
         // 3. The process list; the applications follow in the background.
-        let mut steps = Vec::new();
+        let awaited: HashSet<String> = wanted
+            .iter()
+            .flat_map(|w| w.config.depends_on.iter().cloned())
+            .collect();
+        let mut actions = Vec::new();
         for w in wanted {
-            let process = match w.existing {
-                Some(p) => {
-                    if w.step.is_some() {
-                        p.set_config(w.config).await;
-                    }
-                    p
-                }
-                None => {
-                    let p = Arc::new(PmProcess::new(
-                        w.config.clone(),
-                        w.config.id.unwrap_or_else(idx::alloc_id),
-                    ));
-                    if let Err(e) =
-                        MetricsService::sync_new_process((p.idx, p.proc_name.to_string())).await
-                    {
-                        eprintln!("[pm3] metrics registration failed: {e}");
-                    }
-                    self.processes.push(Arc::clone(&p));
-                    p
-                }
+            let id = w.config.id.unwrap_or_else(idx::alloc_id);
+            let want = if w.config.kind == Kind::Cluster {
+                w.config.instances.max(1)
+            } else {
+                1
             };
-            if let Some(step) = w.step {
-                steps.push((process, step));
+            let replace = matches!(w.step, Some(Step::Replace(_)));
+            let mut kept = Vec::new();
+            let mut removed = Vec::new();
+            for p in w.existing {
+                if replace || p.instance.unwrap_or(0) >= want {
+                    removed.push(p);
+                } else {
+                    if w.step.is_some() {
+                        p.set_config(w.config.clone()).await;
+                    }
+                    kept.push(p);
+                }
             }
+            let mut added = Vec::new();
+            let copies = PmProcess::copies(w.config.clone(), id);
+            for p in copies {
+                if kept.iter().any(|k| k.instance == p.instance) {
+                    continue;
+                }
+                let p = Arc::new(p);
+                if !replace {
+                    // A removed copy gives its place back first.
+                }
+                added.push(p);
+            }
+            self.processes
+                .retain(|p| !removed.iter().any(|r| r.idx == p.idx));
+            for p in &added {
+                if let Err(e) = MetricsService::sync_new_process((p.idx, p.state_name())).await {
+                    eprintln!("[pm3] metrics registration failed: {e}");
+                }
+                self.processes.push(Arc::clone(p));
+            }
+            let step = match w.step {
+                Some(step) => step,
+                None if added.is_empty() && removed.is_empty() => continue,
+                None => Step::Record,
+            };
+            actions.push(Action {
+                name: w.config.proc_name.clone(),
+                id,
+                kind: w.config.kind,
+                depends_on: w.config.depends_on.clone(),
+                step,
+                kept,
+                added,
+                removed,
+                awaited: awaited.contains(&w.config.proc_name),
+            });
         }
-        self.processes
-            .retain(|p| !gone.iter().any(|g| g.idx == p.idx));
-        for p in gone {
-            p.set_desired_active(false).await;
-            steps.push((p, Step::Remove));
+        for copies in gone {
+            self.processes
+                .retain(|p| !copies.iter().any(|g| g.idx == p.idx));
+            for p in &copies {
+                p.set_desired_active(false).await;
+            }
+            actions.push(Action {
+                name: copies[0].proc_name.to_string(),
+                id: copies[0].id,
+                kind: copies[0].config().await.kind,
+                depends_on: Vec::new(),
+                step: Step::Remove,
+                kept: copies,
+                added: Vec::new(),
+                removed: Vec::new(),
+                awaited: false,
+            });
         }
-        Ok((plan, Some(steps)))
+        Ok((plan, Some(actions)))
     }
 
     async fn compare(
         &self,
         mut config: PmProcessConfig,
         from_file: BTreeMap<String, String>,
-        existing: Option<Arc<PmProcess>>,
+        existing: Vec<Arc<PmProcess>>,
         restart: bool,
     ) -> Wanted {
         let mut entry = PlanEntry {
             name: config.proc_name.clone(),
             id: None,
+            kind: config.kind,
             change: PlanChange::Create,
-            restart: config.active,
+            restart: config.active && config.kind != Kind::Job,
             settings: Vec::new(),
             env: EnvChange::default(),
             env_file: config.env_file.clone(),
@@ -371,27 +625,40 @@ impl ProcessRunner {
             note: None,
         };
         let env = env_file::with_base(from_file);
-        let Some(p) = existing else {
+        let Some(p) = existing.first().cloned() else {
             return Wanted {
                 config,
                 env,
-                existing: None,
+                existing,
                 entry,
                 step: Some(Step::Create),
             };
         };
 
-        let current = p.config().await;
-        config.id = Some(p.idx);
-        entry.id = Some(p.idx);
+        let mut current = p.config().await;
+        current.instance = None;
+        config.id = Some(p.id);
+        entry.id = Some(p.id);
         entry.settings = setting_changes(&current, &config);
         entry.env = env_change(&env_file::read_or_empty(&config.proc_name), &env);
-        // Being taken over changes nothing for the application itself.
-        let differs =
-            entry.settings.iter().any(|c| c.setting != "infra-file") || !entry.env.is_empty();
+        // Being taken over, or a number of instances, changes nothing for
+        // the copies that run.
+        let differs = entry
+            .settings
+            .iter()
+            .any(|c| !matches!(c.setting.as_str(), "infra-file" | "project" | "instances"))
+            || !entry.env.is_empty();
         let grace = Duration::from_millis(current.kill_timeout_ms);
-        let stalled = p.stalled().await;
-        let step = if differs {
+        let mut stalled = None;
+        for copy in &existing {
+            if let Some(s) = copy.stalled().await {
+                stalled = Some(s);
+            }
+        }
+        let step = if current.kind != config.kind {
+            entry.note = Some(format!("{} -> {}", current.kind, config.kind));
+            Some(Step::Replace(grace))
+        } else if differs {
             if config.active {
                 Some(Step::Restart(grace))
             } else if current.active {
@@ -399,7 +666,9 @@ impl ProcessRunner {
             } else {
                 Some(Step::Record)
             }
-        } else if let Some(status) = stalled {
+        } else if let Some(status) = stalled
+            && config.kind != Kind::Job
+        {
             entry.note = Some(format!("{status}; will be started"));
             Some(Step::Start)
         } else if restart && config.active {
@@ -415,11 +684,14 @@ impl ProcessRunner {
         } else {
             PlanChange::Unchanged
         };
-        entry.restart = matches!(step, Some(Step::Restart(_) | Step::Start));
+        entry.restart = matches!(
+            step,
+            Some(Step::Restart(_) | Step::Start | Step::Replace(_))
+        );
         Wanted {
             config,
             env,
-            existing: Some(p),
+            existing,
             entry,
             step,
         }
@@ -427,18 +699,17 @@ impl ProcessRunner {
 }
 
 /// Writes the files that are not on disk as they should be. That includes
-/// definitions of unchanged processes that were never saved, or saved in
-/// another state: after `apply` all of them survive a reboot.
+/// definitions of unchanged entities that were never saved, or saved in
+/// another state: after `up` all of them survive a reboot.
 fn stage_all(wanted: &mut [Wanted], dir: &Path) -> anyhow::Result<Vec<Staged>> {
     recover_interrupted_save(dir)?;
     std::fs::create_dir_all(dir)?;
     let mut staged = Vec::new();
     for w in wanted {
-        if w.existing.is_none() {
+        if w.existing.is_empty() {
             w.config.id = Some(idx::alloc_id());
         }
-        // An unchanged process may still have been created but not have its file.
-        if w.existing.is_none() || !w.entry.env.is_empty() {
+        if w.existing.is_empty() || !w.entry.env.is_empty() {
             staged.push(env_file::stage(
                 &w.config.proc_name,
                 &w.env,
@@ -472,18 +743,16 @@ mod tests {
         b.max_log_size = Some(pm3_common::config::DEFAULT_MAX_LOG_SIZE_MB);
         assert!(setting_changes(&a, &b).is_empty());
         b.exec_args.push("c".into());
-        b.kill_timeout_ms = 1;
+        b.kill_timeout_ms = 1000;
         let changes = setting_changes(&a, &b);
         assert_eq!(
             changes
                 .iter()
-                .map(|c| (c.setting.as_str(), c.from.as_str(), c.to.as_str()))
+                .map(|c| c.setting.as_str())
                 .collect::<Vec<_>>(),
-            [
-                ("args", "\"a b\"", "\"a b\" \"c\""),
-                ("kill-timeout-ms", "5000", "1")
-            ]
+            ["run", "kill-timeout"]
         );
+        assert_eq!(changes[1].to, "\"1s\"");
     }
 
     #[test]
@@ -510,6 +779,7 @@ mod tests {
         let mut bad = cfg("b");
         bad.exec_dir = "relative".into();
         let req = |processes| ApplyRequest {
+            project: "x".into(),
             infra_file: root.into(),
             processes,
             prune: false,

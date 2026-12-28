@@ -72,7 +72,12 @@ pub fn json_row(p: &PmProcessStatusInfo) -> serde_json::Value {
     serde_json::json!({
         "id": p.id,
         "name": p.name,
+        "kind": p.kind.as_str(),
+        "project": p.project,
+        "instance": p.instance,
+        "port": p.port,
         "status": status_word(&p.status),
+        "health": p.health,
         "pid": p.pid,
         "uptime_secs": p.uptime,
         "cpu_percent": p.cpu,
@@ -141,8 +146,8 @@ fn grid(processes: &[PmProcessStatusInfo], wide: bool) -> Grid {
             Color::DarkGrey
         });
         let mut row = vec![
-            Cell::new(p.id.to_string()).color(Color::DarkGrey),
-            Cell::new(&p.name).bold(),
+            Cell::new(p.id_label()).color(Color::DarkGrey),
+            Cell::new(p.display_name()).bold(),
             Cell::new(format!("{sym} {word}")).color(color),
             restarts,
             cpu,
@@ -214,6 +219,7 @@ mod tests {
             restarts: 0,
             last_exit: None,
             procs: Some(1),
+            ..Default::default()
         }
     }
 

@@ -1,4 +1,4 @@
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PmProcessStatusInfo {
     pub id: u64,
     pub name: String,
@@ -16,11 +16,71 @@ pub struct PmProcessStatusInfo {
     pub last_exit: Option<i32>,
     /// Processes in its tree, the first one included.
     pub procs: Option<u32>,
+    /// process, job or cluster.
+    pub kind: Kind,
+    pub project: Option<String>,
+    /// The project file.
+    pub file: Option<String>,
+    /// Instance k of a cluster, and how many it has.
+    pub instance: Option<u32>,
+    pub instances: u32,
+    /// The port it gets (an instance's own).
+    pub port: Option<u16>,
+    /// The cluster's first port, for its range.
+    pub base_port: Option<u16>,
+    /// Whether it should run.
+    pub active: bool,
+    /// starting, healthy or unhealthy; `None` without a health check.
+    pub health: Option<String>,
+    /// The instances its project file says, when that differs (after `pm3 scale`).
+    pub declared: Option<u32>,
+    /// A job's last run: ok, failed or running; `None`: never ran.
+    pub job_last: Option<String>,
+    /// When the last run started (Unix seconds).
+    pub job_at: Option<u64>,
+    /// When it runs next (Unix seconds).
+    pub job_next: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Kind {
+    #[default]
+    Process,
+    Job,
+    Cluster,
+}
+
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Process => "process",
+            Kind::Job => "job",
+            Kind::Cluster => "cluster",
+        }
+    }
+}
+
+impl PmProcessStatusInfo {
+    /// `web` or `web:2`.
+    pub fn display_name(&self) -> String {
+        match self.instance {
+            Some(k) => format!("{}:{k}", self.name),
+            None => self.name.clone(),
+        }
+    }
+    /// `2` or `2:0`.
+    pub fn id_label(&self) -> String {
+        match self.instance {
+            Some(k) => format!("{}:{k}", self.id),
+            None => self.id.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
 pub enum ProcessStatus {
     Running,
+    #[default]
     Stopped,
     Exited,
     /// Exited; the daemon restarts it after a back-off delay.

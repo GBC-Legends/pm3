@@ -20,6 +20,7 @@ use serde_json::Value;
 use unicode_width::UnicodeWidthChar;
 
 use std::{
+    collections::{BTreeMap, HashSet},
     io::{BufRead, ErrorKind, Result, stdout},
     sync::{
         Arc, Mutex,
@@ -75,9 +76,10 @@ const FOOTER_HINTS: [(&str, &str); 8] = [
 ];
 
 /// Rows of the help overlay: a key column and what it does. An empty key starts a section.
-const HELP_ROWS: [(&str, &str); 19] = [
+const HELP_ROWS: [(&str, &str); 20] = [
     ("", "Processes"),
     ("↑ k / ↓ j", "select the previous / next process"),
+    ("Enter → ←", "show / hide the instances of a cluster"),
     ("o", "sort: id → cpu → memory → name"),
     ("s", "stop the selected process (asks y/n)"),
     ("r", "restart the selected process (asks y/n)"),
@@ -232,13 +234,15 @@ enum ActionKind {
 #[derive(Debug, Clone)]
 struct PendingAction {
     kind: ActionKind,
-    id: u64,
-    name: String,
+    /// What the daemon is told: `3`, or `3:1` for one instance.
+    target: String,
+    /// How the prompt names it: `api (3)`, `web:1 (3:1)`.
+    subject: String,
 }
 
 impl PendingAction {
     fn command(&self) -> Command {
-        let targets = vec![self.id.to_string()];
+        let targets = vec![self.target.clone()];
         match self.kind {
             ActionKind::Stop => Command::Stop { targets },
             ActionKind::Restart => Command::Restart { targets },
@@ -247,7 +251,7 @@ impl PendingAction {
     }
 
     fn subject(&self) -> String {
-        format!("{} ({})", self.name, self.id)
+        self.subject.clone()
     }
 
     fn question(&self) -> String {
@@ -358,7 +362,7 @@ fn first_line(text: &str) -> String {
     text.trim().lines().next().unwrap_or("").trim().to_string()
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct ProcessInfo {
     id: u64,
     name: String,
@@ -370,6 +374,227 @@ struct ProcessInfo {
     user: Option<String>,
     exit_code: Option<i32>,
     restarts: Option<u32>,
+    /// process, job or cluster.
+    kind: String,
+    project: Option<String>,
+    /// The instance of a cluster (0 otherwise) and how many it has.
+    instance: u32,
+    instances: u32,
+    port: Option<u16>,
+    health: Option<String>,
+}
+
+impl ProcessInfo {
+    fn is_cluster(&self) -> bool {
+        self.kind == "cluster" || self.instances > 1
+    }
+
+    /// The daemon's key for this copy: its metrics, its log lines.
+    fn key(&self) -> u64 {
+        instance_key(self.id, self.instance)
+    }
+
+    /// `web:2` for an instance of a cluster, the name otherwise.
+    fn display_name(&self) -> String {
+        if self.is_cluster() {
+            format!("{}:{}", self.name, self.instance)
+        } else {
+            self.name.clone()
+        }
+    }
+
+    /// Not running as it should: shown even inside a folded cluster.
+    fn troubled(&self) -> bool {
+        self.status != ProcessStatus::Running || self.health.as_deref() == Some("unhealthy")
+    }
+
+    fn failed(&self) -> bool {
+        matches!(self.status, ProcessStatus::Errored)
+            || (self.status == ProcessStatus::Exited && self.exit_code.is_some_and(|c| c != 0))
+            || self.health.as_deref() == Some("unhealthy")
+    }
+}
+
+/// The daemon's key of instance `k` of entity `id` (as `instance_key` there).
+fn instance_key(id: u64, k: u32) -> u64 {
+    if k == 0 {
+        id
+    } else {
+        id | (u64::from(k) << 40)
+    }
+}
+
+/// The selected row: its key, its process (or cluster summed up), and a
+/// cluster's (running, total) instances.
+type Selected<'a> = (RowKey, &'a ProcessInfo, Option<(usize, usize)>);
+
+/// What a row of the list stands for: an entity (a whole cluster when
+/// `instance` is None) or one instance of a cluster.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct RowKey {
+    id: u64,
+    instance: Option<u32>,
+}
+
+impl RowKey {
+    /// The target the daemon understands: `3` or `3:1`.
+    fn target(&self) -> String {
+        match self.instance {
+            Some(k) => format!("{}:{k}", self.id),
+            None => self.id.to_string(),
+        }
+    }
+}
+
+/// A row of the process list, drawn like `pm3 ls`: project headings, then
+/// entities on branches, then the instances of a cluster one level down.
+#[derive(Debug, Clone)]
+enum Row {
+    Heading {
+        project: Option<String>,
+        running: usize,
+        total: usize,
+        failed: bool,
+    },
+    Item {
+        key: RowKey,
+        /// `├─ `, `│  └─ `: the branches before the name.
+        branch: String,
+        /// The process, or a cluster's instances summed up.
+        info: Box<ProcessInfo>,
+        /// A cluster: (running, total) instances.
+        copies: Option<(usize, usize)>,
+    },
+}
+
+/// One entity's copies summed up: CPU, memory and restarts added, the
+/// longest uptime, running when any copy runs.
+fn summary(copies: &[&ProcessInfo]) -> ProcessInfo {
+    let mut out = copies[0].clone();
+    if copies.len() == 1 && !out.is_cluster() {
+        return out;
+    }
+    let running: Vec<_> = copies
+        .iter()
+        .filter(|c| c.status == ProcessStatus::Running)
+        .collect();
+    out.instance = 0;
+    out.pid = None;
+    out.exit_code = None;
+    out.port = copies.iter().filter_map(|c| c.port).min();
+    out.restarts = Some(copies.iter().filter_map(|c| c.restarts).sum());
+    out.uptime = running.iter().filter_map(|c| c.uptime).max();
+    out.health = None;
+    if running.is_empty() {
+        out.cpu = None;
+        out.mem = None;
+        out.status = copies[0].status.clone();
+    } else {
+        out.cpu = Some(running.iter().filter_map(|c| c.cpu).sum());
+        out.mem = Some(running.iter().filter_map(|c| c.mem).sum());
+        out.status = ProcessStatus::Running;
+    }
+    out
+}
+
+/// The list's rows. Projects by name, entities without one last; inside a
+/// project the entities by `sort`, instances by number. A cluster's
+/// instances show when it is in `expanded`, and always when in trouble.
+fn tree_rows(procs: &[ProcessInfo], sort: SortKey, expanded: &HashSet<u64>) -> Vec<Row> {
+    let mut entities: Vec<Vec<&ProcessInfo>> = Vec::new();
+    for p in procs {
+        match entities.iter_mut().find(|e| e[0].id == p.id) {
+            Some(e) => e.push(p),
+            None => entities.push(vec![p]),
+        }
+    }
+    for e in &mut entities {
+        e.sort_by_key(|p| p.instance);
+    }
+    let mut heads: Vec<ProcessInfo> = entities.iter().map(|e| summary(e)).collect();
+    sort_processes(&mut heads, sort);
+
+    let mut projects: Vec<Option<String>> = Vec::new();
+    for h in &heads {
+        if !projects.contains(&h.project) {
+            projects.push(h.project.clone());
+        }
+    }
+    projects.sort_by(|a, b| match (a, b) {
+        (Some(a), Some(b)) => a.cmp(b),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    });
+    let headings = projects.iter().any(Option::is_some);
+
+    let mut rows = Vec::new();
+    for project in projects {
+        let members: Vec<&ProcessInfo> = heads.iter().filter(|h| h.project == project).collect();
+        let copies_of = |id: u64| entities.iter().find(|e| e[0].id == id).unwrap();
+        if headings {
+            let all: Vec<&&ProcessInfo> = members.iter().flat_map(|m| copies_of(m.id)).collect();
+            rows.push(Row::Heading {
+                project: project.clone(),
+                running: all
+                    .iter()
+                    .filter(|c| c.status == ProcessStatus::Running)
+                    .count(),
+                total: all.len(),
+                failed: all.iter().any(|c| c.failed()),
+            });
+        }
+        for (i, head) in members.iter().enumerate() {
+            let last = i + 1 == members.len();
+            let (branch, below) = match (headings, last) {
+                (false, _) => ("", ""),
+                (true, false) => ("├─ ", "│  "),
+                (true, true) => ("└─ ", "   "),
+            };
+            let copies = copies_of(head.id);
+            let cluster = head.is_cluster();
+            rows.push(Row::Item {
+                key: RowKey {
+                    id: head.id,
+                    instance: None,
+                },
+                branch: branch.to_string(),
+                info: Box::new((*head).clone()),
+                copies: cluster.then(|| {
+                    let up = copies
+                        .iter()
+                        .filter(|c| c.status == ProcessStatus::Running)
+                        .count();
+                    (up, (head.instances as usize).max(copies.len()))
+                }),
+            });
+            if !cluster {
+                continue;
+            }
+            let open = expanded.contains(&head.id);
+            let shown: Vec<&&ProcessInfo> =
+                copies.iter().filter(|c| open || c.troubled()).collect();
+            for (j, c) in shown.iter().enumerate() {
+                let twig = if j + 1 == shown.len() {
+                    "└─ "
+                } else {
+                    "├─ "
+                };
+                let mut info = (**c).clone();
+                info.name = c.display_name();
+                rows.push(Row::Item {
+                    key: RowKey {
+                        id: c.id,
+                        instance: Some(c.instance),
+                    },
+                    branch: format!("{below}{twig}"),
+                    info: Box::new(info),
+                    copies: None,
+                });
+            }
+        }
+    }
+    rows
 }
 
 /// One log line as it arrived from the daemon, already stripped of ANSI escapes.
@@ -405,9 +630,9 @@ impl LogEntry {
 /// off the UI thread, so a slow or stopped daemon never freezes the screen.
 enum Update {
     Status(std::result::Result<Vec<ProcessInfo>, String>),
-    /// New samples of process `id`; `reset` replaces the chart's history.
+    /// New samples of the copies `keys` (summed); `reset` replaces the chart's history.
     Metrics {
-        id: u64,
+        keys: Vec<u64>,
         reset: bool,
         points: Vec<MetricPoint>,
     },
@@ -423,9 +648,10 @@ enum Update {
 /// (unix seconds, CPU %, memory MiB)
 type MetricPoint = (u64, f64, f64);
 
-/// The process whose metrics the poller fetches, and a counter that changes
-/// with every selection so the poller knows to fetch the full history again.
-type Selection = Arc<Mutex<(Option<u64>, u64)>>;
+/// The copies whose metrics the poller fetches (all of a cluster's, summed),
+/// and a counter that changes with every selection so the poller knows to
+/// fetch the full history again.
+type Selection = Arc<Mutex<(Vec<u64>, u64)>>;
 
 struct Poller {
     selection: Selection,
@@ -436,7 +662,7 @@ struct Poller {
 
 impl Poller {
     fn spawn() -> Self {
-        let selection: Selection = Arc::new(Mutex::new((None, 0)));
+        let selection: Selection = Arc::new(Mutex::new((Vec::new(), 0)));
         let (wake, wake_rx) = mpsc::channel();
         let (tx, updates) = mpsc::channel();
         let (sel, out) = (Arc::clone(&selection), tx.clone());
@@ -449,11 +675,11 @@ impl Poller {
         }
     }
 
-    fn select(&self, id: Option<u64>) {
+    fn select(&self, keys: Vec<u64>) {
         if let Ok(mut sel) = self.selection.lock()
-            && sel.0 != id
+            && sel.0 != keys
         {
-            *sel = (id, sel.1.wrapping_add(1));
+            *sel = (keys, sel.1.wrapping_add(1));
         }
         let _ = self.wake.send(());
     }
@@ -489,37 +715,44 @@ impl Poller {
 /// Once a second (or when woken): the process list, then only the metric
 /// samples newer than the last one received. Ends when the UI goes away.
 fn poll_loop(selection: Selection, wake: Receiver<()>, tx: Sender<Update>) {
-    // (process, selection counter) the history was last fetched for.
-    let mut fetched_for: Option<(u64, u64)> = None;
+    // (copies, selection counter) the history was last fetched for.
+    let mut fetched_for: Option<(Vec<u64>, u64)> = None;
     let mut last_ts = 0u64;
     loop {
         let status = fetch_status_snapshot().map_err(|e| e.to_string());
-        let (selected, generation) = selection.lock().map(|s| *s).unwrap_or((None, 0));
-        let running = selected.filter(|id| {
-            status.as_ref().is_ok_and(|ps| {
-                ps.iter()
-                    .any(|p| p.id == *id && p.status == ProcessStatus::Running)
-            })
+        let (keys, generation) = selection
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or((Vec::new(), 0));
+        let running = status.as_ref().is_ok_and(|ps| {
+            ps.iter()
+                .any(|p| keys.contains(&p.key()) && p.status == ProcessStatus::Running)
         });
         if tx.send(Update::Status(status)).is_err() {
             return;
         }
 
-        match running {
-            Some(id) => {
-                let reset = fetched_for != Some((id, generation));
-                let since = if reset { current_since() } else { last_ts + 1 };
-                if let Ok(points) = fetch_metric_points(id, since) {
-                    last_ts = points.last().map_or(since.saturating_sub(1), |p| p.0);
-                    fetched_for = Some((id, generation));
-                    if (reset || !points.is_empty())
-                        && tx.send(Update::Metrics { id, reset, points }).is_err()
-                    {
-                        return;
-                    }
+        if running {
+            let current = Some((keys.clone(), generation));
+            let reset = fetched_for != current;
+            let since = if reset { current_since() } else { last_ts + 1 };
+            if let Ok(points) = fetch_summed_points(&keys, since) {
+                last_ts = points.last().map_or(since.saturating_sub(1), |p| p.0);
+                fetched_for = current;
+                if (reset || !points.is_empty())
+                    && tx
+                        .send(Update::Metrics {
+                            keys,
+                            reset,
+                            points,
+                        })
+                        .is_err()
+                {
+                    return;
                 }
             }
-            None => fetched_for = None,
+        } else {
+            fetched_for = None;
         }
 
         match wake.recv_timeout(Duration::from_secs(1)) {
@@ -541,7 +774,12 @@ impl LogStreamHandle {
 }
 
 struct App {
+    /// Every copy the daemon reported, as it reported them.
     processes: Vec<ProcessInfo>,
+    /// What the list shows; `selected` indexes it and never rests on a heading.
+    rows: Vec<Row>,
+    /// Clusters whose instances are shown.
+    expanded: HashSet<u64>,
     selected: usize,
     process_scroll: usize,
     logs: Vec<LogEntry>,
@@ -570,6 +808,8 @@ impl App {
     fn new() -> Self {
         Self {
             processes: Vec::new(),
+            rows: Vec::new(),
+            expanded: HashSet::new(),
             selected: 0,
             process_scroll: 0,
             logs: Vec::new(),
@@ -593,38 +833,135 @@ impl App {
         }
     }
 
+    fn selected_row(&self) -> Option<Selected<'_>> {
+        match self.rows.get(self.selected)? {
+            Row::Item {
+                key, info, copies, ..
+            } => Some((*key, info, *copies)),
+            Row::Heading { .. } => None,
+        }
+    }
+
     fn selected_process(&self) -> Option<&ProcessInfo> {
-        self.processes.get(self.selected)
+        self.selected_row().map(|(_, info, _)| info)
     }
 
-    fn selected_process_id(&self) -> Option<u64> {
-        self.selected_process().map(|p| p.id)
+    fn selected_key(&self) -> Option<RowKey> {
+        self.selected_row().map(|(key, _, _)| key)
     }
 
-    fn process_name(&self, id: u64) -> Option<&str> {
+    /// The copies behind the selected row, for its metrics.
+    fn selected_copies(&self) -> Vec<u64> {
+        let Some(key) = self.selected_key() else {
+            return Vec::new();
+        };
+        match key.instance {
+            Some(k) => vec![instance_key(key.id, k)],
+            None => self
+                .processes
+                .iter()
+                .filter(|p| p.id == key.id)
+                .map(ProcessInfo::key)
+                .collect(),
+        }
+    }
+
+    /// The name of the copy a log line came from (`web:2` in a cluster).
+    fn process_name(&self, key: u64) -> Option<String> {
         self.processes
             .iter()
-            .find(|p| p.id == id)
-            .map(|p| p.name.as_str())
+            .find(|p| p.key() == key)
+            .map(ProcessInfo::display_name)
     }
 
+    fn is_item(&self, idx: usize) -> bool {
+        matches!(self.rows.get(idx), Some(Row::Item { .. }))
+    }
+
+    /// Keeps the selection inside the list and off the headings.
     fn clamp_selection(&mut self) {
-        if self.processes.is_empty() {
+        if !(0..self.rows.len()).any(|i| self.is_item(i)) {
             self.selected = 0;
             self.process_scroll = 0;
-        } else if self.selected >= self.processes.len() {
-            self.selected = self.processes.len() - 1;
+            return;
+        }
+        self.selected = self.selected.min(self.rows.len() - 1);
+        if !self.is_item(self.selected) {
+            self.selected = (self.selected..self.rows.len())
+                .find(|&i| self.is_item(i))
+                .or_else(|| (0..self.selected).rev().find(|&i| self.is_item(i)))
+                .unwrap_or(0);
         }
     }
 
     fn move_selection(&mut self, delta: isize) -> bool {
-        if self.processes.is_empty() {
+        let old = self.selected;
+        let mut at = self.selected;
+        for _ in 0..delta.unsigned_abs() {
+            let next = if delta < 0 {
+                (0..at).rev().find(|&i| self.is_item(i))
+            } else {
+                (at + 1..self.rows.len()).find(|&i| self.is_item(i))
+            };
+            match next {
+                Some(i) => at = i,
+                None => break,
+            }
+        }
+        self.selected = at;
+        old != self.selected
+    }
+
+    /// Rebuilds the rows, keeping the same row selected (or, when its
+    /// instance was folded away, its cluster).
+    fn rebuild(&mut self) {
+        let keep = self.selected_key();
+        self.rows = tree_rows(&self.processes, self.sort, &self.expanded);
+        if let Some(key) = keep {
+            let find = |k: RowKey| {
+                self.rows
+                    .iter()
+                    .position(|r| matches!(r, Row::Item { key, .. } if *key == k))
+            };
+            if let Some(idx) = find(key).or_else(|| {
+                find(RowKey {
+                    instance: None,
+                    ..key
+                })
+            }) {
+                self.selected = idx;
+            }
+        }
+        self.clamp_selection();
+    }
+
+    /// Shows (`Some(true)`), hides (`Some(false)`) or toggles the instances
+    /// of the selected cluster. Returns whether the selection changed.
+    fn expand(&mut self, open: Option<bool>) -> bool {
+        let Some((key, _, copies)) = self.selected_row() else {
+            return false;
+        };
+        let is_cluster = copies.is_some() || key.instance.is_some();
+        if !is_cluster {
             return false;
         }
-        let old = self.selected;
-        let last = self.processes.len() - 1;
-        self.selected = self.selected.saturating_add_signed(delta).min(last);
-        old != self.selected
+        let open = open.unwrap_or(!self.expanded.contains(&key.id));
+        if open {
+            self.expanded.insert(key.id);
+        } else {
+            self.expanded.remove(&key.id);
+        }
+        let before = self.selected_key();
+        if !open && key.instance.is_some() {
+            // Hiding from an instance: go up to its cluster.
+            if let Some(idx) = self.rows.iter().position(
+                |r| matches!(r, Row::Item { key: k, .. } if *k == RowKey { id: key.id, instance: None }),
+            ) {
+                self.selected = idx;
+            }
+        }
+        self.rebuild();
+        before != self.selected_key()
     }
 
     fn set_flash(&mut self, text: impl Into<String>, ok: bool) {
@@ -652,22 +989,15 @@ impl App {
 
     /// Sorts the list by the current key, keeping the same process selected.
     fn resort(&mut self) {
-        let id = self.selected_process_id();
-        sort_processes(&mut self.processes, self.sort);
-        if let Some(id) = id
-            && let Some(idx) = self.processes.iter().position(|p| p.id == id)
-        {
-            self.selected = idx;
-        }
-        self.clamp_selection();
+        self.rebuild();
     }
 
     /// The selected process as the target of `kind`, for the y/n prompt.
     fn pending_action(&self, kind: ActionKind) -> Option<PendingAction> {
-        self.selected_process().map(|p| PendingAction {
+        self.selected_row().map(|(key, p, _)| PendingAction {
             kind,
-            id: p.id,
-            name: p.name.clone(),
+            target: key.target(),
+            subject: format!("{} ({})", p.name, key.target()),
         })
     }
 
@@ -698,7 +1028,7 @@ impl App {
     fn name_column_width(&self) -> usize {
         self.processes
             .iter()
-            .map(|p| text_width(&p.name))
+            .map(|p| text_width(&p.display_name()))
             .max()
             .unwrap_or(4)
             .clamp(4, 16)
@@ -729,7 +1059,7 @@ impl App {
         let target = if self.show_all_logs {
             None
         } else {
-            self.selected_process_id()
+            self.selected_key().map(|k| k.target())
         };
 
         if !self.show_all_logs && target.is_none() {
@@ -773,7 +1103,7 @@ impl App {
 
     /// Takes a new process list. Returns whether the selected process changed.
     fn apply_status(&mut self, result: std::result::Result<Vec<ProcessInfo>, String>) -> bool {
-        let prev_selected_id = self.selected_process_id();
+        let prev_selected_id = self.selected_key();
 
         let mut next = match result {
             Ok(next) => next,
@@ -787,18 +1117,11 @@ impl App {
         self.connected = true;
         self.status_error = None;
 
-        sort_processes(&mut next, self.sort);
+        next.sort_by_key(|p| (p.id, p.instance));
         self.processes = next;
+        self.rebuild();
 
-        if let Some(prev_id) = prev_selected_id
-            && let Some(idx) = self.processes.iter().position(|p| p.id == prev_id)
-        {
-            self.selected = idx;
-        }
-
-        self.clamp_selection();
-
-        let changed = prev_selected_id != self.selected_process_id();
+        let changed = prev_selected_id != self.selected_key();
         if changed {
             self.clear_metrics();
         }
@@ -819,8 +1142,8 @@ impl App {
         changed
     }
 
-    fn apply_metrics(&mut self, id: u64, reset: bool, points: Vec<MetricPoint>) {
-        if self.selected_process_id() != Some(id) {
+    fn apply_metrics(&mut self, keys: Vec<u64>, reset: bool, points: Vec<MetricPoint>) {
+        if self.selected_copies() != keys {
             return;
         }
         if reset || self.cpu_history.is_empty() {
@@ -884,14 +1207,18 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>) -> Result
             match update {
                 Update::Status(result) => {
                     if app.apply_status(result) {
-                        poller.select(app.selected_process_id());
+                        poller.select(app.selected_copies());
                         if !app.show_all_logs {
                             app.clear_logs();
                             app.start_stream_for_current_selection();
                         }
                     }
                 }
-                Update::Metrics { id, reset, points } => app.apply_metrics(id, reset, points),
+                Update::Metrics {
+                    keys,
+                    reset,
+                    points,
+                } => app.apply_metrics(keys, reset, points),
                 Update::Action { text, ok, report } => {
                     app.set_flash(text, ok);
                     if let Some((headline, report)) = report {
@@ -987,7 +1314,22 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>) -> Result
                 };
                 if app.move_selection(delta) {
                     app.clear_metrics();
-                    poller.select(app.selected_process_id());
+                    poller.select(app.selected_copies());
+                    if !app.show_all_logs {
+                        last_selection_change = Instant::now();
+                        pending_restart = true;
+                    }
+                }
+            }
+            KeyCode::Enter | KeyCode::Right | KeyCode::Left => {
+                let open = match key.code {
+                    KeyCode::Right => Some(true),
+                    KeyCode::Left => Some(false),
+                    _ => None,
+                };
+                if app.expand(open) {
+                    app.clear_metrics();
+                    poller.select(app.selected_copies());
                     if !app.show_all_logs {
                         last_selection_change = Instant::now();
                         pending_restart = true;
@@ -1217,7 +1559,7 @@ fn draw_process_list(f: &mut ratatui::Frame<'_>, area: Rect, app: &mut App) {
         return;
     }
 
-    if app.processes.is_empty() {
+    if app.rows.is_empty() {
         let lines = vec![
             Line::from(Span::styled(" No processes yet.", Style::new().fg(DIM))),
             Line::from(Span::styled(" pm3 start app.js", Style::new().fg(BRAND))),
@@ -1249,17 +1591,50 @@ fn draw_process_list(f: &mut ratatui::Frame<'_>, area: Rect, app: &mut App) {
     if app.selected < app.process_scroll {
         app.process_scroll = app.selected;
     }
-    app.process_scroll = app
-        .process_scroll
-        .min(app.processes.len().saturating_sub(rows));
+    // Keep the project heading above the first entity in view.
+    if app.process_scroll == app.selected
+        && app.selected > 0
+        && matches!(app.rows.get(app.selected - 1), Some(Row::Heading { .. }))
+    {
+        app.process_scroll -= 1;
+    }
+    app.process_scroll = app.process_scroll.min(app.rows.len().saturating_sub(rows));
 
-    for (idx, p) in app
-        .processes
+    for (idx, row) in app
+        .rows
         .iter()
         .enumerate()
         .skip(app.process_scroll)
         .take(rows)
     {
+        let (key, branch, p, copies) = match row {
+            Row::Heading {
+                project,
+                running,
+                total,
+                failed,
+            } => {
+                let name = project.as_deref().unwrap_or("no project");
+                let counts = format!("{running}/{total} up ");
+                let room = width.saturating_sub(1 + text_width(&counts));
+                let style = if *failed {
+                    Style::new().fg(RED).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new().fg(TEXT).add_modifier(Modifier::BOLD)
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(format!(" {}", pad_to(name, room)), style),
+                    Span::styled(counts, Style::new().fg(if *failed { RED } else { DIM })),
+                ]));
+                continue;
+            }
+            Row::Item {
+                key,
+                branch,
+                info,
+                copies,
+            } => (key, branch, info, copies),
+        };
         let selected = idx == app.selected;
         let row_style = if selected {
             Style::new().bg(SELECTED_BG)
@@ -1271,14 +1646,29 @@ fn draw_process_list(f: &mut ratatui::Frame<'_>, area: Rect, app: &mut App) {
         } else {
             Style::new().fg(TEXT)
         };
+        let dot = match copies {
+            Some((up, total)) if *up == *total && *total > 0 => GREEN,
+            Some((up, _)) if *up > 0 => AMBER,
+            _ => status_color(&p.status),
+        };
+        let mut name = p.name.clone();
+        if let Some((_, total)) = copies {
+            let folded = !app.expanded.contains(&key.id);
+            name.push_str(&format!(" ×{total}{}", if folded { " +" } else { "" }));
+        }
+        let branch_width = text_width(branch);
 
         let mut spans = vec![
             Span::styled(
                 if selected { " > " } else { "   " },
                 Style::new().fg(BRAND).add_modifier(Modifier::BOLD),
             ),
-            Span::styled("• ", Style::new().fg(status_color(&p.status))),
-            Span::styled(pad_to(&p.name, name_width), name_style),
+            Span::styled("• ", Style::new().fg(dot)),
+            Span::styled(branch.clone(), Style::new().fg(FAINT)),
+            Span::styled(
+                pad_to(&name, name_width.saturating_sub(branch_width).max(1)),
+                name_style,
+            ),
         ];
 
         if show_metrics {
@@ -1304,7 +1694,7 @@ fn draw_process_list(f: &mut ratatui::Frame<'_>, area: Rect, app: &mut App) {
 }
 
 fn draw_details_panel(f: &mut ratatui::Frame<'_>, area: Rect, app: &App) {
-    let Some(p) = app.selected_process() else {
+    let Some((key, p, copies)) = app.selected_row() else {
         f.render_widget(panel(title("Details")), area);
         return;
     };
@@ -1314,7 +1704,7 @@ fn draw_details_panel(f: &mut ratatui::Frame<'_>, area: Rect, app: &App) {
             format!(" {} ", p.name),
             Style::new().fg(TEXT).add_modifier(Modifier::BOLD),
         ),
-        Span::styled(format!("#{} ", p.id), Style::new().fg(DIM)),
+        Span::styled(format!("#{} ", key.target()), Style::new().fg(DIM)),
     ]);
     let block = panel(heading);
     let inner = block.inner(area);
@@ -1340,8 +1730,30 @@ fn draw_details_panel(f: &mut ratatui::Frame<'_>, area: Rect, app: &App) {
         plain
     };
 
-    let fields = [
-        ("status", status_label(&p.status).to_string(), status_style),
+    let status = match copies {
+        Some((up, total)) => format!("{up}/{total} running"),
+        None => match p.health.as_deref() {
+            Some(h) if p.status == ProcessStatus::Running => h.to_string(),
+            _ => status_label(&p.status).to_string(),
+        },
+    };
+    let mut fields = vec![("status", status, status_style)];
+    if p.kind != "process" && !p.kind.is_empty() && key.instance.is_none() {
+        fields.push(("type", p.kind.clone(), plain));
+    }
+    if let Some(project) = &p.project {
+        fields.push(("project", project.clone(), plain));
+    }
+    if let Some(port) = p.port {
+        let port = match copies {
+            Some((_, total)) if total > 1 => {
+                format!("{port}-{}", u32::from(port) + total as u32 - 1)
+            }
+            _ => port.to_string(),
+        };
+        fields.push(("port", port, plain));
+    }
+    fields.extend([
         ("pid", fmt_pid(p.pid), plain),
         ("uptime", fmt_uptime(p.uptime), plain),
         ("restarts", restarts.to_string(), restarts_style),
@@ -1353,7 +1765,7 @@ fn draw_details_panel(f: &mut ratatui::Frame<'_>, area: Rect, app: &App) {
             plain,
         ),
         ("exit", exit, exit_style),
-    ];
+    ]);
 
     let value_width = (inner.width as usize).saturating_sub(10);
     let lines: Vec<Line> = fields
@@ -1425,7 +1837,6 @@ fn draw_logs_panel(f: &mut ratatui::Frame<'_>, area: Rect, app: &mut App) {
             let name = entry
                 .id
                 .and_then(|id| app.process_name(id))
-                .map(str::to_string)
                 .unwrap_or_else(|| entry.id.map(|id| id.to_string()).unwrap_or_default());
             Some(Span::styled(
                 format!("{} ", pad_to(&name, name_width)),
@@ -2067,6 +2478,25 @@ fn fetch_metric_points(
     .map(|reply| parse_metrics(&reply))
 }
 
+/// The samples of every copy in `keys` since `since`, added up per second.
+fn fetch_summed_points(
+    keys: &[u64],
+    since: u64,
+) -> std::result::Result<Vec<MetricPoint>, ErrorReport> {
+    if let [key] = keys {
+        return fetch_metric_points(*key, since);
+    }
+    let mut sums: BTreeMap<u64, (f64, f64)> = BTreeMap::new();
+    for key in keys {
+        for (ts, cpu, mem) in fetch_metric_points(*key, since)? {
+            let e = sums.entry(ts).or_default();
+            e.0 += cpu;
+            e.1 += mem;
+        }
+    }
+    Ok(sums.into_iter().map(|(ts, (c, m))| (ts, c, m)).collect())
+}
+
 /// Parses the daemon's `metrics` reply: a count line, then `<ts> <cpu_x10> <mem_kib>`.
 fn parse_metrics(text: &str) -> Vec<MetricPoint> {
     text.lines()
@@ -2113,14 +2543,12 @@ fn parse_log_message(rest: &str) -> Vec<LogEntry> {
         .collect()
 }
 
-fn spawn_logs_stream(selected_id: Option<u64>, tx: Sender<LogEntry>) -> LogStreamHandle {
+fn spawn_logs_stream(target: Option<String>, tx: Sender<LogEntry>) -> LogStreamHandle {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_for_thread = Arc::clone(&stop);
 
     thread::spawn(move || {
-        let targets = selected_id
-            .map(|id| vec![id.to_string()])
-            .unwrap_or_default();
+        let targets = target.into_iter().collect();
         let (mut reader, key) = match open_command_stream(Command::Logs {
             targets,
             lines: LOG_BACKLOG_LINES,
@@ -2201,6 +2629,15 @@ fn parse_process(line: &[u8]) -> Option<ProcessInfo> {
     let mut user = None;
     let mut exit_code = None;
     let mut restarts = None;
+    let mut kind = String::new();
+    let mut project = None;
+    let mut instance = 0;
+    let mut instances = 1;
+    let mut port = None;
+    let mut health = None;
+    let text = |v: &[u8]| {
+        String::from_utf8_lossy(&crate::tcp_connector::status::percent_decode(v)).into_owned()
+    };
 
     for field in line.split(|b| *b == b'&') {
         let eq = match memchr::memchr(b'=', field) {
@@ -2212,7 +2649,7 @@ fn parse_process(line: &[u8]) -> Option<ProcessInfo> {
 
         match key {
             b"id" => id = atoi(value),
-            b"name" => name = Some(String::from_utf8_lossy(value).into_owned()),
+            b"name" => name = Some(text(value)),
             b"status" => {
                 status = match value {
                     b"running" => ProcessStatus::Running,
@@ -2229,6 +2666,12 @@ fn parse_process(line: &[u8]) -> Option<ProcessInfo> {
             b"user" => user = Some(String::from_utf8_lossy(value).into_owned()),
             b"exit_code" => exit_code = std::str::from_utf8(value).ok()?.parse::<i32>().ok(),
             b"restarts" => restarts = Some(atoi(value) as u32),
+            b"kind" => kind = text(value),
+            b"project" if !value.is_empty() => project = Some(text(value)),
+            b"inst" => instance = atoi(value) as u32,
+            b"insts" => instances = atoi(value) as u32,
+            b"port" if !value.is_empty() => port = Some(atoi(value) as u16),
+            b"health" if !value.is_empty() => health = Some(text(value)),
             _ => {}
         }
     }
@@ -2244,6 +2687,12 @@ fn parse_process(line: &[u8]) -> Option<ProcessInfo> {
         user,
         exit_code,
         restarts,
+        kind,
+        project,
+        instance,
+        instances,
+        port,
+        health,
     })
 }
 
@@ -2451,10 +2900,133 @@ mod tests {
             uptime: None,
             cpu: Some(cpu),
             mem: Some(mem),
-            user: None,
-            exit_code: None,
-            restarts: None,
+            kind: "process".into(),
+            instances: 1,
+            ..Default::default()
         }
+    }
+
+    fn copy(id: u64, name: &str, project: &str, k: u32, running: bool) -> ProcessInfo {
+        ProcessInfo {
+            kind: "cluster".into(),
+            project: Some(project.into()),
+            instance: k,
+            instances: 3,
+            port: Some(3000 + k as u16),
+            ..process(id, name, running, 1.0, 100)
+        }
+    }
+
+    fn labels(app: &App) -> Vec<String> {
+        app.rows
+            .iter()
+            .map(|r| match r {
+                Row::Heading {
+                    project,
+                    running,
+                    total,
+                    ..
+                } => format!("# {} {running}/{total}", project.as_deref().unwrap_or("-")),
+                Row::Item { branch, info, .. } => format!("{branch}{}", info.name),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_list_is_the_project_tree_with_folded_clusters() {
+        let mut app = App::new();
+        let mut api = process(1, "api", true, 2.0, 50);
+        api.project = Some("shop".into());
+        let list = vec![
+            process(9, "scratch", true, 0.0, 10),
+            copy(2, "web", "shop", 0, true),
+            copy(2, "web", "shop", 1, false),
+            copy(2, "web", "shop", 2, true),
+            api,
+        ];
+        app.apply_status(Ok(list));
+        // Folded, but the stopped instance shows.
+        assert_eq!(
+            labels(&app),
+            vec![
+                "# shop 3/4",
+                "├─ api",
+                "└─ web",
+                "   └─ web:1",
+                "# - 1/1",
+                "└─ scratch"
+            ]
+        );
+        // The selection skips the headings.
+        assert_eq!(app.selected, 1);
+        assert!(app.move_selection(1));
+        let (key, web, copies) = app.selected_row().unwrap();
+        assert_eq!(
+            key,
+            RowKey {
+                id: 2,
+                instance: None
+            }
+        );
+        assert_eq!(copies, Some((2, 3)));
+        assert_eq!(
+            (web.cpu, web.mem, web.port),
+            (Some(2.0), Some(200), Some(3000))
+        );
+        assert_eq!(app.selected_copies(), vec![2, 2 | 1 << 40, 2 | 2 << 40]);
+        let action = app.pending_action(ActionKind::Restart).unwrap();
+        assert!(matches!(action.command(), Command::Restart { targets } if targets == ["2"]));
+
+        assert!(!app.expand(Some(true)));
+        assert_eq!(app.rows.len(), 8);
+        assert!(app.move_selection(2));
+        assert_eq!(
+            app.selected_key(),
+            Some(RowKey {
+                id: 2,
+                instance: Some(1)
+            })
+        );
+        assert_eq!(
+            app.pending_action(ActionKind::Stop).unwrap().question(),
+            "Stop web:1 (2:1)?"
+        );
+        assert_eq!(app.selected_copies(), vec![2 | 1 << 40]);
+        assert_eq!(app.process_name(2 | 2 << 40).as_deref(), Some("web:2"));
+        assert!(app.move_selection(1));
+        // Folding from an instance goes up to its cluster.
+        assert!(app.expand(Some(false)));
+        assert_eq!(
+            app.selected_key(),
+            Some(RowKey {
+                id: 2,
+                instance: None
+            })
+        );
+        assert_eq!(app.rows.len(), 6);
+        // Past the last entity the selection stays put.
+        assert!(app.move_selection(5));
+        assert_eq!(
+            app.selected_key(),
+            Some(RowKey {
+                id: 9,
+                instance: None
+            })
+        );
+        assert!(!app.move_selection(1));
+    }
+
+    #[test]
+    fn parses_instances_and_projects() {
+        let p = parse_process(
+            b"id=4&name=web&status=running&kind=cluster&project=shop&inst=2&insts=4&port=3002&health=healthy",
+        )
+        .unwrap();
+        assert_eq!((p.instance, p.instances, p.port), (2, 4, Some(3002)));
+        assert_eq!(p.project.as_deref(), Some("shop"));
+        assert_eq!(p.health.as_deref(), Some("healthy"));
+        assert_eq!(p.key(), 4 | 2 << 40);
+        assert_eq!(p.display_name(), "web:2");
     }
 
     #[test]
@@ -2513,7 +3085,15 @@ mod tests {
             process(4, "cron", true, 20.0, 500),
         ];
         app.apply_status(Ok(list));
-        let ids = |app: &App| app.processes.iter().map(|p| p.id).collect::<Vec<_>>();
+        let ids = |app: &App| {
+            app.rows
+                .iter()
+                .filter_map(|r| match r {
+                    Row::Item { info, .. } => Some(info.id),
+                    Row::Heading { .. } => None,
+                })
+                .collect::<Vec<_>>()
+        };
         assert_eq!(ids(&app), vec![1, 2, 3, 4]);
 
         app.selected = 2; // web (3)
@@ -2521,17 +3101,17 @@ mod tests {
         assert_eq!(app.sort, SortKey::Cpu);
         // Busiest first; the stopped process sinks to the bottom despite its stale cpu.
         assert_eq!(ids(&app), vec![1, 4, 3, 2]);
-        assert_eq!(app.selected_process_id(), Some(3));
+        assert_eq!(app.selected_key().map(|k| k.id), Some(3));
 
         app.cycle_sort();
         assert_eq!(app.sort, SortKey::Mem);
         assert_eq!(ids(&app), vec![4, 3, 1, 2]);
-        assert_eq!(app.selected_process_id(), Some(3));
+        assert_eq!(app.selected_key().map(|k| k.id), Some(3));
 
         app.cycle_sort();
         assert_eq!(app.sort, SortKey::Name);
         assert_eq!(ids(&app), vec![2, 4, 3, 1]);
-        assert_eq!(app.selected_process_id(), Some(3));
+        assert_eq!(app.selected_key().map(|k| k.id), Some(3));
 
         // A fresh status keeps the current order and the selection.
         let changed = app.apply_status(Ok(vec![
@@ -2541,20 +3121,20 @@ mod tests {
         ]));
         assert!(!changed);
         assert_eq!(ids(&app), vec![5, 3, 1]);
-        assert_eq!(app.selected_process_id(), Some(3));
+        assert_eq!(app.selected_key().map(|k| k.id), Some(3));
 
         app.cycle_sort();
         assert_eq!(app.sort, SortKey::Id);
         assert_eq!(ids(&app), vec![1, 3, 5]);
-        assert_eq!(app.selected_process_id(), Some(3));
+        assert_eq!(app.selected_key().map(|k| k.id), Some(3));
     }
 
     #[test]
     fn actions_describe_themselves() {
         let action = PendingAction {
             kind: ActionKind::Delete,
-            id: 3,
-            name: "api".into(),
+            target: "3".into(),
+            subject: "api (3)".into(),
         };
         assert_eq!(action.question(), "Delete api (3)?");
         assert_eq!(action.done(), "api (3) deleted");

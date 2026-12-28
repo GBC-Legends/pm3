@@ -91,14 +91,23 @@ pub fn run(opts: LogsOptions) -> Result<()> {
                 .hint("bring back saved ones: pm3 revive"),
         );
     }
-    let shown: Vec<&String> = if targets.is_empty() {
+    // The names shown: those named, a cluster's instances (`web:1`), or
+    // every name for `@project` and the like.
+    let named: Vec<&String> = names
+        .iter()
+        .filter(|(id, n)| {
+            targets.iter().any(|t| {
+                *t == **n
+                    || *t == id.to_string()
+                    || n.split_once(':').is_some_and(|(base, _)| base == t)
+            })
+        })
+        .map(|(_, n)| n)
+        .collect();
+    let shown: Vec<&String> = if named.is_empty() {
         names.values().collect()
     } else {
-        names
-            .iter()
-            .filter(|(id, n)| targets.iter().any(|t| *t == **n || *t == id.to_string()))
-            .map(|(_, n)| n)
-            .collect()
+        named
     };
     let printer = Printer {
         name_width: shown

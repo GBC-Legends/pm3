@@ -16,7 +16,7 @@
 <section class="border-y border-ink-600 bg-ink-800/40 py-24">
 	<div class="container-custom">
 		<SectionHeading eyebrow="roadmap" title="Shipped and planned.">
-			0.6.0 brought memory limits and cron restarts, CPU and memory of the whole process tree, log search and pm3 init; 0.6.1 a bordered pm3 list that reads in every terminal. Next come zero-downtime reloads and free alerts.
+			0.7.0 brought projects with pm3 up and pm3 down, scheduled jobs with a history of every run, clusters with a port per instance, health checks and a project file where only run is required. Next come free alerts and metrics.
 		</SectionHeading>
 		<div class="grid grid-cols-1 gap-4 {cols.length === 3 ? 'md:grid-cols-3' : cols.length === 2 ? 'md:grid-cols-2' : ''}">
 			{#each cols as col, i (col.status)}

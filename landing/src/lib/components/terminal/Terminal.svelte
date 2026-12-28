@@ -27,7 +27,7 @@
 	import { Pm3Sim, type Line, type Token } from '#lib/terminal/engine.ts';
 
 	let {
-		suggestions = ['pm3 list', 'pm3 start --name ml app.py', 'pm3 logs api -n 5', 'pm3 init', 'pm3 help start'],
+		suggestions = ['pm3 ls', 'pm3 up --dry-run', 'pm3 scale web +2', 'pm3 job run backup', 'pm3 init --add', 'pm3 help up'],
 		height = 'h-[26rem]',
 		showExplain = true,
 		autofocus = false
@@ -43,9 +43,9 @@
 			out: [
 				[
 					{ text: 'pm3 interactive docs. ', tone: 'bold' },
-					{ text: 'A simulated daemon is running ', tone: 'dim' },
-					{ text: 'api', tone: 'ok' },
-					{ text: ' and ', tone: 'dim' },
+					{ text: 'A simulated daemon is running project ', tone: 'dim' },
+					{ text: 'shop', tone: 'ok' },
+					{ text: ' (api, a web cluster, a backup job) and ', tone: 'dim' },
 					{ text: 'worker', tone: 'ok' },
 					{ text: '. Type ', tone: 'dim' },
 					{ text: 'help', tone: 'brand' },

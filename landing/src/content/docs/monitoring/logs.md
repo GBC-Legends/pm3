@@ -17,17 +17,19 @@ Each process has its own directory under your PM3 home:
 ~/.pm3/processes/NAME/stderr.log
 ```
 
+Instance K of a [cluster](/docs/process-management/clusters/), for K from 1, has its own files in `~/.pm3/processes/NAME/instances/K/`; instance 0 uses the cluster's directory.
+
 They are plain text files, so `tail`, `grep` and `less` work on them directly. Rotated output is kept next to them as gzip archives; see [Log rotation](#log-rotation). `pm3 describe NAME` shows where the files of a process are.
 
 ### Another log directory
 
-`--log-dir DIR` on `pm3 start`, or `log-dir` in the [saved file](/docs/process-management/save-and-revive/#the-saved-files) or an [infra file](/docs/process-management/infra-file/#the-file), puts `stdout.log`, `stderr.log` and their `.gz` archives in that directory instead:
+`--log-dir DIR` on `pm3 start`, or `log-dir` in the [saved file](/docs/process-management/save-and-revive/#the-saved-files) or a [project file](/docs/process-management/infra-file/#the-file), puts `stdout.log`, `stderr.log` and their `.gz` archives in that directory instead:
 
 ```sh
 pm3 start server.js --name api --log-dir /srv/api/logs
 ```
 
-In an infra file the path is relative to the file: `log-dir "./logs"`. The directory, or at least its parent, must exist; this is checked by `pm3 start` and `pm3 apply`. Two processes cannot share one log directory, since both would write `stdout.log`.
+In a project file the path is relative to the file: `log-dir "./logs"`. The directory, or at least its parent, must exist; this is checked by `pm3 start` and `pm3 up`. Two processes cannot share one log directory, since both would write `stdout.log`.
 
 ### Timestamps in the files
 
@@ -51,6 +53,9 @@ pm3 also writes a line of its own into the stdout log when it restarts a process
 pm3 logs              # every process
 pm3 logs api          # one process
 pm3 logs api worker   # several processes
+pm3 logs web          # every instance of a cluster
+pm3 logs web:1        # one instance
+pm3 logs @shop        # every entity of a project
 pm3 logs api -n 100   # the last 100 lines, then follow
 ```
 
@@ -66,7 +71,11 @@ Each line starts with the process name in a colour of its own, which stays the s
 api      │ listening on 0.0.0.0:3000
 worker   │ connected to queue
 worker   ║ retrying job 812: timeout
+web:0    │ listening on 0.0.0.0:3000
+web:1    │ listening on 0.0.0.0:3001
 ```
+
+The instances of a cluster are named `web:0`, `web:1` and so on.
 
 ### Options
 
@@ -80,6 +89,7 @@ worker   ║ retrying job 812: timeout
 | `--raw` | Print the lines only, without the name prefix. |
 | `--since DURATION` | Search: lines of the last `30s`, `15m`, `2h`, `7d`. See [Searching logs](#searching-logs). |
 | `--grep TEXT` | Search: lines that contain `TEXT`. |
+| `--run RUN` | One run of a job: `last`, `-2` for the one before it, or its number. See [One run of a job](#one-run-of-a-job). |
 | `-i`, `--ignore-case` | With `--grep`: ignore case. |
 
 ```sh
@@ -110,6 +120,26 @@ The CLI reads the files itself; it asks the daemon only where they are, so a `lo
 
 With `--json` you get `{"ok":true,"matches":[...],"approximate":[...]}`: each match has `name`, `stream` and `line`, and `approximate` names the processes whose files have no timestamps.
 
+## One run of a job
+
+A [job](/docs/process-management/jobs/) writes all its runs into one log, and pm3 marks off each run with a header and a footer line:
+
+```text
+[pm3] ── run #42 · 2026-12-28 03:00:00 +03:00 · schedule ──
+dumping shop
+[pm3] ── run #42 succeeded · 4m 12s · exit 0 ──
+```
+
+`--run` prints one run, from its header to its footer, from the current file or the archives:
+
+```sh
+pm3 logs backup --run last
+pm3 logs backup --run -2
+pm3 logs backup --run 42
+```
+
+`--run` takes one job and reads its standard output log; it does not go with `--since` or `--grep`. See [The log of a job](/docs/process-management/jobs/#the-log-of-a-job).
+
 ## Clearing logs
 
 ```sh
@@ -139,7 +169,9 @@ Set another limit, in whole megabytes, with `--max-size` when you start the proc
 pm3 start --name api --max-size 50 server.js
 ```
 
-For a saved process you can also change `max-log-size-mb` in its [saved file](/docs/process-management/save-and-revive/#the-saved-files), check it with `pm3 check` and run `pm3 revive`.
+In a project file, write `max-log-size "50M"`.
+
+For a saved process you can also change `max-log-size` in its [saved file](/docs/process-management/save-and-revive/#the-saved-files), check it with `pm3 check` and run `pm3 revive`.
 
 ## Shutdown and buffered output
 

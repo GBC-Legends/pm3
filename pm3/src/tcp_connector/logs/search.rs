@@ -167,6 +167,126 @@ fn flush_daemon(targets: &[String]) {
     }
 }
 
+/// Which run `spec` names among `runs` (numbers, oldest first): `last`,
+/// `-N` counted back from the last, or a number.
+fn pick_run(spec: &str, runs: &[u64]) -> std::result::Result<u64, String> {
+    let back = match spec {
+        "last" => Some(1),
+        // `-1` is the last run, `-2` the one before it.
+        s if s.starts_with('-') => s[1..].parse::<usize>().ok().filter(|n| *n > 0),
+        _ => None,
+    };
+    match back {
+        Some(n) => runs
+            .len()
+            .checked_sub(n)
+            .map(|i| runs[i])
+            .ok_or_else(|| format!("there are only {} runs", runs.len())),
+        None => spec
+            .trim_start_matches('#')
+            .parse::<u64>()
+            .map_err(|_| format!("'{spec}' is not a run: use last, -2 or a run number")),
+    }
+}
+
+/// The lines of run `number` in a job's log: from its header to its footer.
+fn run_lines(files: &[PathBuf], number: u64) -> std::io::Result<Vec<String>> {
+    let header = format!("[pm3] ── run #{number} ·");
+    let ending = format!("[pm3] ── run #{number} ");
+    let mut out: Vec<String> = Vec::new();
+    let mut inside = false;
+    search_files(
+        files,
+        false,
+        &Filter {
+            cutoff: None,
+            needle: None,
+            ignore_case: false,
+        },
+        &mut |line| {
+            if line.contains(&header) {
+                // A later header of the same number (a history that started
+                // over): only the newest counts.
+                out.clear();
+                inside = true;
+            } else if inside && line.contains(&ending) {
+                out.push(line.to_string());
+                inside = false;
+                return true;
+            }
+            if inside {
+                out.push(line.to_string());
+            }
+            true
+        },
+    )?;
+    Ok(out)
+}
+
+/// `pm3 logs JOB --run last|-2|42`: one run's output, cut out of the log by
+/// the header and footer pm3 writes around each run.
+pub fn run_of(targets: &[String], spec: &str, raw: bool) -> Result<()> {
+    let [target] = targets else {
+        return Err(ErrorReport::new("--run takes one job").hint("pm3 logs backup --run last"));
+    };
+    let reply = send_command(Command::Job {
+        action: pm3_common::protocol::JobAction::History,
+        target: target.clone(),
+    })?;
+    let history: serde_json::Value = serde_json::from_str(&reply)
+        .map_err(|e| ErrorReport::new("unexpected reply from the daemon").detail("cause", e))?;
+    let runs: Vec<u64> = history["runs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["result"] != "skipped")
+        .filter_map(|r| r["run"].as_u64())
+        .collect();
+    if runs.is_empty() {
+        return Err(ErrorReport::new(format!("{target} has not run yet"))
+            .hint(format!("run it now: pm3 job run {target}")));
+    }
+    let number = pick_run(spec, &runs)
+        .map_err(|e| ErrorReport::new(e).hint(format!("the runs: pm3 job history {target}")))?;
+    flush_daemon(targets);
+    let info: serde_json::Value = serde_json::from_str(&send_command(Command::Describe {
+        target: target.clone(),
+    })?)
+    .map_err(|e| ErrorReport::new("unexpected reply from the daemon").detail("cause", e))?;
+    let Some(current) = info["logs"]["stdout"].as_str() else {
+        return Err(ErrorReport::new(format!("{target} has no log file")));
+    };
+    let lines = run_lines(&files_of(Path::new(current)), number)
+        .map_err(|e| ErrorReport::new("cannot read the log").detail("cause", e))?;
+    if lines.is_empty() {
+        return Err(
+            ErrorReport::new(format!("run #{number} is not in the log any more"))
+                .detail("log", current)
+                .hint("older output goes when the log is rotated past its archives"),
+        );
+    }
+    if ui::json() {
+        println!(
+            "{}",
+            serde_json::json!({ "job": target, "run": number, "lines": lines })
+        );
+        return Ok(());
+    }
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    for line in lines {
+        let shown = if raw || !line.contains("[pm3] ── run #") {
+            line
+        } else {
+            ui::paint(&line, Color::DarkGrey)
+        };
+        if writeln!(out, "{shown}").is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
 pub fn run(opts: SearchOptions) -> Result<()> {
     let names = process_names()?;
     if names.is_empty() {
@@ -316,6 +436,29 @@ mod tests {
         })
         .unwrap();
         (lines, rough)
+    }
+
+    #[test]
+    fn runs_are_cut_out_by_their_header_and_footer() {
+        let d = dir("runs");
+        let log = d.join("stdout.log");
+        std::fs::write(
+            &log,
+            "\n\n\n\n\n[pm3] ── run #1 · 2026-12-28 03:00:00 +03:00 · schedule ──\none\n\
+             [pm3] ── run #1 succeeded · 2s · exit 0 ──\n\n\n\n\n\n\
+             [pm3] ── run #2 · 2026-12-28 04:00:00 +03:00 · schedule ──\ntwo\nlines\n",
+        )
+        .unwrap();
+        let files = files_of(&log);
+        assert_eq!(run_lines(&files, 1).unwrap().len(), 3);
+        assert_eq!(run_lines(&files, 2).unwrap()[1..], ["two", "lines"]);
+        assert!(run_lines(&files, 3).unwrap().is_empty());
+        assert_eq!(pick_run("last", &[4, 5, 7]), Ok(7));
+        assert_eq!(pick_run("-2", &[4, 5, 7]), Ok(5));
+        assert_eq!(pick_run("-3", &[4, 5, 7]), Ok(4));
+        assert_eq!(pick_run("#5", &[4, 5, 7]), Ok(5));
+        assert!(pick_run("-4", &[4, 5, 7]).is_err());
+        assert!(pick_run("x", &[1]).is_err());
     }
 
     #[test]

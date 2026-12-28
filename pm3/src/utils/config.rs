@@ -12,7 +12,7 @@ pub struct Config {
 
 impl Config {
     pub fn load() -> Result<Self, ErrorReport> {
-        let path = pm3_home_dir_safe().join("config.proc");
+        let path = pm3_home_dir_safe().join("daemon.kdl");
         let user = crate::tcp_connector::user_name();
         let content = fs::read_to_string(&path).map_err(|e| {
             let mut r = ErrorReport::new("cannot find this account's pm3 daemon")
@@ -49,33 +49,19 @@ impl Config {
 
     fn parse(content: &str) -> io::Result<Self> {
         use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-        let invalid = || {
+        let invalid = |why: String| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                "invalid config.proc; restart this user's PM3 service",
+                format!("invalid daemon.kdl ({why}); restart this user's PM3 service"),
             )
         };
-        let mut port = None;
-        let mut token = None;
-        for line in content.lines() {
-            if let Some((name, value)) = line.split_once('=') {
-                match name.trim() {
-                    "port" => port = value.trim().parse::<u16>().ok().filter(|p| *p != 0),
-                    "token" => token = Some(value.trim().to_owned()),
-                    // Written by daemons built with the optional `http-api` feature
-                    // and by older releases; the CLI no longer talks HTTP.
-                    "api_addr" => {}
-                    _ => {}
-                }
-            }
-        }
-        let key = token.ok_or_else(invalid)?;
-        if URL_SAFE_NO_PAD.decode(&key).map(|v| v.len()).ok() != Some(32) {
-            return Err(invalid());
+        let file = pm3_common::daemon_files::DaemonFile::parse(content).map_err(invalid)?;
+        if URL_SAFE_NO_PAD.decode(&file.token).map(|v| v.len()).ok() != Some(32) {
+            return Err(invalid("bad token".into()));
         }
         Ok(Self {
-            port: port.ok_or_else(invalid)?,
-            key,
+            port: file.port,
+            key: file.token,
             path: PathBuf::new(),
         })
     }
@@ -95,20 +81,21 @@ mod tests {
     use super::*;
     const TOKEN: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     #[test]
-    fn reads_discovery_with_or_without_legacy_api_addr() {
-        let current = format!("port=8046\ntoken={TOKEN}");
-        assert_eq!(Config::parse(&current).unwrap().port, 8046);
-        let legacy = Config::parse(&format!("{current}\napi_addr=[::1]:41235")).unwrap();
-        assert_eq!(legacy.port, 8046);
+    fn reads_daemon_kdl() {
+        let text = format!("port 8046\ntoken \"{TOKEN}\"\n");
+        assert_eq!(Config::parse(&text).unwrap().port, 8046);
+        let with_api = format!("{text}api \"[::1]:41235\"\n");
+        assert_eq!(Config::parse(&with_api).unwrap().port, 8046);
     }
     #[test]
-    fn corrupt_discovery_is_an_error_instead_of_a_panic() {
+    fn corrupt_daemon_kdl_is_an_error_instead_of_a_panic() {
         for content in [
-            "port=1",
-            "port=1\ntoken=bad",
-            &format!("port=0\ntoken={TOKEN}"),
+            "port 1".to_string(),
+            "port 1\ntoken \"bad\"".to_string(),
+            format!("port 0\ntoken \"{TOKEN}\""),
+            format!("port=1\ntoken={TOKEN}"),
         ] {
-            assert!(Config::parse(content).is_err());
+            assert!(Config::parse(&content).is_err(), "{content}");
         }
     }
 }

@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Users, Cpu, RotateCcw, ScrollText, Activity, Power, ShieldCheck, PackageCheck } from 'lucide-svelte';
+	import { Users, Cpu, RotateCcw, ScrollText, Activity, Power, ShieldCheck, PackageCheck, FolderTree, CalendarClock } from 'lucide-svelte';
 
 	// Decorative CPU / memory bars for the monitor card.
 	const cpu = [22, 30, 26, 41, 38, 52, 47, 35, 44, 58, 49, 40, 36, 45, 61, 54, 42, 38, 47, 51];
@@ -76,6 +76,42 @@
 					<span class="rounded-md border border-ink-600 bg-ink-900/70 px-3 py-1.5 text-ink-50">pm3</span>
 					<span class="rounded-md border border-ink-600 bg-ink-900/70 px-3 py-1.5 text-ink-50">pm3-daemon</span>
 				</div>
+			</article>
+
+			<!-- Project file -->
+			<article class="card md:col-span-2 lg:col-span-4">
+				{@render heading(FolderTree, 'One short project file')}
+				<p class="max-w-lg text-sm leading-relaxed text-ink-200">
+					<code class="inline-code">infra.pm3.kdl</code> lives in your repository. Only <code class="inline-code">run</code> is
+					required; <code class="inline-code">pm3 up</code> shows each change before it starts anything, in
+					<code class="inline-code">depends-on</code> order, and <code class="inline-code">pm3 down</code> stops the project.
+				</p>
+				<pre class="mt-6 overflow-x-auto rounded-lg border border-ink-600 bg-ink-900/70 px-4 py-3 font-mono text-[13px] leading-relaxed text-ink-200"><span
+						class="text-brand-300">project</span> <span class="text-accent-400">"shop"</span>
+
+<span class="text-brand-300">process</span> <span class="text-accent-400">"api"</span> {'{'} run <span class="text-accent-400">"node server.js"</span> {'}'}
+
+<span class="text-brand-300">cluster</span> <span class="text-accent-400">"web"</span> {'{'}
+    run <span class="text-accent-400">"node web.js"</span>
+    instances <span class="text-ink-50">4</span>
+    port <span class="text-ink-50">3000</span>
+    health <span class="text-accent-400">"http://127.0.0.1:{'{'}port{'}'}/health"</span>
+{'}'}</pre>
+			</article>
+
+			<!-- Jobs -->
+			<article class="card lg:col-span-2">
+				{@render heading(CalendarClock, 'Jobs with a history')}
+				<p class="text-sm leading-relaxed text-ink-200">
+					A <code class="inline-code">job</code> runs on a cron schedule, with seconds and time zones, retries and a timeout. Every
+					run is kept, with its own slice of the log.
+				</p>
+				<ol class="mt-6 space-y-1.5 font-mono text-[13px]">
+					<li class="text-ink-50"><span class="text-brand-400">$</span> pm3 job run backup</li>
+					<li class="text-accent-400">√ backup: run #42 started</li>
+					<li class="text-ink-50"><span class="text-brand-400">$</span> pm3 logs backup --run last</li>
+					<li class="text-ink-300">[pm3] ── run #42 succeeded · 4m 12s · exit 0 ──</li>
+				</ol>
 			</article>
 
 			<!-- Survives reboots -->
