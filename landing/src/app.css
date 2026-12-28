@@ -242,6 +242,11 @@
 	line-height: 1.7;
 }
 
+/* CLI output: lines close enough for the box drawing of tables to join. */
+.code-block[data-lang='text'] pre.shiki {
+	line-height: 1.3;
+}
+
 .copy-button {
 	position: absolute;
 	top: 0.5rem;

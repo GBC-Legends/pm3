@@ -18,7 +18,7 @@ pm3 start --name api server.js
 ```
 
 ```text
-✔ api (1) started in 9 ms
+√ api (1) started in 9 ms
 ```
 
 `server.js` is run with `node` because of its extension. pm3's own options, such as `--name`, may come before or after the program; flags pm3 does not know, such as `--queue` below, go to the program. You can start any executable the same way:
@@ -36,10 +36,14 @@ pm3 list
 ```
 
 ```text
- ID  NAME     STATUS          ↺  CPU       MEM          UPTIME   PID    USER
-  1  api      ● running       0  ▂  1.2%   █  48.3 MB   2m 10s   4121   deploy
-  2  worker   ● running       0  ▁  0.3%   ▄  21.9 MB   1m 42s   4188   deploy
-2 running   CPU 1.5%   MEM 70.2 MB
+┌────┬────────┬───────────┬─────┬──────┬─────────┬────────┬──────┬────────┐
+│ ID │ NAME   │ STATUS    │ RST │  CPU │     MEM │ UPTIME │  PID │ USER   │
+├────┼────────┼───────────┼─────┼──────┼─────────┼────────┼──────┼────────┤
+│  1 │ api    │ ● running │   0 │ 1.2% │ 48.3 MB │ 2m 10s │ 4121 │ deploy │
+│  2 │ worker │ ● running │   0 │ 0.3% │ 21.9 MB │ 1m 42s │ 4188 │ deploy │
+├────┴────────┴───────────┴─────┴──────┴─────────┴────────┴──────┴────────┤
+│ 2 running   CPU 1.5%   MEM 70.2 MB                                      │
+└─────────────────────────────────────────────────────────────────────────┘
 ```
 
 The table shows each process's ID, name, status, restarts, CPU, memory, uptime, PID and user. CPU and memory include every process your app started. `pm3 describe api` shows the details of one process.

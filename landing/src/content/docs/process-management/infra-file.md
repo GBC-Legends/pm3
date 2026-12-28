@@ -23,27 +23,27 @@ $ cd /srv/shop
 $ pm3 init
 ┌  pm3 init
 │
-◇  Process name
+√  Process name
 │  shop
 │
-◇  What to run?
+√  What to run?
 │  npm run start
 │
-◇  Restart
+√  Restart
 │  Always
 │
-◇  Memory limit (restart above it)
+√  Memory limit (restart above it)
 │  512M
 │
-◇  Restart on a schedule
+√  Restart on a schedule
 │  Every night at 03:00
 │
 │  next restarts: Mon 2026-12-28 03:00 · Tue 2026-12-29 03:00 · Wed 2026-12-30 03:00
 │
-◇  Variables file
+√  Variables file
 │  .env
 │
-◇  Add another process?
+√  Add another process?
 │  No
 ```
 
@@ -73,7 +73,7 @@ The commands it finds:
 Then it shows the whole file, with every setting, and the plan of `pm3 apply --dry-run`, and asks what to do:
 
 ```text
-◇  infra.pm3.kdl ─────────────────────────────────────────────────╮
+√  infra.pm3.kdl ─────────────────────────────────────────────────╮
 │                                                                 │
 │  process "shop" format=4 {                                      │
 │      exec "npm"                                                 │
@@ -82,15 +82,20 @@ Then it shows the whole file, with every setting, and the plan of `pm3 apply --d
 │                                                                 │
 ├─────────────────────────────────────────────────────────────────╯
 │
-◇  pm3 apply --dry-run ──────────────────────╮
-│                                            │
-│  /srv/shop/infra.pm3.kdl                   │
-│    + shop  new · env .env (PORT)           │
-│  plan: 1 new, 0 changed, 0 unchanged       │
-│                                            │
-├────────────────────────────────────────────╯
+√  pm3 apply --dry-run ─────────────────────╮
+│                                           │
+│  /srv/shop/infra.pm3.kdl                  │
+│  ┌───┬─────────┬───────────────────────┐  │
+│  │   │ PROCESS │ CHANGE                │  │
+│  ├───┼─────────┼───────────────────────┤  │
+│  │ + │ shop    │ new · env .env (PORT) │  │
+│  ├───┴─────────┴───────────────────────┤  │
+│  │ plan: 1 new, 0 changed, 0 unchanged │  │
+│  └─────────────────────────────────────┘  │
+│                                           │
+├───────────────────────────────────────────╯
 │
-◆  What next?
+●  What next?
 │  ● Write infra.pm3.kdl and run pm3 apply
 │  ○ Only write it
 │  ○ Cancel
@@ -179,15 +184,20 @@ A `format=4` block must have every line, the new ones included: a block that say
 ```text
 $ pm3 apply --prune
 /srv/shop/infra.pm3.kdl
-  ~ api (1)     changed, restarts · env .env
-      kill-timeout-ms  5000 → 10000
-      variables        +LOG_LEVEL
-  = worker (2)  unchanged
-  - old (3)     not in the file any more: deleted
-plan: 0 new, 1 changed, 1 unchanged, 1 deleted
+┌───┬────────────┬───────────────────────────────────┐
+│   │ PROCESS    │ CHANGE                            │
+├───┼────────────┼───────────────────────────────────┤
+│ ~ │ api (1)    │ changed, restarts · env .env      │
+│   │            │   kill-timeout-ms  5000 → 10000   │
+│   │            │   variables        +LOG_LEVEL     │
+│ = │ worker (2) │ unchanged                         │
+│ - │ old (3)    │ not in the file any more: deleted │
+├───┴────────────┴───────────────────────────────────┤
+│ plan: 0 new, 1 changed, 1 unchanged, 1 deleted     │
+└────────────────────────────────────────────────────┘
 
-✔ api (1) applied in 38 ms · restarted
-✔ old (3) applied in 21 ms · deleted
+√ api (1) applied in 38 ms · restarted
+√ old (3) applied in 21 ms · deleted
 saved to ~/.pm3/configs; they start at boot with pm3
 ```
 
@@ -204,7 +214,7 @@ A process that should be running but is not — it gave up after crashes, or fai
 **The whole file is checked first.** Every setting, program, directory and env file must be right. If anything is wrong, all the problems are listed with their lines and nothing changes:
 
 ```text
-✖ pm3: infra.pm3.kdl is not valid (2 problems); nothing was changed
+× pm3: infra.pm3.kdl is not valid (2 problems); nothing was changed
   line 2   process "api" is missing 'active': every setting must be present (a lost line is not filled in with a default)
   line 13  worker: 'exec' does not exist: /srv/shop/bin/worker
 ```
@@ -247,7 +257,7 @@ pm3 stores the full path of the infra file with each process it applied. That fi
 - **A name that is already taken** by a process started by hand or by another file is an error, and nothing changes:
 
 ```text
-✖ pm3: a process name is already taken; nothing was changed
+× pm3: a process name is already taken; nothing was changed
   api (1)  it was started by hand
   hint: if they are the same processes, let this file take them over: pm3 apply --adopt (add --dry-run to see what would change)
   hint: if not, use other names in the infra file, or remove the old ones: pm3 delete NAME

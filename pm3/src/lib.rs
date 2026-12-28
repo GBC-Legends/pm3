@@ -486,7 +486,7 @@ fn dispatch(cmd: Commands) -> Result<()> {
             } else {
                 println!(
                     "{} daemon answers: {reply}",
-                    ui::paint(ui::OK, crossterm::style::Color::Green)
+                    ui::paint(ui::ok_mark(), crossterm::style::Color::Green)
                 );
             }
             Ok(())
@@ -533,7 +533,7 @@ fn dispatch(cmd: Commands) -> Result<()> {
             } else {
                 println!(
                     "{} {reply}",
-                    ui::paint(ui::OK, crossterm::style::Color::Green)
+                    ui::paint(ui::ok_mark(), crossterm::style::Color::Green)
                 );
             }
             Ok(())

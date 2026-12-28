@@ -67,9 +67,9 @@ Apps that are not running in PM2 are created in PM3 as stopped, like they were i
 Each app gets one result line, as in other batch commands:
 
 ```text
-✔ api (1) moved in 1.4 s · stopped in PM2
-✔ worker (2) moved in 1.3 s · stopped in PM2, 1 warning
-✖ cron (3)  cron exited right after it started
+√ api (1) moved in 1.4 s · stopped in PM2
+√ worker (2) moved in 1.3 s · stopped in PM2, 1 warning
+× cron (3)  cron exited right after it started
     status       errored
     exit code    1
     last stderr  Error: Cannot find module 'dotenv'

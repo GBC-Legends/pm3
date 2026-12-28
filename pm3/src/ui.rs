@@ -47,9 +47,32 @@ pub fn json() -> bool {
     settings().json
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Colours and glyphs for one test: snapshots in both looks.
+    static TEST_LOOK: std::cell::Cell<Option<(bool, &'static Glyphs)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with colours on or off and these glyphs, in this thread.
+#[cfg(test)]
+pub fn with_look<R>(color: bool, glyphs: &'static Glyphs, f: impl FnOnce() -> R) -> R {
+    TEST_LOOK.with(|l| l.set(Some((color, glyphs))));
+    let r = f();
+    TEST_LOOK.with(|l| l.set(None));
+    r
+}
+
+fn color_out() -> bool {
+    #[cfg(test)]
+    if let Some((color, _)) = TEST_LOOK.with(|l| l.get()) {
+        return color;
+    }
+    settings().color
+}
+
 /// `text` in `color` when stdout gets colours.
 pub fn paint(text: impl AsRef<str>, color: Color) -> String {
-    paint_if(settings().color, text.as_ref(), color)
+    paint_if(color_out(), text.as_ref(), color)
 }
 
 /// `text` in `color` when stderr gets colours.
@@ -66,7 +89,7 @@ fn paint_if(on: bool, text: &str, color: Color) -> String {
 }
 
 pub fn bold(text: impl AsRef<str>) -> String {
-    if settings().color {
+    if color_out() {
         text.as_ref().bold().to_string()
     } else {
         text.as_ref().to_string()
@@ -77,9 +100,120 @@ pub fn dim(text: impl AsRef<str>) -> String {
     paint(text, Color::DarkGrey)
 }
 
-pub const OK: &str = "✔";
-pub const FAIL: &str = "✖";
-pub const WARN: &str = "▲";
+/// The characters the CLI draws with.
+///
+/// The default set keeps to what the console fonts of Windows and PuTTY have
+/// (Consolas, Lucida Console, Courier New: the WGL4 set): box drawing with
+/// square corners, `● ○ ◊ × √ ▲ █ ░ ▒ ▓`. Arrows such as `↺` `↻`, heavy check
+/// marks, Braille spinners and the thin bars `▁▂▃` show as empty boxes there.
+/// `TERM=dumb` and a locale without UTF-8 get plain ASCII.
+pub struct Glyphs {
+    pub ok: &'static str,
+    pub fail: &'static str,
+    pub warn: &'static str,
+    pub running: &'static str,
+    pub stopped: &'static str,
+    pub exited: &'static str,
+    pub restarting: &'static str,
+    pub errored: &'static str,
+    /// Separator between the name and a log line, stdout and stderr.
+    pub out_bar: &'static str,
+    pub err_bar: &'static str,
+    pub ellipsis: &'static str,
+    /// Between items of one line: `1 running · 2 stopped`.
+    pub dot: &'static str,
+    pub arrow: &'static str,
+    pub spinner: &'static [&'static str],
+    /// `┌ ─ ┬ ┐ │ ├ ┼ ┤ └ ┴ ┘`
+    pub frame: [&'static str; 11],
+}
+
+pub const UNICODE: Glyphs = Glyphs {
+    ok: "√",
+    fail: "×",
+    warn: "▲",
+    running: "●",
+    stopped: "○",
+    exited: "○",
+    restarting: "◊",
+    errored: "×",
+    out_bar: "│",
+    err_bar: "║",
+    ellipsis: "…",
+    dot: "·",
+    arrow: "→",
+    spinner: &["░", "▒", "▓", "█", "▓", "▒"],
+    frame: ["┌", "─", "┬", "┐", "│", "├", "┼", "┤", "└", "┴", "┘"],
+};
+
+pub const ASCII: Glyphs = Glyphs {
+    ok: "+",
+    fail: "x",
+    warn: "!",
+    running: "*",
+    stopped: "o",
+    exited: "o",
+    restarting: "~",
+    errored: "x",
+    out_bar: "|",
+    err_bar: "!",
+    ellipsis: "~",
+    dot: "-",
+    arrow: "->",
+    spinner: &["|", "/", "-", "\\"],
+    frame: ["+", "-", "+", "+", "|", "+", "+", "+", "+", "+", "+"],
+};
+
+static GLYPHS: OnceLock<&'static Glyphs> = OnceLock::new();
+
+/// Plain ASCII for `TERM=dumb` or a locale without UTF-8 (the first of
+/// `LC_ALL`, `LC_CTYPE`, `LANG` that is set). No locale at all is taken as
+/// UTF-8, like every terminal of the last decade. `PM3_GLYPHS=ascii` or
+/// `unicode` decides by hand.
+pub fn wants_ascii(var: impl Fn(&str) -> Option<String>) -> bool {
+    match var("PM3_GLYPHS").as_deref() {
+        Some("ascii") => return true,
+        Some("unicode") => return false,
+        _ => {}
+    }
+    if var("TERM").is_some_and(|t| t == "dumb") {
+        return true;
+    }
+    let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
+        .iter()
+        .find_map(|k| var(k).filter(|v| !v.is_empty()));
+    match locale {
+        Some(l) => {
+            let l = l.to_ascii_lowercase();
+            !(l.contains("utf-8") || l.contains("utf8"))
+        }
+        None => false,
+    }
+}
+
+pub fn glyphs() -> &'static Glyphs {
+    #[cfg(test)]
+    if let Some((_, g)) = TEST_LOOK.with(|l| l.get()) {
+        return g;
+    }
+    GLYPHS.get_or_init(|| {
+        if wants_ascii(|k| std::env::var(k).ok()) {
+            &ASCII
+        } else {
+            &UNICODE
+        }
+    })
+}
+
+pub fn ok_mark() -> &'static str {
+    glyphs().ok
+}
+pub fn fail_mark() -> &'static str {
+    glyphs().fail
+}
+pub fn warn_mark() -> &'static str {
+    glyphs().warn
+}
 
 /// Terminal width, or 120 when not a terminal.
 pub fn width() -> usize {
@@ -101,7 +235,7 @@ pub fn width() -> usize {
 pub fn render_error(report: &ErrorReport) -> String {
     let mut out = format!(
         "{} {}",
-        paint_err(FAIL, Color::Red),
+        paint_err(fail_mark(), Color::Red),
         paint_err(format!("pm3: {}", report.message), Color::Red)
     );
     let key_width = report
@@ -154,7 +288,7 @@ impl Spinner {
         let message = message.into();
         let flag = Arc::clone(&stop);
         let thread = std::thread::spawn(move || {
-            const FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+            let frames = glyphs().spinner;
             // Quick replies show no spinner at all.
             std::thread::sleep(Duration::from_millis(150));
             let mut i = 0;
@@ -163,11 +297,11 @@ impl Spinner {
                 let _ = write!(
                     err,
                     "\r{} {message}",
-                    paint_err(FRAMES[i % FRAMES.len()], Color::Cyan)
+                    paint_err(frames[i % frames.len()], Color::Cyan)
                 );
                 let _ = err.flush();
                 i += 1;
-                std::thread::sleep(Duration::from_millis(80));
+                std::thread::sleep(Duration::from_millis(120));
             }
             if i > 0 {
                 let _ = write!(err, "\r\x1b[2K");
@@ -221,16 +355,6 @@ pub fn fmt_ms(ms: u64) -> String {
     }
 }
 
-/// An 8-step bar for `value` out of `max`: `▁▂▃▄▅▆▇█`.
-pub fn spark(value: f64, max: f64) -> char {
-    const STEPS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-    if max <= 0.0 || value <= 0.0 {
-        return STEPS[0];
-    }
-    let i = ((value / max) * 7.0).round().clamp(0.0, 7.0) as usize;
-    STEPS[i]
-}
-
 /// Colour for a load figure: green, yellow above `warn`, red above `bad`.
 pub fn load_color(value: f64, warn: f64, bad: f64) -> Color {
     if value >= bad {
@@ -272,7 +396,7 @@ pub fn fit(text: &str, width: usize) -> String {
         out.push(c);
         used += cw;
     }
-    out.push('…');
+    out.push_str(glyphs().ellipsis);
     used += 1;
     format!("{out}{}", " ".repeat(width.saturating_sub(used)))
 }
@@ -295,12 +419,90 @@ mod tests {
     }
 
     #[test]
+    fn ascii_for_dumb_terminals_and_other_locales() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        assert!(!wants_ascii(env(&[])));
+        assert!(!wants_ascii(env(&[("LANG", "en_US.UTF-8")])));
+        assert!(!wants_ascii(env(&[("LANG", "C.utf8"), ("TERM", "xterm")])));
+        assert!(wants_ascii(env(&[("TERM", "dumb"), ("LANG", "C.UTF-8")])));
+        assert!(wants_ascii(env(&[("LANG", "C")])));
+        // LC_ALL wins over LANG; an empty one does not count.
+        assert!(wants_ascii(env(&[
+            ("LC_ALL", "POSIX"),
+            ("LANG", "en_US.UTF-8")
+        ])));
+        assert!(!wants_ascii(env(&[
+            ("LC_ALL", ""),
+            ("LANG", "en_US.UTF-8")
+        ])));
+        assert!(wants_ascii(env(&[("PM3_GLYPHS", "ascii")])));
+        assert!(!wants_ascii(env(&[
+            ("PM3_GLYPHS", "unicode"),
+            ("LANG", "C")
+        ])));
+    }
+
+    #[test]
+    fn glyphs_stay_in_the_console_fonts() {
+        // Consolas, Lucida Console and Courier New all have these (WGL4).
+        const SAFE: &str = "√×▲●○◊│║…·→░▒▓█┌─┬┐├┼┤└┴┘";
+        let g = &UNICODE;
+        for s in [
+            g.ok,
+            g.fail,
+            g.warn,
+            g.running,
+            g.stopped,
+            g.exited,
+            g.restarting,
+            g.errored,
+            g.out_bar,
+            g.err_bar,
+            g.ellipsis,
+            g.dot,
+            g.arrow,
+        ]
+        .iter()
+        .chain(g.spinner)
+        .chain(&g.frame)
+        {
+            assert!(s.chars().all(|c| SAFE.contains(c)), "{s}");
+        }
+        let a = &ASCII;
+        for s in [
+            a.ok,
+            a.fail,
+            a.warn,
+            a.running,
+            a.stopped,
+            a.restarting,
+            a.errored,
+            a.out_bar,
+            a.err_bar,
+            a.ellipsis,
+            a.dot,
+            a.arrow,
+        ]
+        .iter()
+        .chain(a.spinner)
+        .chain(&a.frame)
+        {
+            assert!(s.is_ascii(), "{s}");
+        }
+    }
+
+    #[test]
     fn formatting() {
         assert_eq!(fmt_bytes(5 * 1024 * 1024), "5.0 MB");
         assert_eq!(fmt_duration(3725), "1h 2m");
         assert_eq!(fmt_ms(1500), "1.5 s");
-        assert_eq!(spark(0.0, 100.0), '▁');
-        assert_eq!(spark(100.0, 100.0), '█');
         assert_eq!(fit("abcdef", 4), "abc…");
         assert_eq!(fit("ab", 4), "ab  ");
     }

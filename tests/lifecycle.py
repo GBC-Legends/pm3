@@ -12,6 +12,7 @@ import argparse
 import gzip
 import json
 import os
+import re
 from pathlib import Path
 import signal
 import socket
@@ -90,6 +91,7 @@ class Lifecycle(unittest.TestCase):
         self.env['HOME'] = str(self.home)
         self.env['PM3_RESTORE'] = '1'  # as the systemd unit does: revive saved configs at boot
         self.env['LEAK_FROM_DAEMON'] = 'x'  # must not reach managed processes
+        self.env.update(LANG='C.UTF-8', LC_ALL='', TERM='xterm')  # the box-drawing look
         self.app = self.home/'app.py'
         self.app.write_text(APP)
         self.output = (self.home/'daemon.log').open('a')
@@ -207,6 +209,17 @@ class Lifecycle(unittest.TestCase):
         table = self.cli('list')
         self.assertIn('● running', table)
         self.assertIn('1 running', table)
+        # A closed frame, every line as wide as the first.
+        lines = table.splitlines()
+        self.assertTrue(lines[0].startswith('┌─') and lines[-1].startswith('└─'), table)
+        self.assertEqual({len(l) for l in lines}, {len(lines[0])}, table)
+        self.assertRegex(table, r'│ ID │ NAME +│ STATUS +│ RST │')
+        # Plain ASCII where the locale is not UTF-8 or the terminal is dumb.
+        for env in ({'LANG': 'C', 'LC_ALL': ''}, {'TERM': 'dumb'}):
+            plain = subprocess.run([CLI, 'list'], env={**self.env, **env}, cwd=self.home,
+                                   capture_output=True, text=True, timeout=30).stdout
+            self.assertTrue(plain.isascii() and plain.startswith('+---'), plain)
+            self.assertIn('| * running', plain)
 
     def test_save_keeps_desired_state_across_daemon_restart(self):
         self.start_app()
@@ -298,8 +311,16 @@ class Lifecycle(unittest.TestCase):
     def describe(self, target='probe'):
         rows = {}
         for line in self.cli('describe', target).splitlines():
-            key, _, value = line.strip().partition('  ')
-            rows[key] = value.strip()
+            # │ key        │ value │, long values wrap onto rows with no key.
+            if line[:1] not in '│|':
+                continue
+            key, _, value = line[1:].rstrip(' │|').partition(' ' + line[0] + ' ')
+            key, value = key.strip(), value.strip()
+            if key:
+                rows[key] = value
+                last = key
+            elif rows:
+                rows[last] += ' ' + value
         return rows
 
     def test_ids_survive_save_and_daemon_restart(self):
@@ -395,7 +416,7 @@ class Lifecycle(unittest.TestCase):
         # A fixed-size columnar ring: 16-byte header + 24 h of (u32, u16, u32).
         self.assertEqual(metrics.stat().st_size, 16 + 86400 * 10)
         self.assertEqual(metrics.read_bytes()[:5], b'PM3M\x01')
-        self.wait_for(lambda: len(self.cli('metrics', 'probe').strip().splitlines()) >= 2, timeout=10)
+        self.wait_for(lambda: re.search(r'│ \d\d:\d\d:\d\d +│', self.cli('metrics', 'probe')), timeout=10)
         with (self.home/'logs.out').open('w') as sink:
             logs = subprocess.Popen([CLI, 'logs', 'probe'], env=self.env, cwd=self.home,
                                     stdout=sink, stderr=subprocess.STDOUT)
@@ -441,9 +462,9 @@ class Lifecycle(unittest.TestCase):
         self.start_app()
         out = self.run_cli('stop', 'probe', 'prob')
         self.assertEqual(out.returncode, 1, out.stdout+out.stderr)
-        self.assertIn('✔ probe', out.stdout)
+        self.assertIn('√ probe', out.stdout)
         self.assertIn('stopped in', out.stdout)
-        self.assertIn("✖ prob  no process named 'prob'", out.stdout)
+        self.assertIn("× prob  no process named 'prob'", out.stdout)
         self.assertIn("did you mean 'probe'?", out.stdout)
         self.assertIn('1 stopped, 1 failed', out.stdout)
         again = self.cli('stop', 'probe')
@@ -473,7 +494,7 @@ class Lifecycle(unittest.TestCase):
     def test_start_by_name_starts_a_stopped_process(self):
         self.start_app()
         self.cli('stop', 'probe')
-        self.assertIn('✔ probe', self.cli('start', 'probe'))
+        self.assertIn('√ probe', self.cli('start', 'probe'))
         self.wait_for(lambda: self.runs() == 2)
         self.assertEqual(self.status(), 'running')
         again = self.run_cli('start', 'probe')
@@ -508,7 +529,7 @@ class Lifecycle(unittest.TestCase):
         good = (configs/'probe.kdl').read_text()
         for key in ('exec', 'args', 'cwd', 'active', 'restart', 'kill-timeout-ms', 'max-log-size-mb'):
             self.assertIn(f'\n    {key}', good)
-        self.assertIn('✔ probe.kdl', self.cli('check'))
+        self.assertIn('√ probe.kdl', self.cli('check'))
 
         # A lost line is an error, not a default.
         (configs/'probe.kdl').write_text(''.join(l for l in good.splitlines(True) if 'kill-timeout-ms' not in l))
@@ -530,7 +551,7 @@ class Lifecycle(unittest.TestCase):
         (configs/'other.kdl').unlink()
         (configs/'probe.kdl').write_text(good)
         revived = self.cli('revive')
-        self.assertIn('✔ probe', revived)
+        self.assertIn('√ probe', revived)
         self.assertIn('revived', revived)
         self.wait_for(lambda: self.runs() == 2)
 
@@ -563,9 +584,9 @@ else:
         out = self.run_cli('import', '--pm2', str(fake), '--yes')
         text = out.stdout+out.stderr
         self.assertEqual(out.returncode, 1, text)  # 'broken' failed
-        self.assertIn('✔ web', text)
+        self.assertIn('√ web', text)
         self.assertIn('stopped in PM2', text)
-        self.assertIn('✖ broken', text)
+        self.assertIn('× broken', text)
         self.assertIn('rolled back', text)
         self.assertEqual(calls.read_text().split('\n')[:-1], ['stop 0', 'stop 1', 'restart 1'])
         self.wait_for(lambda: (self.home/'pid').exists())
@@ -639,9 +660,9 @@ else:
         self.write_infra(project, self.block('api', '"a b" ""'), self.block('jobs', active='#false', env_file='#null'))
         out = self.apply(project)
         self.assertEqual(out.returncode, 0, out.stdout+out.stderr)
-        self.assertRegex(out.stdout, r'\+ api +new · env \.env \(GREETING, TOKEN\)')
-        self.assertRegex(out.stdout, r'\+ jobs +new, not started')
-        self.assertIn('✔ api', out.stdout)
+        self.assertRegex(out.stdout, r'\+ │ api +│ new · env \.env \(GREETING, TOKEN\)')
+        self.assertRegex(out.stdout, r'\+ │ jobs +│ new, not started')
+        self.assertIn('√ api', out.stdout)
         self.assertNotIn('secret', out.stdout+out.stderr)
         run = self.wait_runs(project, 'api', 1)
         self.assertEqual(run['args'], ['a b', ''])
@@ -679,7 +700,7 @@ else:
         before = self.state()
         out = self.apply(project, '--dry-run')
         self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertIn('+ api', out.stdout)
+        self.assertRegex(out.stdout, r'\+ │ api ')
         self.assertIn('dry run: nothing was changed', out.stdout)
         self.assertEqual(self.state(), before)
         self.apply_json(project)
@@ -701,10 +722,10 @@ else:
         self.write_infra(project, self.block('api', '"--port" "3000"', kill_timeout_ms='7000'), self.block('web'))
         out = self.apply(project)
         self.assertEqual(out.returncode, 0, out.stdout+out.stderr)
-        self.assertRegex(out.stdout, r'~ api \(\d+\) +changed, restarts')
+        self.assertRegex(out.stdout, r'~ │ api \(\d+\) +│ changed, restarts')
         self.assertRegex(out.stdout, r'args +"-u" "worker.py" "api" → "-u" "worker.py" "api" "--port" "3000"')
         self.assertRegex(out.stdout, r'kill-timeout-ms +5000 → 7000')
-        self.assertRegex(out.stdout, r'= web \(\d+\) +unchanged')
+        self.assertRegex(out.stdout, r'= │ web \(\d+\) +│ unchanged')
         self.assertEqual(self.wait_runs(project, 'api', 2)['args'], ['--port', '3000'])
         self.assertEqual((self.proc('web')['pid'], self.proc('api')['id']), (web['pid'], api_id))
         self.assertIn('kill-timeout-ms 7000', (self.home/'.pm3/configs/api.kdl').read_text())
@@ -752,10 +773,10 @@ else:
         self.apply_json(blog)
         self.write_infra(shop, self.block('api'))
         out = self.apply(shop).stdout
-        self.assertRegex(out, r'\? old \(\d+\) +not in the file any more: kept')
+        self.assertRegex(out, r'\? │ old \(\d+\) +│ not in the file any more: kept')
         self.assertEqual(self.proc('old')['status'], 'running')
         others = [self.proc(n) ['pid'] for n in ('probe', 'blog', 'api')]
-        self.assertRegex(self.apply(shop, '--prune', '--dry-run').stdout, r'- old \(\d+\) +not in the file')
+        self.assertRegex(self.apply(shop, '--prune', '--dry-run').stdout, r'- │ old \(\d+\) +│ not in the file')
         self.assertEqual(self.proc('old')['status'], 'running')
         old = self.worker_runs(shop, 'old')[-1]['pid']
         reply = self.apply_json(shop, '--prune')
@@ -795,7 +816,7 @@ else:
         self.wait_runs(project, 'api', 1)
         out = self.apply(project, '--env', 'production')
         self.assertIn('--env production', out.stdout)
-        self.assertRegex(out.stdout, r'env-file +"[^"]*/\.env" → "[^"]*/\.env\.production"')
+        self.assertRegex(out.stdout, r'env-file +"[^"]*/\.env" →[\s│]+"[^"]*/\.env\.production"')
         self.assertRegex(out.stdout, r'variables +~GREETING ~TOKEN')
         self.assertNotIn('secret', out.stdout+out.stderr)
         self.assertEqual(self.wait_runs(project, 'api', 2)['env']['GREETING'], 'prod')
@@ -843,10 +864,10 @@ else:
                          self.block('job', '"once"', restart=never), self.block('api'))
         out = self.apply(project)
         self.assertEqual(out.returncode, 1, out.stdout)
-        self.assertIn('✖ bad', out.stdout)
+        self.assertIn('× bad', out.stdout)
         self.assertIn('worker crashed on purpose', out.stdout)
-        self.assertIn('✔ job', out.stdout)  # ran to its end, as it should
-        self.assertIn('✔ api', out.stdout)
+        self.assertIn('√ job', out.stdout)  # ran to its end, as it should
+        self.assertIn('√ api', out.stdout)
         # Not running is not "nothing to do"; a finished job is.
         reply = self.apply_json(project)
         self.assertFalse(reply['ok'])
@@ -900,7 +921,7 @@ else:
                               .replace(' delay-ms=0', '').splitlines(True)
                               if not l.strip().startswith(gone))
                 saved.write_text(old)
-                self.assertIn('✔ probe.kdl', self.cli('check'))
+                self.assertIn('√ probe.kdl', self.cli('check'))
                 self.start_daemon()
                 self.assertEqual(self.proc()['status'], 'running')
                 # The installer may roll back, and older releases cannot read format 4.
@@ -1020,7 +1041,7 @@ else:
         self.assertEqual(self.proc()['restarts'], 2)
         self.assertEqual(self.describe()['last exit'], 'killed by signal 9')
         pid = self.app_pid()
-        self.assertIn('✔ probe', self.cli('reset', 'probe'))
+        self.assertIn('√ probe', self.cli('reset', 'probe'))
         self.assertEqual(self.proc()['restarts'], 0)
         self.assertEqual(self.app_pid(), pid)
         self.cli('stop', 'probe')

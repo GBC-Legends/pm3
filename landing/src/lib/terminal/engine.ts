@@ -12,8 +12,11 @@ import {
 import { DEFAULTS, DEMO_ENV_FILES, DEMO_INFRA, INFRA_FILE, renderInfra, settingsOf, type Def } from './infra.ts';
 
 export type Tone = 'ok' | 'err' | 'warn' | 'dim' | 'brand' | 'head' | 'cyan' | 'bold';
-/** `pre` on the first segment keeps the line from wrapping (tables). */
-export type Seg = { text: string; tone?: Tone; pre?: boolean };
+/**
+ * `pre` on the first segment keeps the line from wrapping (tables); `frame`
+ * marks a line of a bordered table, drawn without gaps between the lines.
+ */
+export type Seg = { text: string; tone?: Tone; pre?: boolean; frame?: boolean };
 export type Line = Seg[];
 
 export type Token = {
@@ -74,6 +77,67 @@ type Outcome = { target: string; id?: number; name?: string; ms: number; note?: 
 const t = (text: string, tone?: Tone): Seg => ({ text, tone });
 const line = (...segs: (Seg | string)[]): Line => segs.map((s) => (typeof s === 'string' ? t(s) : s));
 const pre = (segs: Seg[]): Line => (segs.length ? [{ ...segs[0], pre: true }, ...segs.slice(1)] : segs);
+const framed = (segs: Seg[]): Line => (segs.length ? [{ ...segs[0], pre: true, frame: true }, ...segs.slice(1)] : segs);
+
+type GridCell = { text: string; tone?: Tone };
+type GridColumn = { head: string; right?: boolean };
+
+/**
+ * A bordered table as the CLI draws it for list, describe, metrics and the
+ * apply plan: a header row (unless `header` is false), the rows (a cell may
+ * hold several lines) and, under a rule, the footer lines. A long footer
+ * widens the last left-aligned column so the frame stays closed.
+ */
+function grid(columns: GridColumn[], rows: GridCell[][], footer: Seg[][] = [], header = true): Line[] {
+	const widths = columns.map((c, i) =>
+		Math.max(header ? c.head.length : 0, ...rows.flatMap((r) => r[i].text.split('\n').map((l) => l.length)))
+	);
+	const outer = () => widths.reduce((a, w) => a + w, 0) + 3 * widths.length + 1;
+	const footWidth = Math.max(0, ...footer.map((f) => f.reduce((a, s) => a + s.text.length, 0)));
+	const short = footer.length ? footWidth + 4 - outer() : 0;
+	if (short > 0) {
+		const left = columns.map((c) => !c.right).lastIndexOf(true);
+		widths[left < 0 ? columns.length - 1 : left] += short;
+	}
+	const rule = (l: string, m: string, r: string): Line => framed([t(l + widths.map((w) => '─'.repeat(w + 2)).join(m) + r, 'dim')]);
+	const bar = t('│', 'dim');
+	const row = (cells: GridCell[]): Line[] => {
+		const lines = cells.map((c) => c.text.split('\n'));
+		const height = Math.max(...lines.map((l) => l.length));
+		return Array.from({ length: height }, (_, n) =>
+			framed([
+				bar,
+				...cells.flatMap((c, i) => {
+					const text = lines[i][n] ?? '';
+					const pad = t(' '.repeat(widths[i] - text.length));
+					const body = t(text, c.tone);
+					return [t(' '), ...(columns[i].right ? [pad, body] : [body, pad]), t(' '), bar];
+				})
+			])
+		);
+	};
+	const out: Line[] = [rule('┌', '┬', '┐')];
+	if (header) {
+		out.push(...row(columns.map((c) => ({ text: c.head, tone: 'cyan' }))));
+		out.push(rule('├', '┼', '┤'));
+	}
+	for (const r of rows) out.push(...row(r));
+	if (!footer.length) {
+		out.push(rule('└', '┴', '┘'));
+		return out;
+	}
+	out.push(rule('├', '┴', '┤'));
+	const inner = outer() - 4;
+	for (const f of footer) {
+		const used = f.reduce((a, s) => a + s.text.length, 0);
+		out.push(framed([bar, t(' '), ...f, t(' '.repeat(inner - used)), t(' '), bar]));
+	}
+	out.push(framed([t(`└${'─'.repeat(inner + 2)}┘`, 'dim')]));
+	return out;
+}
+
+/** Green, yellow from `warn`, red from `bad`: the colour of a CPU or memory figure. */
+const load = (value: number, warn: number, bad: number): Tone => (value >= bad ? 'err' : value >= warn ? 'warn' : 'ok');
 
 const INTERPRETERS: Record<string, string> = {
 	js: 'node',
@@ -107,7 +171,6 @@ const COMPLETION_INSTALL: Record<string, string> = {
 	elvish: 'pm3 completions elvish >> ~/.config/elvish/rc.elv'
 };
 const NAME_TONES: Tone[] = ['brand', 'cyan', 'ok', 'warn'];
-const SPARKS = '▁▂▃▄▅▆▇█';
 
 function baseName(program: string) {
 	const file = program.split('/').pop() || program;
@@ -125,11 +188,6 @@ function uptime(ms: number) {
 	if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
 	if (s < 86400) return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
 	return `${Math.floor(s / 86400)}d ${Math.floor((s % 86400) / 3600)}h`;
-}
-
-function spark(v: number, max: number) {
-	if (max <= 0) return SPARKS[0];
-	return SPARKS[Math.min(SPARKS.length - 1, Math.max(0, Math.round((v / max) * (SPARKS.length - 1))))];
 }
 
 function between(a: number, b: number) {
@@ -412,7 +470,7 @@ export class Pm3Sim {
 	private error(r: Report): Line[] {
 		if (this.json) return [line(JSON.stringify({ error: r, ok: false }))];
 		const width = Math.min(24, Math.max(0, ...r.details.map(([k]) => k.length)));
-		const out: Line[] = [line(t('✖ pm3: ', 'err'), t(r.message, 'err'))];
+		const out: Line[] = [line(t('× pm3: ', 'err'), t(r.message, 'err'))];
 		for (const [k, v] of r.details) {
 			v.split('\n').forEach((l, i) => out.push(line('  ', t((i === 0 ? k : '').padEnd(width), 'dim'), `  ${l}`)));
 		}
@@ -438,14 +496,14 @@ export class Pm3Sim {
 			const label: Seg[] =
 				o.name !== undefined && o.id !== undefined ? [t(o.name, 'bold'), t(` (${o.id})`, 'dim')] : [t(o.target, 'bold')];
 			if (!o.error) {
-				const segs: Seg[] = [t('✔ ', 'ok'), ...label, t(` ${action}`)];
+				const segs: Seg[] = [t('√ ', 'ok'), ...label, t(` ${action}`)];
 				if (o.ms >= 1) segs.push(t(` in ${o.ms} ms`, 'dim'));
 				if (o.note) segs.push(t(` · ${o.note}`, 'dim'));
 				out.push(segs);
 				continue;
 			}
 			const e = o.error;
-			out.push([t('✖ ', 'err'), ...label, t('  '), t(e.message, 'err')]);
+			out.push([t('× ', 'err'), ...label, t('  '), t(e.message, 'err')]);
 			const width = Math.min(24, Math.max(0, ...e.details.map(([k]) => k.length)));
 			for (const [k, v] of e.details) {
 				v.split('\n').forEach((l, i) => out.push(line('    ', t((i === 0 ? k : '').padEnd(width), 'dim'), `  ${l}`)));
@@ -538,7 +596,7 @@ export class Pm3Sim {
 		}
 		const rest = all.slice(i);
 
-		if (rest[0] === '--version' || rest[0] === '-V') return [line('pm3 0.6.0')];
+		if (rest[0] === '--version' || rest[0] === '-V') return [line('pm3 0.6.1')];
 		if (rest.length === 0 || rest[0] === '--help' || rest[0] === '-h' || rest[0] === 'help') {
 			const sub = rest[0] === 'help' ? rest[1] : undefined;
 			const spec = sub ? findCommand(sub) : undefined;
@@ -1074,8 +1132,13 @@ export class Pm3Sim {
 			['stderr log', logs.stderr],
 			['log rotation', `at ${mb} MiB, keeps 5 gzip archives`]
 		];
-		const width = Math.max(...rows.map(([k]) => k.length));
-		return rows.map(([k, v]) => line(t(k.padStart(width), 'cyan'), `  ${v}`));
+		const tone = (k: string): Tone | undefined => (k === 'name' ? 'bold' : k === 'status' ? (p.running ? 'ok' : 'dim') : undefined);
+		return grid(
+			[{ head: '' }, { head: '' }],
+			rows.map(([k, v]) => [{ text: k, tone: 'dim' }, { text: v, tone: tone(k) }]),
+			[],
+			false
+		);
 	}
 
 	/** Where a process's log files are. */
@@ -1109,35 +1172,23 @@ export class Pm3Sim {
 			];
 		}
 		for (const p of this.procs) if (p.running) p.cpu = Math.max(0, Math.round((p.cpu + (Math.random() - 0.5) * 0.6) * 10) / 10);
-		const maxMem = Math.max(...this.procs.filter((p) => p.running).map((p) => p.mem), 1);
-		type Cell = { text: string; tone?: Tone; right?: boolean };
-		const head = ['ID', 'NAME', 'STATUS', '↺', 'CPU', 'MEM', 'UPTIME', 'PID', 'USER'];
-		const rows: Cell[][] = this.procs.map((p) => {
+		const head = ['ID', 'NAME', 'STATUS', 'RST', 'CPU', 'MEM', 'UPTIME', 'PID', 'USER'];
+		const right = new Set(['ID', 'RST', 'CPU', 'MEM', 'PID']);
+		const dash: GridCell = { text: '-', tone: 'dim' };
+		const rows: GridCell[][] = this.procs.map((p) => {
 			const live = p.running;
 			return [
-				{ text: String(p.id), right: true },
+				{ text: String(p.id), tone: 'dim' },
 				{ text: p.name, tone: 'bold' },
 				{ text: live ? '● running' : '○ stopped', tone: live ? 'ok' : 'dim' },
-				{ text: String(p.restarts), right: true },
-				{ text: live ? `${spark(p.cpu, 100)} ${p.cpu.toFixed(1).padStart(5)}%` : '-' },
-				{ text: live ? `${spark(p.mem, maxMem)} ${`${p.mem.toFixed(1)} MB`.padStart(9)}` : '-' },
-				{ text: live ? uptime(Date.now() - p.startedAt) : '-' },
-				{ text: live ? String(p.pid) : '-' },
-				{ text: live ? this.user : '-' }
+				{ text: String(p.restarts), tone: p.restarts > 0 ? 'warn' : 'dim' },
+				live ? { text: `${p.cpu.toFixed(1)}%`, tone: load(p.cpu, 50, 85) } : dash,
+				live ? { text: `${p.mem.toFixed(1)} MB`, tone: load(p.mem, 512, 2048) } : dash,
+				live ? { text: uptime(Date.now() - p.startedAt) } : dash,
+				live ? { text: String(p.pid) } : dash,
+				live ? { text: this.user } : dash
 			];
 		});
-		const widths = head.map((h, i) => Math.max(h.length, ...rows.map((r) => r[i].text.length)));
-		const out: Line[] = [
-			pre([t(' '), ...head.flatMap((h, i) => [t((i === 0 ? h.padStart(widths[i]) : h.padEnd(widths[i])) + '  ', 'dim')])])
-		];
-		for (const r of rows) {
-			out.push(
-				pre([
-					t(' '),
-					...r.map((c, i) => t((c.right ? c.text.padStart(widths[i]) : c.text.padEnd(widths[i])) + '  ', c.tone))
-				])
-			);
-		}
 		const running = this.procs.filter((p) => p.running);
 		const counts: Seg[] = [];
 		const add = (n: number, label: string, tone: Tone) => {
@@ -1149,8 +1200,12 @@ export class Pm3Sim {
 		add(this.procs.length - running.length, 'stopped', 'dim');
 		const cpu = running.reduce((s, p) => s + p.cpu, 0);
 		const mem = running.reduce((s, p) => s + p.mem, 0);
-		out.push(pre([...counts, t('   '), t('CPU', 'dim'), t(` ${cpu.toFixed(1)}%   `), t('MEM', 'dim'), t(` ${mem.toFixed(1)} MB`)]));
-		return out;
+		const totals = [...counts, t('   CPU ', 'dim'), t(`${cpu.toFixed(1)}%`), t('   MEM ', 'dim'), t(`${mem.toFixed(1)} MB`)];
+		return grid(
+			head.map((h) => ({ head: h, right: right.has(h) })),
+			rows,
+			[totals]
+		);
 	}
 
 	private logs(args: string[], opts: Record<string, string | true>): Line[] {
@@ -1189,7 +1244,7 @@ export class Pm3Sim {
 					...(opts['--timestamp'] ? [t('--:--:-- ', 'dim')] : []),
 					t(p.name.padEnd(width), NAME_TONES[(p.id - 1) % NAME_TONES.length]),
 					t(' '),
-					l.err ? t('┃', 'err') : t('│', 'dim'),
+					l.err ? t('║', 'err') : t('│', 'dim'),
 					t(' '),
 					body
 				]);
@@ -1252,7 +1307,7 @@ export class Pm3Sim {
 							: [
 									t(p.name.padEnd(width), NAME_TONES[(p.id - 1) % NAME_TONES.length]),
 									t(' '),
-									l.err ? t('┃', 'err') : t('│', 'dim'),
+									l.err ? t('║', 'err') : t('│', 'dim'),
 									t(' '),
 									body
 								]
@@ -1297,21 +1352,26 @@ export class Pm3Sim {
 			const d = ts % 86400;
 			return [Math.floor(d / 3600), Math.floor(d / 60) % 60, d % 60].map((x) => String(x).padStart(2, '0')).join(':');
 		};
-		const out: Line[] = [pre([t('TIME (UTC)   CPU            MEM', 'cyan')])];
+		const out: Line[] = [];
 		const shown = samples.slice(-10);
 		if (samples.length > shown.length) out.push(line(t(`… ${samples.length - shown.length} earlier rows (the demo shows the last 10)`, 'dim')));
-		for (const s of shown) {
-			out.push(
-				pre([
-					t(`${clock(s.ts)}     `),
-					t(spark(s.cpu, 100), s.cpu > 85 ? 'err' : s.cpu > 50 ? 'warn' : 'ok'),
-					t(` ${s.cpu.toFixed(1).padStart(6)}%   ${spark(s.mem, maxMem)} ${`${s.mem.toFixed(1)} MB`.padStart(9)}`)
-				])
-			);
-		}
 		const avg = samples.reduce((a, s) => a + s.cpu, 0) / samples.length;
 		const peak = Math.max(...samples.map((s) => s.cpu));
-		out.push(line(t(`${samples.length} samples · CPU avg ${avg.toFixed(1)}% peak ${peak.toFixed(1)}% · MEM peak ${maxMem.toFixed(1)} MB`, 'dim')));
+		out.push(
+			...grid(
+				[{ head: 'TIME (UTC)' }, { head: 'CPU', right: true }, { head: 'MEM', right: true }],
+				shown.map((s) => [
+					{ text: clock(s.ts) },
+					{ text: `${s.cpu.toFixed(1)}%`, tone: load(s.cpu, 50, 85) },
+					{ text: `${s.mem.toFixed(1)} MB`, tone: load(s.mem, 512, 2048) }
+				]),
+				[
+					[t(`${samples.length} samples`, 'dim')],
+					[t('CPU avg ', 'dim'), t(`${avg.toFixed(1)}%`), t(' peak ', 'dim'), t(`${peak.toFixed(1)}%`)],
+					[t('MEM peak ', 'dim'), t(`${maxMem.toFixed(1)} MB`)]
+				]
+			)
+		);
 		return out;
 	}
 
@@ -1335,7 +1395,7 @@ export class Pm3Sim {
 		if (this.json) return [line(JSON.stringify({ ok: true, saved: this.saved.length }))];
 		return [
 			line(
-				t('✔ ', 'ok'),
+				t('√ ', 'ok'),
 				`saved ${this.saved.length} process${this.saved.length === 1 ? '' : 'es'} to ~/.pm3/configs`,
 				t(' · one .kdl file each, the previous set is in ~/.pm3/configs.old', 'dim')
 			)
@@ -1372,17 +1432,17 @@ export class Pm3Sim {
 				const bad = this.missingEnvFiles(this.infra, undefined);
 				results.push({ file, ok: !bad, ...(bad ? { error: bad.message } : {}) });
 				if (bad && !this.json) out.push(...this.error(bad));
-				else out.push(line(t('✔ ', 'ok'), file, t(`  infra file · ${this.infra.map((d) => d.name).join(', ')}`, 'dim')));
+				else out.push(line(t('√ ', 'ok'), file, t(`  infra file · ${this.infra.map((d) => d.name).join(', ')}`, 'dim')));
 				continue;
 			}
 			const s = saved.find((s) => `${s.name}.kdl` === file);
 			if (s) {
 				results.push({ file, ok: true, name: s.name });
-				out.push(line(t('✔ ', 'ok'), file, t(`  ${s.interpreter ?? s.program} · ${s.running ? 'active' : 'saved as stopped'}`, 'dim')));
+				out.push(line(t('√ ', 'ok'), file, t(`  ${s.interpreter ?? s.program} · ${s.running ? 'active' : 'saved as stopped'}`, 'dim')));
 			} else {
 				const error = 'No such file or directory (os error 2)';
 				results.push({ file, ok: false, error });
-				out.push(line(t('✖ ', 'err'), file), line('    ', t(error, 'err')));
+				out.push(line(t('× ', 'err'), file), line('    ', t(error, 'err')));
 			}
 		}
 		const failed = results.filter((r) => !r.ok).length;
@@ -1626,26 +1686,32 @@ export class Pm3Sim {
 
 		const tones = { '+': 'ok', '~': 'warn', '=': 'dim', '-': 'err', '?': 'warn' } as const;
 		const out: Line[] = [line(t(infraFile, 'bold'), t(env ? ` · --env ${env}` : '', 'dim'))];
-		const labels = steps.map((s) => s.name + (s.existing ? ` (${s.existing.id})` : ''));
-		const width = Math.max(0, ...labels.map((l) => l.length));
-		steps.forEach((s, i) => {
+		const rows: GridCell[][] = steps.map((s) => {
 			const keys = s.sign === '+' && s.envKeys.length ? ` (${s.envKeys.join(', ')})` : '';
-			const facts = s.fact + (s.envFile ? ` · env ${s.envFile}${keys}` : '');
-			out.push(line('  ', t(s.sign, tones[s.sign]), ' ', t(labels[i].padEnd(width), 'bold'), t(`  ${facts}`, 'dim')));
-			if (s.sign !== '~') return;
-			for (const c of s.settings) {
-				out.push(line('      ', t(c.setting.padEnd(15), 'dim'), `  ${c.from || '(empty)'} → ${c.to || '(empty)'}`));
+			const lines = [s.fact + (s.envFile ? ` · env ${s.envFile}${keys}` : '')];
+			if (s.sign === '~') {
+				const vars = [
+					...s.vars.added.map((n) => `+${n}`),
+					...s.vars.changed.map((n) => `~${n}`),
+					...s.vars.removed.map((n) => `-${n}`)
+				];
+				const width = Math.max(vars.length ? 9 : 0, ...s.settings.map((c) => c.setting.length));
+				for (const c of s.settings) lines.push(`  ${c.setting.padEnd(width)}  ${c.from || '(empty)'} → ${c.to || '(empty)'}`);
+				if (vars.length) lines.push(`  ${'variables'.padEnd(width)}  ${vars.join(' ')}`);
 			}
-			const names: Seg[] = [
-				...s.vars.added.map((n) => t(` +${n}`, 'ok')),
-				...s.vars.changed.map((n) => t(` ~${n}`, 'warn')),
-				...s.vars.removed.map((n) => t(` -${n}`, 'err'))
+			return [
+				{ text: s.sign, tone: tones[s.sign] },
+				{ text: s.name + (s.existing ? ` (${s.existing.id})` : ''), tone: 'bold' },
+				{ text: lines.join('\n'), tone: s.sign === '=' ? 'dim' : undefined }
 			];
-			if (names.length) out.push(line('      ', t('variables'.padEnd(15), 'dim'), ' ', ...names));
 		});
 		const count = (sign: Step['sign']) => steps.filter((s) => s.sign === sign).length;
 		const deleted = count('-') ? `, ${count('-')} deleted` : '';
-		out.push(line(t(`plan: ${count('+')} new, ${count('~')} changed, ${count('=')} unchanged${deleted}`, 'dim')));
+		out.push(
+			...grid([{ head: ' ' }, { head: 'PROCESS' }, { head: 'CHANGE' }], rows, [
+				[t(`plan: ${count('+')} new, ${count('~')} changed, ${count('=')} unchanged${deleted}`, 'dim')]
+			])
+		);
 
 		if (opts['--dry-run']) {
 			if (this.json) return [line(JSON.stringify({ ok: true, ...head, dry_run: true, plan }))];
@@ -1663,7 +1729,7 @@ export class Pm3Sim {
 		}
 		if (!showPlan) out.length = 0;
 		if (!results.length) {
-			out.push(line(t('✔ ', 'ok'), 'nothing to do: the processes already match the file'));
+			out.push(line(t('√ ', 'ok'), 'nothing to do: the processes already match the file'));
 			return out;
 		}
 		if (showPlan) out.push(line(''));
@@ -1695,7 +1761,7 @@ export class Pm3Sim {
 			this.infra = defs;
 			const applied = this.apply([], {}, defs, false);
 			if (this.json) return applied;
-			return [line(t('✔ ', 'ok'), `${path} written: ${name} (${found[0]})`), ...applied];
+			return [line(t('√ ', 'ok'), `${path} written: ${name} (${found[0]})`), ...applied];
 		}
 
 		const def: Def = { ...base, maxMemory: '512M', cron: '0 3 * * *' };
@@ -1703,14 +1769,14 @@ export class Pm3Sim {
 		const bar = t('│', 'dim');
 		const gap = line(bar);
 		const ask = (question: string, answer: string, aside = ''): Line[] => [
-			line(t('◇', 'ok'), '  ', t(question, 'bold')),
+			line(t('√', 'ok'), '  ', t(question, 'bold')),
 			line(bar, '  ', t(answer), ...(aside ? [t(`  ${aside}`, 'dim')] : [])),
 			gap
 		];
 		const note = (title: string, body: Line[]): Line[] => [
-			line(t('◇', 'ok'), '  ', t(title, 'bold'), t(` ${'─'.repeat(Math.max(4, 44 - title.length))}`, 'dim')),
+			line(t('√', 'ok'), '  ', t(title, 'bold'), t(` ${'─'.repeat(Math.max(4, 44 - title.length))}`, 'dim')),
 			gap,
-			...body.map((l) => pre([t('│  ', 'dim'), ...l])),
+			...body.map((l) => (l[0]?.frame ? framed : pre)([t('│  ', 'dim'), ...l])),
 			gap,
 			line(t(`├${'─'.repeat(47)}`, 'dim')),
 			gap
@@ -1822,7 +1888,7 @@ export class Pm3Sim {
 			};
 			return [line(JSON.stringify(json))];
 		}
-		const out: Line[] = [line(t('✔ ', 'ok'), `${file} written: ${names.join(', ')}`)];
+		const out: Line[] = [line(t('√ ', 'ok'), `${file} written: ${names.join(', ')}`)];
 		for (const [f, vars] of envFiles) {
 			const n = Object.keys(vars).length;
 			out.push(line(t('▲ ', 'warn'), `${this.cwd}/${f} written (${n} variable${n === 1 ? '' : 's'}) · keep it out of git`));

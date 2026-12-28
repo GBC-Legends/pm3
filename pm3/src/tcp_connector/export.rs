@@ -201,7 +201,7 @@ pub fn write(mut processes: Vec<ProcessConfig>, target: &Target) -> Result<()> {
     }
     println!(
         "{} {} written: {}",
-        ui::paint(ui::OK, Color::Green),
+        ui::paint(ui::ok_mark(), Color::Green),
         file.display(),
         processes
             .iter()
@@ -212,7 +212,7 @@ pub fn write(mut processes: Vec<ProcessConfig>, target: &Target) -> Result<()> {
     for (path, vars) in &env_files {
         println!(
             "{} {} written ({} variable{}) · keep it out of git",
-            ui::paint(ui::WARN, Color::Yellow),
+            ui::paint(ui::warn_mark(), Color::Yellow),
             path.display(),
             vars.len(),
             if vars.len() == 1 { "" } else { "s" }
@@ -221,7 +221,7 @@ pub fn write(mut processes: Vec<ProcessConfig>, target: &Target) -> Result<()> {
     for (path, keys) in &missing {
         println!(
             "{} {} does not exist yet; it needs: {}",
-            ui::paint(ui::WARN, Color::Yellow),
+            ui::paint(ui::warn_mark(), Color::Yellow),
             path.display(),
             keys.join(", ")
         );

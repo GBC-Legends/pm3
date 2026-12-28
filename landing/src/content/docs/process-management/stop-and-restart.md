@@ -20,9 +20,9 @@ Each process gets its own result line, with how long it took to stop:
 
 ```text
 $ pm3 stop api web wrker
-✔ api (1) stopped in 412 ms
-✔ web (2) stopped · was not running
-✖ wrker  no process named 'wrker'
+√ api (1) stopped in 412 ms
+√ web (2) stopped · was not running
+× wrker  no process named 'wrker'
     processes  api (1), web (2), worker (3)
     hint: did you mean 'worker'?
 ────────────────────────
@@ -52,7 +52,7 @@ pm3 restart all
 
 ```text
 $ pm3 restart api
-✔ api (1) restarted in 412 ms
+√ api (1) restarted in 412 ms
 ```
 
 `pm3 reload` is an alias of `pm3 restart`. It does not provide a zero-downtime reload.
@@ -66,11 +66,11 @@ pm3 reset api
 pm3 reset all
 ```
 
-`pm3 reset` sets the restart counters of the processes back to zero: the `↺` column of `pm3 list` and the count of quick crashes that leads to `errored`. It does not start, stop or restart anything.
+`pm3 reset` sets the restart counters of the processes back to zero: the `RST` column of `pm3 list` and the count of quick crashes that leads to `errored`. It does not start, stop or restart anything.
 
 ```text
 $ pm3 reset api
-✔ api (1) reset
+√ api (1) reset
 ```
 
 Use it after you fixed the cause of a crash loop. A daemon older than 0.6 does not know `pm3 reset`; the error says to restart it after the update.

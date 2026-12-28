@@ -60,12 +60,12 @@ The daemon writes out its buffered output before the past lines are read, so wha
 
 If you [delete](/docs/process-management/delete/) the only process a `pm3 logs` session follows, the session ends.
 
-Each line starts with the process name in a colour of its own, which stays the same between runs. Lines from standard error are marked with a red `┃` and printed in red; standard output gets a dim `│`:
+Each line starts with the process name in a colour of its own, which stays the same between runs. Lines from standard error are marked with a red `║` and printed in red; standard output gets a dim `│`:
 
 ```text
 api      │ listening on 0.0.0.0:3000
 worker   │ connected to queue
-worker   ┃ retrying job 812: timeout
+worker   ║ retrying job 812: timeout
 ```
 
 ### Options

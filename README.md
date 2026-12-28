@@ -177,19 +177,32 @@ its status, exit code, last stderr lines and log file.
 #### Listing
 
 ```text
- ID  NAME     STATUS          ↺  CPU       MEM          UPTIME   PID    USER
-  1  api      ● running       0  ▂  3.1%   ▅  84.0 MB   2h 4m    4121   app
-  2  worker   ✖ errored (1)  15  -         -            -        -      app
-  3  cron     ○ stopped       0  -         -            -        -      -
-1 running · 1 errored · 1 stopped   CPU 3.1%   MEM 84.0 MB
+┌────┬────────┬───────────────┬─────┬──────┬─────────┬────────┬──────┬──────┐
+│ ID │ NAME   │ STATUS        │ RST │  CPU │     MEM │ UPTIME │  PID │ USER │
+├────┼────────┼───────────────┼─────┼──────┼─────────┼────────┼──────┼──────┤
+│  1 │ api    │ ● running     │   0 │ 3.1% │ 84.0 MB │ 2h 4m  │ 4121 │ app  │
+│  2 │ worker │ × errored (1) │  15 │    - │       - │ -      │    - │ app  │
+│  3 │ cron   │ ○ stopped     │   0 │    - │       - │ -      │    - │ -    │
+├────┴────────┴───────────────┴─────┴──────┴─────────┴────────┴──────┴──────┤
+│ 1 running · 1 errored · 1 stopped   CPU 3.1%   MEM 84.0 MB                 │
+└────────────────────────────────────────────────────────────────────────────┘
 ```
 
 Statuses: `● running`, `○ stopped` (with the code after one of
-`--stop-exit-codes`), `◌ exited (code)` (automatic restarts off),
-`↻ restarting (code)`, `✖ errored (code)`. `PID` and `USER` are hidden on
-terminals narrower than 96 columns. CPU and memory are those of the whole
-process tree: the process, its children and the rest of its process group, so
-`npm start` or a shell wrapper shows what the application really uses.
+`--stop-exit-codes`), `○ exited (code)` (automatic restarts off),
+`◊ restarting (code)`, `× errored (code)`. `RST` counts automatic restarts.
+CPU turns yellow at 50 % and red at 85 %, memory at 512 MB and 2 GB. When the
+table does not fit the terminal, `PID` and `USER` are dropped first, then long
+names are cut. CPU and memory are those of the whole process tree: the
+process, its children and the rest of its process group, so `npm start` or a
+shell wrapper shows what the application really uses.
+
+The frame and marks keep to characters that the console fonts of Windows and
+PuTTY have (Consolas, Lucida Console, Courier New), so nothing turns into an
+empty box over SSH. `TERM=dumb` or a locale without UTF-8 gives plain ASCII
+(`+--+`, `* running`); `PM3_GLYPHS=ascii` or `PM3_GLYPHS=unicode` decides by
+hand. `pm3 describe`, `pm3 metrics` and the `pm3 apply` plan use the same
+frame.
 
 #### Batch commands
 
@@ -198,9 +211,9 @@ process, a summary for three or more targets, and exit with status 1 if any
 target failed:
 
 ```text
-✔ api (1) restarted in 412 ms
-✔ web (2) stopped · was not running
-✖ wrker  no process named 'wrker'
+√ api (1) restarted in 412 ms
+√ web (2) stopped · was not running
+× wrker  no process named 'wrker'
     processes  api (1), web (2), worker (3)
     hint: did you mean 'worker'?
 ```
@@ -214,7 +227,7 @@ Every error is a block: what happened, the details pm3 checked, and hints with
 the command to run next. For example, when the daemon is not running:
 
 ```text
-✖ pm3: the pm3 daemon is not running
+× pm3: the pm3 daemon is not running
   address    127.0.0.1:41235
   cause      Connection refused (os error 111)
   port from  /home/app/.pm3/config.proc (written 2h 4m ago)
@@ -342,9 +355,9 @@ the new settings off, and `pm3 apply` names the command that rewrites them:
 An application that exits on its own is restarted automatically, after a delay
 that starts at 100 ms and doubles up to 15 s. The delay resets after a run lasts
 at least `min_uptime_ms` (1 s). After `max_restarts` (15) consecutive short runs
-PM3 stops trying and `pm3 list` shows `✖ errored`; `pm3 start NAME` or
-`pm3 restart NAME` tries again. The `↺` column counts automatic restarts. `pm3 start --no-autorestart`
-turns restarts off; the process then shows `◌ exited (code)`.
+PM3 stops trying and `pm3 list` shows `× errored`; `pm3 start NAME` or
+`pm3 restart NAME` tries again. The `RST` column counts automatic restarts. `pm3 start --no-autorestart`
+turns restarts off; the process then shows `○ exited (code)`.
 
 - `--restart-delay 5s` (`delay-ms` in KDL) is a floor under that back-off.
 - `--stop-exit-codes 0 2`: an exit with one of these codes means the work is
@@ -435,8 +448,8 @@ reads the directory.
 with status 1 if any is invalid:
 
 ```text
-✔ api.kdl  /usr/bin/node · active
-✖ worker.kdl
+√ api.kdl  /usr/bin/node · active
+× worker.kdl
     line 8: unknown setting 'kill-timout-ms' (did you mean 'kill-timeout-ms'?); settings: exec, args, cwd, active, restart, stop-exit-codes, kill-timeout-ms, max-memory, cron, max-log-size-mb, log-timestamps, log-dir, env-file, infra-file
 2 checked, 1 invalid · pm3 revive and pm3 apply change nothing while a file is invalid
 ```
@@ -509,7 +522,7 @@ output line by line. The daemon flushes its buffers before the past lines are
 read, so recent output appears at once.
 
 Each line is prefixed with `name │` in a stable colour per process; stderr lines
-are marked with a red `┃`. Options: `-n`/`--lines N` (past lines per stream,
+are marked with a red `║`. Options: `-n`/`--lines N` (past lines per stream,
 default 25), `--err` or `--out` (one stream), `-t`/`--timestamp` (`HH:MM:SS`
 UTC on live lines), `--nostream` (print the tail and exit) and `--raw` (no
 prefix).

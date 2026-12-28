@@ -28,14 +28,14 @@ pm3 start app.js --name api -- --name x    # app.js gets --name x
 
 ```text
 $ pm3 start --name api server.js
-✔ api (1) started in 9 ms
+√ api (1) started in 9 ms
 ```
 
 After the process is spawned, `pm3 start` watches it for about a second. If it exits in that time — a missing module, a port in use, a syntax error — you get the reason at once instead of a process that keeps restarting in the background:
 
 ```text
-✔ api (1) started in 9 ms
-✖ pm3: api exited right after it started
+√ api (1) started in 9 ms
+× pm3: api exited right after it started
   status       restarting
   exit code    1
   last stderr  Error: listen EADDRINUSE: address already in use :::3000
@@ -160,7 +160,7 @@ Starting a process does not save it. Run [`pm3 save`](/docs/process-management/s
 
 ## Automatic restarts
 
-When a process exits on its own, PM3 starts it again. The first restart waits 100 ms and the wait doubles after each quick exit, up to 15 seconds. A run that lasts longer than a second resets the count. After 15 quick exits in a row the process is marked `errored` and left alone until you run `pm3 restart`. `pm3 list` shows the number of restarts in the `↺` column.
+When a process exits on its own, PM3 starts it again. The first restart waits 100 ms and the wait doubles after each quick exit, up to 15 seconds. A run that lasts longer than a second resets the count. After 15 quick exits in a row the process is marked `errored` and left alone until you run `pm3 restart`. `pm3 list` shows the number of restarts in the `RST` column.
 
 Each part of this can be changed when you start the process:
 
@@ -175,7 +175,7 @@ pm3 start once.sh --no-autorestart
 - `--stop-exit-codes 0 2` (or `0,2`) lists exit codes that mean the program is done. Such an exit is not restarted: the process is shown as `○ stopped` with its code. Other exits are restarted as usual.
 - `--no-autorestart` turns restarts off: the process is shown as `exited` with its exit code instead.
 
-`pm3 reset NAME` (or `all`) sets the restart counters back to zero. It starts and stops nothing; use it after you fixed the cause of a crash loop, so the `↺` column and the give-up count start fresh.
+`pm3 reset NAME` (or `all`) sets the restart counters back to zero. It starts and stops nothing; use it after you fixed the cause of a crash loop, so the `RST` column and the give-up count start fresh.
 
 Every restart has a reason. `pm3 describe` shows the last one, and the process's stdout log gets a line with it:
 
@@ -237,28 +237,30 @@ pm3 describe api
 `pm3 describe` (alias `show`) prints one process's status, last exit, the reason of its last restart, CPU and memory, command line, working directory, the names of its environment variables (not their values), its `.env` file, its restart settings, memory limit and schedule, and its log files:
 
 ```text
-        name  api
-          id  1
-      status  running
-         pid  4121
-     started  2026-12-27 11:02 (2h 4m ago)
-    restarts  2
-   last exit  1
-last restart  exited with code 1 · 2h 4m ago
-         cpu  12.0% (first process 0.1%)
-      memory  120.4 MiB for 3 processes (first one 3.3 MiB)
-        user  deploy
-     command  /usr/bin/npm start
-         cwd  /srv/api
-         env  HOME, LANG, PATH, PORT, USER
-    env file  /home/deploy/.pm3/processes/api/.env
- autorestart  true (max 15 quick restarts, min uptime 1000 ms)
-  max memory  500M (restart after 3 samples in a row above it)
-        cron  0 3 * * * · next 2026-12-28 03:00
-kill timeout  5000 ms
-  stdout log  /home/deploy/.pm3/processes/api/stdout.log
-  stderr log  /home/deploy/.pm3/processes/api/stderr.log
-log rotation  at 10 MiB, keeps 5 gzip archives
+┌──────────────┬──────────────────────────────────────────────────┐
+│ name         │ api                                              │
+│ id           │ 1                                                │
+│ status       │ running                                          │
+│ pid          │ 4121                                             │
+│ started      │ 2026-12-27 11:02 (2h 4m ago)                     │
+│ restarts     │ 2                                                │
+│ last exit    │ 1                                                │
+│ last restart │ exited with code 1 · 2h 4m ago                   │
+│ cpu          │ 12.0% (first process 0.1%)                       │
+│ memory       │ 120.4 MiB for 3 processes (first one 3.3 MiB)    │
+│ user         │ deploy                                           │
+│ command      │ /usr/bin/npm start                               │
+│ cwd          │ /srv/api                                         │
+│ env          │ HOME, LANG, PATH, PORT, USER                     │
+│ env file     │ /home/deploy/.pm3/processes/api/.env             │
+│ autorestart  │ true (max 15 quick restarts, min uptime 1000 ms) │
+│ max memory   │ 500M (restart after 3 samples in a row above it) │
+│ cron         │ 0 3 * * * · next 2026-12-28 03:00                │
+│ kill timeout │ 5000 ms                                          │
+│ stdout log   │ /home/deploy/.pm3/processes/api/stdout.log       │
+│ stderr log   │ /home/deploy/.pm3/processes/api/stderr.log       │
+│ log rotation │ at 10 MiB, keeps 5 gzip archives                 │
+└──────────────┴──────────────────────────────────────────────────┘
 ```
 
-`cpu` and `memory` are for the whole process tree; the part of the first process is shown when there are more. A process killed by a signal shows `last exit  killed by signal 9`.
+`cpu` and `memory` are for the whole process tree; the part of the first process is shown when there are more. For a process killed by a signal, `last exit` shows `killed by signal 9`.
