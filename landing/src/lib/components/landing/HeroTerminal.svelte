@@ -2,99 +2,72 @@
 	import { onMount } from 'svelte';
 
 	// A short session replayed in the hero. Commands are real pm3 commands; the
-	// table is drawn like the CLI's own `pm3 list`: a frame, the same columns
-	// and the totals in its last row.
+	// tree is drawn like the CLI's own `pm3 ls` at 80 columns: a frame, a line
+	// per project, its process, cluster and job, and the totals in the last row.
 	const steps: { cmd: string; list?: boolean }[] = [
-		{ cmd: 'pm3 start --name api ./server.js' },
-		{ cmd: 'pm3 start --name worker ./bin/worker' },
-		{ cmd: 'pm3 start --name cron-sync ./bin/sync' },
-		{ cmd: 'pm3 stop cron-sync' },
-		{ cmd: 'pm3 list', list: true },
-		{ cmd: 'pm3 save' }
+		{ cmd: 'cd ~/shop' },
+		{ cmd: 'pm3 up' },
+		{ cmd: 'pm3 ls', list: true }
 	];
 
 	type Seg = { text: string; cls?: string };
 
 	const DIM = 'text-ink-300';
 	const OK = 'text-accent-400';
-	const columns: { head: string; right?: boolean }[] = [
-		{ head: 'ID', right: true },
-		{ head: 'NAME' },
-		{ head: 'STATUS' },
-		{ head: 'RST', right: true },
-		{ head: 'CPU', right: true },
-		{ head: 'MEM', right: true },
-		{ head: 'UPTIME' },
-		{ head: 'PID', right: true },
-		{ head: 'USER' }
+	const W = 'text-white';
+	// Column widths of ID, NAME, STATUS, CPU, MEM, UPTIME.
+	const widths = [3, 18, 13, 5, 8, 11];
+	const right = [false, false, false, true, true, false];
+	const inner = widths.reduce((a, w) => a + w, 0) + 3 * widths.length - 3;
+	const rule = (l: string, m: string, r: string): Seg[] => [{ text: l + widths.map((w) => '─'.repeat(w + 2)).join(m) + r, cls: DIM }];
+	const len = (segs: Seg[]) => segs.reduce((a, s) => a + s.text.length, 0);
+	const row = (cells: Seg[][]): Seg[] => [
+		{ text: '│', cls: DIM },
+		...cells.flatMap((c, i) => {
+			const pad = { text: ' '.repeat(widths[i] - len(c)) };
+			return [{ text: ' ' }, ...(right[i] ? [pad, ...c] : [...c, pad]), { text: ' ' }, { text: '│', cls: DIM }];
+		})
 	];
-	const dash: Seg = { text: '-', cls: DIM };
-	const rows: Seg[][] = [
-		[
-			{ text: '1', cls: DIM },
-			{ text: 'api', cls: 'text-white' },
-			{ text: '● running', cls: OK },
-			{ text: '0', cls: DIM },
-			{ text: '0.7%', cls: OK },
-			{ text: '38.4 MB', cls: OK },
-			{ text: '3d 2h' },
-			{ text: '41822' },
-			{ text: 'deploy' }
-		],
-		[
-			{ text: '2', cls: DIM },
-			{ text: 'worker', cls: 'text-white' },
-			{ text: '● running', cls: OK },
-			{ text: '0', cls: DIM },
-			{ text: '2.2%', cls: OK },
-			{ text: '61.2 MB', cls: OK },
-			{ text: '3d 2h' },
-			{ text: '41830' },
-			{ text: 'deploy' }
-		],
-		[{ text: '3', cls: DIM }, { text: 'cron-sync', cls: 'text-white' }, { text: '○ stopped', cls: DIM }, { text: '0', cls: DIM }, dash, dash, dash, dash, dash]
+	const wide = (l: Seg[], r: Seg[]): Seg[] => [{ text: '│ ', cls: DIM }, ...l, { text: ' '.repeat(inner - len(l) - len(r)) }, ...r, { text: ' │', cls: DIM }];
+	const branch = (b: string, name: string, note = ''): Seg[] => [
+		{ text: b, cls: DIM },
+		{ text: name, cls: W },
+		...(note ? [{ text: note, cls: DIM }] : [])
 	];
-	const totals: Seg[] = [
-		{ text: '2 running', cls: OK },
-		{ text: ' · ', cls: DIM },
-		{ text: '1 stopped', cls: DIM },
-		{ text: '   CPU ', cls: DIM },
-		{ text: '2.9%' },
-		{ text: '   MEM ', cls: DIM },
-		{ text: '99.6 MB' }
+	const copy = (k: number, last: boolean): Seg[] =>
+		row([
+			[{ text: `2:${k}`, cls: DIM }],
+			branch(last ? '│  └─ ' : '│  ├─ ', `web:${k}`, `  :${3000 + k}`),
+			[{ text: '● healthy', cls: OK }],
+			[{ text: ['3.8%', '3.6%', '3.9%', '3.6%'][k], cls: OK }],
+			[{ text: ['77.9 MB', '76.1 MB', '78.4 MB', '78.1 MB'][k], cls: OK }],
+			[{ text: k === 1 ? '41m 12s' : '2d 4h' }]
+		]);
+	const lines: Seg[][] = [
+		rule('┌', '┬', '┐'),
+		row(['ID', 'NAME', 'STATUS', 'CPU', 'MEM', 'UPTIME'].map((h) => [{ text: h, cls: 'text-cyan-300' }])),
+		rule('├', '┴', '┤'),
+		wide([{ text: 'shop', cls: W }], [{ text: '5/5 up', cls: OK }, { text: ' · 18.0% · 398.7 MB' }]),
+		rule('├', '┬', '┤'),
+		row([[{ text: '1', cls: DIM }], branch('├─ ', 'api'), [{ text: '● running', cls: OK }], [{ text: '3.1%', cls: OK }], [{ text: '88.2 MB', cls: OK }], [{ text: '2d 4h' }]]),
+		row([
+			[{ text: '2', cls: DIM }],
+			branch('├─ ', 'web', '  cluster ×4'),
+			[{ text: '● 4/4 healthy', cls: OK }],
+			[{ text: '14.9%', cls: OK }],
+			[{ text: '310.5 MB', cls: OK }],
+			[{ text: '2d 4h' }]
+		]),
+		...[0, 1, 2, 3].map((k) => copy(k, k === 3)),
+		row([[{ text: '3', cls: DIM }], branch('└─ ', 'backup', '  job'), [{ text: '√ ok 03:00', cls: OK }], [{ text: '-', cls: DIM }], [{ text: '-', cls: DIM }], [{ text: 'next 4h 12m' }]]),
+		rule('├', '┴', '┤'),
+		wide(
+			[{ text: '1 project' }, { text: ' · ', cls: DIM }, { text: '5 running', cls: OK }, { text: ' · ', cls: DIM }, { text: '1 job' }],
+			[{ text: 'CPU ', cls: DIM }, { text: '18.0%' }, { text: '  MEM ', cls: DIM }, { text: '398.7 MB' }]
+		),
+		[{ text: `└${'─'.repeat(inner + 2)}┘`, cls: DIM }]
 	];
-
-	// The table as lines of coloured pieces, frame included. Like pm3 on a
-	// narrow terminal, the narrow one leaves out PID and USER.
-	function table(count: number): Seg[][] {
-		const cols = columns.slice(0, count);
-		const cells = rows.map((r) => r.slice(0, count));
-		const widths = cols.map((c, i) => Math.max(c.head.length, ...cells.map((r) => r[i].text.length)));
-		const inner = widths.reduce((a, w) => a + w, 0) + 3 * widths.length - 3;
-		const rule = (l: string, m: string, r: string): Seg[] => [{ text: l + widths.map((w) => '─'.repeat(w + 2)).join(m) + r, cls: DIM }];
-		const row = (line: Seg[]): Seg[] => [
-			{ text: '│', cls: DIM },
-			...line.flatMap((c, i) => {
-				const pad = { text: ' '.repeat(widths[i] - c.text.length) };
-				return [{ text: ' ' }, ...(cols[i].right ? [pad, c] : [c, pad]), { text: ' ' }, { text: '│', cls: DIM }];
-			})
-		];
-		const used = totals.reduce((a, s) => a + s.text.length, 0);
-		return [
-			rule('┌', '┬', '┐'),
-			row(cols.map((c) => ({ text: c.head, cls: 'text-cyan-300' }))),
-			rule('├', '┼', '┤'),
-			...cells.map(row),
-			rule('├', '┴', '┤'),
-			[{ text: '│ ', cls: DIM }, ...totals, { text: ' '.repeat(inner - used) }, { text: ' │', cls: DIM }],
-			[{ text: `└${'─'.repeat(inner + 2)}┘`, cls: DIM }]
-		];
-	}
-	// The full table where the terminal is wide (sm to xl), the narrow one elsewhere.
-	const tables = [
-		{ lines: table(columns.length), cls: 'hidden sm:block xl:hidden' },
-		{ lines: table(columns.length - 2), cls: 'sm:hidden xl:block' }
-	];
+	const tables = [{ lines, cls: '' }];
 
 	// Server-rendered and no-JS state: the whole session, already played.
 	let step = $state(steps.length);

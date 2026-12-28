@@ -71,9 +71,15 @@ The account must already exist and have a home directory. Each account gets its 
 
 ## Coming from an older PM3
 
-Earlier versions ran PM3 as a per-user systemd *user* unit (`/etc/systemd/user/pm3.service`). The installer detects this for the selected account: it saves the running processes, disables the old unit, and starts `pm3-USER.service` using the **same** `~/.pm3` directory. If migration fails, the old service is restored. Other accounts can be migrated one at a time by running the installer with their `--user`.
+Servers on 0.2 to 0.6 update by running the installer again; see [Updating](/docs/getting-started/updating/).
 
-The old `/usr/bin/pm3/pm3` path keeps working and forwards to the new CLI.
+pm3 0.1 ran as a per-user systemd *user* unit (`/etc/systemd/user/pm3.service`). This installer no longer moves such a server; it stops with:
+
+```text
+this server runs pm3 0.1; update it with the 0.6.1 installer first (curl -fsSL https://raw.githubusercontent.com/StegailoDev/pm3/v0.6.1/install.sh | sudo sh -s -- --yes --version v0.6.1), then install this release
+```
+
+Install 0.6.1 first, which moves the processes to `pm3-USER.service`, then this release. See [Updating from 0.1](/docs/getting-started/updating/#updating-from-01).
 
 ## Shell completions
 

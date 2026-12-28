@@ -5,7 +5,8 @@ mod utils;
 
 use crate::tcp_connector::Result;
 use crate::tcp_connector::{
-    apply, batch, check, describe, export, import, init, logs, metrics, monitor, start, status,
+    apply, batch, check, describe, export, import, init, logs, metrics, monitor, project, start,
+    status,
 };
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use pm3_common::protocol::{Command, ErrorReport};
@@ -46,14 +47,17 @@ pub enum Commands {
     /// Stop processes (SIGTERM, then SIGKILL after kill-timeout)
     Stop(TargetArgs),
     /// Restart processes; also starts stopped or errored ones
-    #[command(alias = "reload")]
     Restart(TargetArgs),
+    /// Restart one instance at a time, each after the one before is ready
+    Reload(TargetArgs),
+    /// Run a cluster with this many instances: 6, +2 or -1
+    Scale(ScaleArgs),
     /// Stop processes and forget them (logs stay on disk)
     #[command(aliases = ["remove", "rm"])]
     Delete(DeleteArgs),
-    /// Show every process
+    /// Show every project, process, job and cluster
     #[command(aliases = ["ls", "status"])]
-    List,
+    List(ListArgs),
     /// Show past and live output
     Logs(LogsArgs),
     /// Show recent CPU/RAM samples for one process
@@ -74,8 +78,14 @@ pub enum Commands {
     Revive,
     /// Write infra.pm3.kdl step by step: what to run, restarts, limits, schedule
     Init(InitArgs),
-    /// Make the processes match infra.pm3.kdl: show the plan, then carry it out
-    Apply(ApplyArgs),
+    /// Bring a project up as infra.pm3.kdl says: show the plan, then carry it out
+    #[command(alias = "apply")]
+    Up(ApplyArgs),
+    /// Stop a project (dependents first); --delete also forgets it
+    Down(DownArgs),
+    /// Jobs: run one now, see its runs, or stop the current run
+    #[command(subcommand)]
+    Job(JobCommand),
     /// Write infra.pm3.kdl from the processes pm3 has now
     Export(ExportArgs),
     /// Check the saved definitions (or an infra.pm3.kdl) without the daemon
@@ -87,6 +97,8 @@ pub enum Commands {
     Monit,
     /// Print a shell completion script (bash, zsh, fish, powershell, elvish)
     Completions(CompletionsArgs),
+    /// Install the latest release (or TAG) with its install.sh
+    Update(UpdateArgs),
 }
 
 #[derive(Args, Debug)]
@@ -148,6 +160,12 @@ pub struct StartArgs {
     /// How long stop waits after SIGTERM before SIGKILL (e.g. 10s, 500ms; default 5s)
     #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
     kill_timeout: Option<Duration>,
+    /// Run this many copies as a cluster (instance k gets PM3_INSTANCE=k)
+    #[arg(long, short = 'i', value_name = "N", value_parser = clap::value_parser!(u32).range(1..=pm3_common::config::MAX_INSTANCES as i64))]
+    instances: Option<u32>,
+    /// The port it listens on; instance k of a cluster gets PORT = port + k
+    #[arg(long, short = 'p', value_name = "PORT", value_parser = clap::value_parser!(u16).range(1..))]
+    port: Option<u16>,
     /// Return at once instead of watching the first second for a crash
     #[arg(long)]
     no_wait: bool,
@@ -155,8 +173,61 @@ pub struct StartArgs {
 
 #[derive(Args, Debug)]
 pub struct TargetArgs {
-    /// Process names or ids, or `all`
+    /// Names or ids, `@project`, `project/name`, `name:k` (one instance), or `all`
     targets: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct ListArgs {
+    /// Only these: names, ids, `@project`
+    pub targets: Vec<String>,
+    /// One line per entity: clusters without their instances
+    #[arg(long)]
+    pub compact: bool,
+    /// No tree: one line per copy, with its project
+    #[arg(long, conflicts_with = "compact")]
+    pub flat: bool,
+    /// Only the projects, with their counts
+    #[arg(long, conflicts_with_all = ["compact", "flat"])]
+    pub projects: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct ScaleArgs {
+    /// The cluster: name or id
+    pub target: String,
+    /// The number of instances: 6, +2 or -1
+    #[arg(allow_hyphen_values = true)]
+    pub count: String,
+}
+
+#[derive(Args, Debug)]
+pub struct DownArgs {
+    /// The project (default: the one of ./infra.pm3.kdl)
+    pub project: Option<String>,
+    /// Also forget its entities and the project (logs stay on disk)
+    #[arg(long)]
+    pub delete: bool,
+    /// The project file, when the project is not named
+    #[arg(long, short, value_name = "FILE", conflicts_with = "project")]
+    pub file: Option<PathBuf>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum JobCommand {
+    /// Run the job now, outside its schedule
+    Run(JobArgs),
+    /// Show its last runs: when, how long, exit code
+    #[command(alias = "runs")]
+    History(JobArgs),
+    /// Stop the run in progress
+    Cancel(JobArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct JobArgs {
+    /// The job: name or id
+    pub job: String,
 }
 
 #[derive(Args, Debug)]
@@ -214,6 +285,9 @@ pub struct LogsArgs {
     /// With --grep: ignore case
     #[arg(short = 'i', long, requires = "grep")]
     pub ignore_case: bool,
+    /// One run of a job: `last`, `-2` (the one before last), or its number
+    #[arg(long, value_name = "RUN", allow_hyphen_values = true, conflicts_with_all = ["since", "grep"])]
+    pub run: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -221,7 +295,7 @@ pub struct InitArgs {
     /// The infra file to write
     #[arg(default_value = pm3_common::infra::FILE_NAME)]
     pub file: PathBuf,
-    /// Add a process to the file that exists, without asking what to do with it
+    /// Add an entity to the project file that exists
     #[arg(long)]
     pub add: bool,
     /// Take every default without asking (also without a terminal)
@@ -240,7 +314,7 @@ pub struct ApplyArgs {
     /// Show the plan and change nothing
     #[arg(long)]
     pub dry_run: bool,
-    /// Delete processes of this file that are no longer in it
+    /// Delete entities of this project that are no longer in the file
     #[arg(long)]
     pub prune: bool,
     /// Also restart processes whose definition did not change (new code)
@@ -268,12 +342,18 @@ pub struct ExportArgs {
     /// Replace files that exist
     #[arg(long)]
     pub force: bool,
+    /// Write every setting, also those that have their default
+    #[arg(long)]
+    pub full: bool,
 }
 
 #[derive(Args, Debug)]
 pub struct CheckArgs {
     /// Files to check, also infra.pm3.kdl (default: every ~/.pm3/configs/*.kdl)
     pub files: Vec<PathBuf>,
+    /// Print the project file (default ./infra.pm3.kdl) with every setting pm3 will use
+    #[arg(long)]
+    pub effective: bool,
 }
 
 #[derive(Args, Debug)]
@@ -304,6 +384,22 @@ pub struct ImportArgs {
     /// With --to: replace files that exist
     #[arg(long, requires = "to")]
     pub force: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct UpdateArgs {
+    /// Only say whether a newer release is out
+    #[arg(long)]
+    pub check: bool,
+    /// A release tag to install instead of the latest, such as v0.7.1
+    #[arg(value_name = "TAG")]
+    pub tag: Option<String>,
+    /// Show what would be downloaded and run, and change nothing
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Do not ask first (for cron or a deploy script)
+    #[arg(long, short)]
+    pub yes: bool,
 }
 
 #[derive(Args, Debug)]
@@ -367,6 +463,9 @@ const START_FLAGS: &[(&str, Option<char>, bool)] = &[
     ("cron", None, true),
     ("log-dir", None, true),
     ("timeout", None, true),
+    // Not `--port`: after the program it stays the program's own
+    // (`pm3 start server.js --port 3000`); pm3's goes before the program.
+    ("instances", Some('i'), true),
     ("no-autorestart", None, false),
     ("log-timestamps", None, false),
     ("no-wait", None, false),
@@ -463,6 +562,8 @@ fn reparse_start(mut cli: Cli) -> Cli {
     args.log_timestamps |= l.log_timestamps;
     args.log_dir = l.log_dir.or(args.log_dir.take());
     args.no_wait |= l.no_wait;
+    args.instances = l.instances.or(args.instances);
+    args.port = l.port.or(args.port);
     cli.json |= late.json;
     cli.no_color |= late.no_color;
     cli.timeout = late.timeout.or(cli.timeout);
@@ -509,10 +610,24 @@ fn dispatch(cmd: Commands) -> Result<()> {
             cron: args.cron,
             log_timestamps: args.log_timestamps,
             log_dir: args.log_dir,
+            instances: args.instances,
+            port: args.port,
             wait: !args.no_wait,
         }),
         Commands::Stop(a) => batch::run_targets("stop", a.targets, false),
         Commands::Restart(a) => batch::run_targets("restart", a.targets, false),
+        Commands::Reload(a) => project::reload(a.targets),
+        Commands::Scale(a) => project::scale(a.target, a.count),
+        Commands::Down(a) => project::down(a.project, a.file, a.delete),
+        Commands::Job(JobCommand::Run(a)) => {
+            project::job(pm3_common::protocol::JobAction::Run, a.job)
+        }
+        Commands::Job(JobCommand::History(a)) => {
+            project::job(pm3_common::protocol::JobAction::History, a.job)
+        }
+        Commands::Job(JobCommand::Cancel(a)) => {
+            project::job(pm3_common::protocol::JobAction::Cancel, a.job)
+        }
         Commands::Delete(a) => batch::run_targets("delete", a.targets, a.yes),
         Commands::Flush(a) => batch::run_targets("flush", a.targets, false),
         Commands::Reset(a) => batch::run_targets("reset", a.targets, false),
@@ -538,7 +653,15 @@ fn dispatch(cmd: Commands) -> Result<()> {
             }
             Ok(())
         }
-        Commands::List => status::list(),
+        Commands::List(a) => status::list(status::ListOptions {
+            targets: a.targets,
+            compact: a.compact,
+            flat: a.flat,
+            projects: a.projects,
+        }),
+        Commands::Logs(a) if a.run.is_some() => {
+            logs::search::run_of(&a.programs, a.run.as_deref().unwrap_or("last"), a.raw)
+        }
         Commands::Logs(a) if a.since.is_some() || a.grep.is_some() => {
             logs::search::run(logs::search::SearchOptions {
                 targets: a.programs,
@@ -567,7 +690,7 @@ fn dispatch(cmd: Commands) -> Result<()> {
         }),
         Commands::Metrics(a) => metrics::request_metrics(a.program, a.since),
         Commands::Describe(a) => describe::describe_program(a.program),
-        Commands::Apply(a) => apply::run(apply::ApplyOptions {
+        Commands::Up(a) => apply::run(apply::ApplyOptions {
             file: a.file,
             env: a.env,
             prune: a.prune,
@@ -582,10 +705,11 @@ fn dispatch(cmd: Commands) -> Result<()> {
                 file: a.file,
                 with_env: a.with_env,
                 force: a.force,
+                full: a.full,
             },
             only: a.only,
         }),
-        Commands::Check(a) => check::run(a.files),
+        Commands::Check(a) => check::run(a.files, a.effective),
         Commands::Import(a) => import::run(import::ImportOptions {
             apps: a.apps,
             dry_run: a.dry_run,
@@ -597,10 +721,17 @@ fn dispatch(cmd: Commands) -> Result<()> {
                 file,
                 with_env: a.with_env,
                 force: a.force,
+                full: false,
             }),
         }),
         Commands::Monit => monitor::open_monitor()
             .map_err(|e| ErrorReport::new("the monitor stopped").detail("cause", e)),
+        Commands::Update(a) => tcp_connector::update::run(tcp_connector::update::UpdateOptions {
+            version: a.tag,
+            check: a.check,
+            dry_run: a.dry_run,
+            yes: a.yes,
+        }),
         Commands::Completions(a) => {
             clap_complete::generate(a.shell, &mut Cli::command(), "pm3", &mut std::io::stdout());
             Ok(())

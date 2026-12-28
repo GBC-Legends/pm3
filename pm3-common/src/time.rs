@@ -1,9 +1,11 @@
 //! Wall-clock time without a date library: the server's local time (for cron
 //! schedules and log timestamps) and ISO 8601 text.
 //!
-//! On Unix local time comes from `localtime_r`, so it follows `TZ` or
-//! `/etc/localtime` like the rest of the system. Elsewhere it is UTC.
+//! Local time follows `TZ` or `/etc/localtime` like the rest of the system,
+//! read by [`crate::tz`] once per process. Without either it is UTC.
 
+use crate::tz::Zone;
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// A moment as a calendar shows it.
@@ -81,29 +83,25 @@ pub fn at_offset(unix: i64, offset: i32) -> Civil {
     }
 }
 
+/// The server's time zone, read once, and a warning if it fell back to UTC.
+fn local_state() -> &'static (Zone, Option<String>) {
+    static LOCAL: OnceLock<(Zone, Option<String>)> = OnceLock::new();
+    LOCAL.get_or_init(Zone::local)
+}
+
+/// The server's time zone (see [`Zone::local`]).
+pub fn local_zone() -> &'static Zone {
+    &local_state().0
+}
+
+/// Why the server's time zone fell back to UTC, if it did (for `describe`).
+pub fn local_zone_warning() -> Option<&'static str> {
+    local_state().1.as_deref()
+}
+
 /// `unix` seconds in the server's time zone.
 pub fn local(unix: i64) -> Civil {
-    #[cfg(unix)]
-    {
-        // SAFETY: localtime_r only writes the `tm` it is given.
-        unsafe {
-            let t = unix as libc::time_t;
-            let mut tm: libc::tm = std::mem::zeroed();
-            if !libc::localtime_r(&t, &mut tm).is_null() {
-                return Civil {
-                    year: tm.tm_year + 1900,
-                    month: (tm.tm_mon + 1) as u32,
-                    day: tm.tm_mday as u32,
-                    hour: tm.tm_hour as u32,
-                    minute: tm.tm_min as u32,
-                    second: tm.tm_sec.min(59) as u32,
-                    weekday: tm.tm_wday as u32,
-                    offset: tm.tm_gmtoff as i32,
-                };
-            }
-        }
-    }
-    at_offset(unix, 0)
+    local_zone().civil(unix)
 }
 
 /// `2026-12-27T14:03:05.123+03:00` (`Z` for UTC).

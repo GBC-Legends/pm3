@@ -1,8 +1,10 @@
+use super::jobs::{self, CurrentRun, JobState, OtherRun, Outcome, RunRecord, Trigger};
 use super::proc_tree::{Sampler, TreeStats, uid_of};
 use crate::logging::logging_service::LoggingService;
 use crate::metrics::metrics_service::MetricsLog;
 use crate::metrics::metrics_service::MetricsService;
 use crate::models::pm3_config::PmProcessConfig;
+use crate::scheduler::{self, Fired, Key, Purpose};
 use crate::utils::get_process_users::username_by_user_id;
 use crate::utils::pm3_safe_cfg_handler;
 use pm3_common::config::format_size;
@@ -38,6 +40,10 @@ pub enum RestartReason {
     Cron(String),
     Apply,
     ByHand,
+    /// `pm3 reload`, one instance after another.
+    Reload,
+    /// The health check failed `retries` times in a row.
+    Unhealthy(String),
 }
 
 impl std::fmt::Display for RestartReason {
@@ -54,8 +60,10 @@ impl std::fmt::Display for RestartReason {
                 format_size(*limit)
             ),
             Self::Cron(expr) => write!(f, "cron \"{expr}\""),
-            Self::Apply => f.write_str("pm3 apply"),
+            Self::Apply => f.write_str("pm3 up"),
             Self::ByHand => f.write_str("pm3 restart"),
+            Self::Reload => f.write_str("pm3 reload"),
+            Self::Unhealthy(why) => write!(f, "unhealthy: {why}"),
         }
     }
 }
@@ -86,7 +94,13 @@ pub fn signal_name(sig: i32) -> String {
 
 #[derive(Debug)]
 pub struct PmProcess {
+    /// Unique per copy: logs and metrics are kept under it. The same as
+    /// `id` except for instances k > 0 of a cluster.
     pub idx: u64,
+    /// The entity's id, shared by every instance of a cluster.
+    pub id: u64,
+    /// `Some(k)` for instance k of a cluster.
+    pub instance: Option<u32>,
     pub proc_name: Arc<str>,
     inner: Mutex<PmProcessInner>,
     /// Held while the application is stopped and started again, so two
@@ -96,6 +110,8 @@ pub struct PmProcess {
 
 #[derive(Debug)]
 struct PmProcessInner {
+    /// The runner's key of this copy, for its timers.
+    idx: u64,
     config: PmProcessConfig,
     handle: Option<Child>,
     process_status: PmProcessStatus,
@@ -127,6 +143,41 @@ struct PmProcessInner {
     /// Consecutive exits that happened before `min_uptime`.
     fast_exits: u32,
     restart_at: Option<Instant>,
+    /// What the health check says of the current run.
+    health_state: HealthState,
+    /// A job's schedule, history and runs.
+    job: Option<JobState>,
+    /// Why the last check failed, for `pm3 describe`.
+    health_note: Option<String>,
+    /// Results in a row of the current run's checks.
+    health_tally: super::health::Tally,
+    /// Counts the runs, so a check's result goes to the run it checked.
+    health_run: u64,
+    health_started: Option<Instant>,
+    /// The sd_notify socket of the current run (`health "notify"`).
+    #[cfg(target_os = "linux")]
+    notify: Option<tokio::net::UnixDatagram>,
+}
+
+/// The health of a run: `None` when the process has no check.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum HealthState {
+    #[default]
+    None,
+    Starting,
+    Healthy,
+    Unhealthy,
+}
+
+impl HealthState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Starting => "starting",
+            Self::Healthy => "healthy",
+            Self::Unhealthy => "unhealthy",
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -153,6 +204,8 @@ pub enum PmProcessStatus {
 
 #[derive(Debug, Default)]
 pub struct PmProcessStatusInfo {
+    /// Facts of the entity for `pm3 ls`: kind, project, instance, port...
+    extra: Vec<(&'static str, String)>,
     id: u64,
     name: String,
     status: PmProcessStatus,
@@ -237,6 +290,9 @@ impl PmProcessStatusInfo {
         if let Some(user) = &self.user {
             push_kv(&mut s, "user", user);
         }
+        for (k, v) in &self.extra {
+            push_kv(&mut s, k, v);
+        }
 
         s
     }
@@ -268,6 +324,7 @@ impl PmProcessStatusInfo {
                 "at": at,
             })),
             "next_cron": self.next_cron,
+            "facts": self.extra.iter().map(|(k, v)| (k.to_string(), serde_json::json!(v))).collect::<serde_json::Map<_, _>>(),
         })
     }
 }
@@ -307,8 +364,9 @@ pub fn restart_backoff(fast_exits: u32) -> Duration {
 }
 
 impl PmProcessInner {
-    fn new(config: PmProcessConfig, status: PmProcessStatus) -> Self {
+    fn new(config: PmProcessConfig, status: PmProcessStatus, idx: u64) -> Self {
         let mut inner = PmProcessInner {
+            idx,
             config,
             handle: None,
             process_status: status,
@@ -329,12 +387,22 @@ impl PmProcessInner {
             restarts: 0,
             fast_exits: 0,
             restart_at: None,
+            health_state: HealthState::None,
+            health_note: None,
+            health_tally: Default::default(),
+            health_run: 0,
+            health_started: None,
+            #[cfg(target_os = "linux")]
+            notify: None,
+            job: None,
         };
+        inner.rebuild_job();
         inner.schedule();
         inner
     }
 
-    /// Reads the schedule of the definition and when it is due next.
+    /// Reads the schedule of the definition and when it is due next, and
+    /// sets the timer for it.
     fn schedule(&mut self) {
         self.cron = self
             .config
@@ -345,10 +413,167 @@ impl PmProcessInner {
             .cron
             .as_ref()
             .and_then(|c| c.next_run(unix_now() as i64, self.last_cron.as_ref()));
+        if self.job.is_some() {
+            self.arm_job();
+        } else {
+            self.arm_cron();
+        }
+    }
+
+    /// Makes the job state for the definition, keeping the history and
+    /// the runs going on.
+    fn rebuild_job(&mut self) {
+        let old = self.job.take();
+        if self.config.kind != pm3_common::config::Kind::Job {
+            return;
+        }
+        let Some(settings) = &self.config.job else {
+            return;
+        };
+        let mut job = JobState::new(&self.config.proc_name, settings);
+        if let Some(old) = old {
+            job.history = old.history;
+            job.current = old.current;
+            job.others = old.others;
+            job.retry = old.retry;
+            job.last_civil = old.last_civil;
+        }
+        self.job = Some(job);
+    }
+
+    /// Sets the timer for the job's next scheduled run (none while stopped).
+    fn arm_job(&mut self) {
+        let key = Key::new(self.idx, Purpose::Cron);
+        let active = self.config.active;
+        let Some(job) = self.job.as_mut() else {
+            return;
+        };
+        job.next_ms = if active {
+            job.next_after(scheduler::wall_now_ms())
+        } else {
+            None
+        };
+        match job.next_ms {
+            Some(at) => scheduler::at_wall(key, at),
+            None => scheduler::cancel(key),
+        }
+        if !active {
+            job.retry = None;
+            scheduler::cancel(Key::new(self.idx, Purpose::Retry));
+        }
+    }
+
+    /// Ends the job's current run: its record goes to the history, and a
+    /// failed run is tried again when `retries` allow. Returns the footer
+    /// for the log.
+    fn end_job_run(&mut self, code: Option<i32>, signal: Option<i32>) -> Option<String> {
+        let idx = self.idx;
+        let settings = self.config.job.clone()?;
+        let name = self.config.proc_name.clone();
+        let job = self.job.as_mut()?;
+        let run = job.current.take()?;
+        let mut rec = run.record;
+        rec.end_ms = Some(scheduler::wall_now_ms());
+        rec.code = code;
+        rec.signal = signal;
+        rec.outcome = run.ended_by.unwrap_or(if code == Some(0) {
+            Outcome::Succeeded
+        } else {
+            Outcome::Failed
+        });
+        let footer = jobs::footer(&rec);
+        let attempt = rec.trigger.attempt();
+        let retry = rec.outcome.retried() && attempt < settings.retries;
+        job.record(&name, rec, settings.keep_runs);
+        scheduler::cancel(Key::new(idx, Purpose::Timeout));
+        if retry {
+            job.retry = Some(Trigger::Retry(attempt + 1));
+            scheduler::after(
+                Key::new(idx, Purpose::Retry),
+                Duration::from_millis(settings.retry_delay_ms),
+            );
+        }
+        self.handle = None;
+        self.started_at = None;
+        self.started_unix = None;
+        self.stats = None;
+        self.last_exit = code;
+        self.last_signal = signal;
+        self.process_status = if self.config.active {
+            PmProcessStatus::Stopped
+        } else {
+            PmProcessStatus::Disabled
+        };
+        Some(footer)
+    }
+
+    fn arm_cron(&self) {
+        let key = Key::new(self.idx, Purpose::Cron);
+        match self.next_cron {
+            Some(at) => scheduler::at_wall(key, at.saturating_mul(1000)),
+            None => scheduler::cancel(key),
+        }
+    }
+
+    /// When the automatic restart happens, with its timer; None cancels it.
+    fn set_restart_at(&mut self, at: Option<Instant>) {
+        self.restart_at = at;
+        let key = Key::new(self.idx, Purpose::Restart);
+        match at {
+            Some(at) => scheduler::at(key, at),
+            None => scheduler::cancel(key),
+        }
+    }
+
+    /// A run started: its health is `starting` until the checks say more.
+    fn health_begin(&mut self) {
+        self.health_run += 1;
+        self.health_tally = Default::default();
+        self.health_note = None;
+        let key = Key::new(self.idx, Purpose::Health);
+        match &self.config.health {
+            None => {
+                self.health_state = HealthState::None;
+                scheduler::cancel(key);
+            }
+            Some(h) => {
+                self.health_state = HealthState::Starting;
+                self.health_started = Some(Instant::now());
+                scheduler::after(key, Duration::from_millis(h.start_interval_ms.max(1)));
+            }
+        }
+    }
+
+    /// The run ended: no health to tell.
+    fn health_end(&mut self) {
+        self.health_run += 1;
+        self.health_state = HealthState::None;
+        self.health_started = None;
+        #[cfg(target_os = "linux")]
+        {
+            self.notify = None;
+        }
+        scheduler::cancel(Key::new(self.idx, Purpose::Health));
+    }
+
+    /// The schedule is due (`at`, Unix seconds): notes it and sets the next
+    /// time. Missed times are not made up for. Returns whether the
+    /// application should be restarted now.
+    fn cron_due(&mut self, at: i64) -> bool {
+        let now = unix_now() as i64;
+        let fired = pm3_common::time::local(at);
+        self.last_cron = Some(fired);
+        self.next_cron = self
+            .cron
+            .as_ref()
+            .and_then(|c| c.next_run(now.max(at), Some(&fired)));
+        self.arm_cron();
+        self.handle.is_some() && self.process_status == PmProcessStatus::Running
     }
 
     /// Records an exit (or a failed automatic start) and decides what happens next.
     fn on_exit(&mut self, code: i32, signal: Option<i32>, uptime: Option<Duration>, name: &str) {
+        self.health_end();
         self.handle = None;
         self.started_at = None;
         self.started_unix = None;
@@ -356,10 +581,10 @@ impl PmProcessInner {
         self.over_memory = 0;
         self.last_exit = Some(code);
         self.last_signal = signal;
-        let policy = &self.config.restart;
+        let policy = self.config.restart.clone();
         if signal.is_none() && self.config.stop_exit_codes.contains(&code) {
             self.process_status = PmProcessStatus::StoppedWithCode(code);
-            self.restart_at = None;
+            self.set_restart_at(None);
             println!(
                 "Process {name} exited with code {code}, one of its stop-exit-codes; not restarting"
             );
@@ -378,7 +603,7 @@ impl PmProcessInner {
         self.fast_exits = if healthy { 0 } else { self.fast_exits + 1 };
         if self.fast_exits > policy.max_restarts {
             self.process_status = PmProcessStatus::Errored(code);
-            self.restart_at = None;
+            self.set_restart_at(None);
             eprintln!(
                 "[pm3] {name} exited with code {code} {} times in a row within {} ms; not restarting",
                 self.fast_exits, policy.min_uptime_ms
@@ -387,33 +612,89 @@ impl PmProcessInner {
         }
         let delay = restart_backoff(self.fast_exits).max(Duration::from_millis(policy.delay_ms));
         self.process_status = PmProcessStatus::Restarting;
-        self.restart_at = Some(Instant::now() + delay);
+        self.set_restart_at(Some(Instant::now() + delay));
         self.pending = Some(RestartReason::Exited { code, signal });
         println!("Process {name} exited with code {code}; restarting in {delay:?}");
     }
 }
 
 impl PmProcess {
-    pub fn new(mut cfg: PmProcessConfig, idx: u64) -> Self {
-        cfg.id = Some(idx);
-        let starting_status = match cfg.active {
-            true => PmProcessStatus::NotStarted,
-            false => PmProcessStatus::Disabled,
+    /// A process or a job: one copy, `idx` = `id`.
+    pub fn new(mut cfg: PmProcessConfig, id: u64) -> Self {
+        cfg.instance = None;
+        Self::make(cfg, id, None)
+    }
+
+    /// Instance `k` of a cluster.
+    pub fn new_instance(cfg: PmProcessConfig, id: u64, k: u32) -> Self {
+        Self::make(cfg, id, Some(k))
+    }
+
+    /// Every copy of an entity: one, or one per instance of a cluster.
+    pub fn copies(cfg: PmProcessConfig, id: u64) -> Vec<Self> {
+        if cfg.kind == pm3_common::config::Kind::Cluster {
+            (0..cfg.instances.max(1))
+                .map(|k| Self::new_instance(cfg.clone(), id, k))
+                .collect()
+        } else {
+            vec![Self::new(cfg, id)]
+        }
+    }
+
+    fn make(mut cfg: PmProcessConfig, id: u64, instance: Option<u32>) -> Self {
+        cfg.id = Some(id);
+        cfg.instance = instance;
+        let starting_status = match (cfg.active, cfg.kind) {
+            (false, _) => PmProcessStatus::Disabled,
+            // A job waits for its schedule; nothing to start.
+            (true, pm3_common::config::Kind::Job) => PmProcessStatus::Stopped,
+            (true, _) => PmProcessStatus::NotStarted,
         };
 
         let proc_name: Arc<str> = cfg.proc_name.clone().into();
 
         PmProcess {
-            idx,
+            idx: super::instance_key(id, instance.unwrap_or(0)),
+            id,
+            instance,
             proc_name,
             cycling: Mutex::new(()),
-            inner: Mutex::new(PmProcessInner::new(cfg, starting_status)),
+            inner: Mutex::new(PmProcessInner::new(
+                cfg,
+                starting_status,
+                super::instance_key(id, instance.unwrap_or(0)),
+            )),
+        }
+    }
+
+    /// `web` or `web:2`.
+    pub fn display_name(&self) -> String {
+        match self.instance {
+            Some(k) => format!("{}:{k}", self.proc_name),
+            None => self.proc_name.to_string(),
+        }
+    }
+
+    /// The name of its files under `~/.pm3/processes` (see
+    /// [`PmProcessConfig::state_name`]), for the metrics store.
+    pub fn state_name(&self) -> String {
+        match self.instance {
+            Some(k) if k > 0 => format!("{}/instances/{k}", self.proc_name),
+            _ => self.proc_name.to_string(),
         }
     }
 
     pub async fn awake(&self) -> anyhow::Result<()> {
         let cfg = {
             let mut guard = self.inner.lock().await;
+            // Starting a job turns its schedule on; runs start on time.
+            if guard.job.is_some() {
+                if guard.handle.is_none() {
+                    guard.process_status = PmProcessStatus::Stopped;
+                }
+                guard.arm_job();
+                return Ok(());
+            }
             guard.process_status = PmProcessStatus::Initializing;
             guard.config.clone()
         };
@@ -426,6 +707,49 @@ impl PmProcess {
     }
 
     async fn spawn(&self, cfg: &PmProcessConfig) -> anyhow::Result<()> {
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut extra = Vec::new();
+        #[cfg(target_os = "linux")]
+        let mut notify = None;
+        if cfg
+            .health
+            .as_ref()
+            .is_some_and(|h| h.check == pm3_common::config::HealthCheck::Notify)
+        {
+            #[cfg(target_os = "linux")]
+            {
+                let run = self.inner.lock().await.health_run + 1;
+                let (name, socket) = super::health::notify_socket(self.idx, run)
+                    .map_err(|e| anyhow::anyhow!("cannot open the sd_notify socket: {e}"))?;
+                extra.push(("NOTIFY_SOCKET", name));
+                notify = Some(socket);
+            }
+        }
+        let child = self.launch(cfg, &extra)?;
+        let mut guard = self.inner.lock().await;
+        #[cfg(target_os = "linux")]
+        {
+            guard.notify = notify;
+        }
+        guard.health_begin();
+        #[cfg(unix)]
+        {
+            guard.process_group = child.id();
+        }
+        guard.handle = Some(child);
+        guard.started_at = Some(Instant::now());
+        guard.started_unix = Some(unix_now());
+        guard.set_restart_at(None);
+        guard.stats = None;
+        guard.user = None;
+        guard.over_memory = 0;
+        guard.process_status = PmProcessStatus::Running;
+        Ok(())
+    }
+
+    /// Starts the application of `cfg` with its log pipes and `.env`, plus
+    /// `extra` variables.
+    fn launch(&self, cfg: &PmProcessConfig, extra: &[(&str, String)]) -> anyhow::Result<Child> {
         let filename_abs = PathBuf::from(&cfg.exec_name);
         let env_path = super::env_file::path(&cfg.proc_name);
         let failure = |cause: &dyn std::fmt::Display| spawn_report(cfg, &env_path, cause);
@@ -472,6 +796,41 @@ impl PmProcess {
             ))
         })?;
 
+        let mut env = env;
+        for (k, v) in extra {
+            env.insert((*k).to_string(), v.clone());
+        }
+        let port = match cfg.instance {
+            Some(k) => {
+                env.insert("PM3_INSTANCE".into(), k.to_string());
+                env.insert("PM3_INSTANCES".into(), cfg.instances.to_string());
+                let port = cfg.instance_port(k);
+                if let Some(port) = port {
+                    env.insert("PM3_INSTANCE_PORT".into(), port.to_string());
+                    env.insert("PORT".into(), port.to_string());
+                }
+                port
+            }
+            None => {
+                if let Some(port) = cfg.port {
+                    env.entry("PORT".into()).or_insert_with(|| port.to_string());
+                }
+                cfg.port
+            }
+        };
+        if let Some(port) = port
+            && let Err(owner) = super::ports::check_free(port)
+        {
+            return Err(
+                failure(&format_args!("port {port} is already in use{owner}"))
+                    .hint(format!(
+                        "pm3 gives {} port {port}; stop what listens there, or change `port`",
+                        cfg.display_name()
+                    ))
+                    .into(),
+            );
+        }
+
         let mut command = Command::new(&filename_abs);
         command
             .env_clear()
@@ -488,21 +847,7 @@ impl PmProcess {
         // Command owns its configured pipe writers even after spawn. Drop them now
         // so EOF depends only on the application and its descendants.
         drop(command);
-
-        let mut guard = self.inner.lock().await;
-        #[cfg(unix)]
-        {
-            guard.process_group = child.id();
-        }
-        guard.handle = Some(child);
-        guard.started_at = Some(Instant::now());
-        guard.started_unix = Some(unix_now());
-        guard.restart_at = None;
-        guard.stats = None;
-        guard.user = None;
-        guard.over_memory = 0;
-        guard.process_status = PmProcessStatus::Running;
-        Ok(())
+        Ok(child)
     }
 
     /// Notes a restart: `[pm3] restarted: REASON` in the process's log, the
@@ -530,7 +875,10 @@ impl PmProcess {
             guard.fast_exits = 0;
             guard.restarts = 0;
         } else {
-            guard.restart_at = None;
+            guard.set_restart_at(None);
+        }
+        if guard.job.is_some() {
+            guard.arm_job();
         }
     }
 
@@ -540,7 +888,7 @@ impl PmProcess {
     pub async fn terminate(&self, grace: Option<Duration>) -> anyhow::Result<bool> {
         let (child, group, grace) = {
             let mut guard = self.inner.lock().await;
-            guard.restart_at = None;
+            guard.set_restart_at(None);
             let child = guard.handle.take();
             #[cfg(unix)]
             let group = guard.process_group.take();
@@ -567,6 +915,15 @@ impl PmProcess {
                 guard.started_unix = None;
                 guard.stats = None;
                 guard.process_status = PmProcessStatus::Stopped;
+                guard.health_end();
+                if let Some(run) = guard.job.as_mut().and_then(|j| j.current.as_mut()) {
+                    run.ended_by.get_or_insert(Outcome::Cancelled);
+                }
+                let footer = guard.end_job_run(None, None);
+                drop(guard);
+                if let Some(footer) = footer {
+                    LoggingService::note(self.idx, &footer).await;
+                }
                 Ok(true)
             }
             Err(error) => {
@@ -602,8 +959,55 @@ impl PmProcess {
         sampler: &mut Sampler,
     ) -> anyhow::Result<PmProcessStatusInfo> {
         let mut guard = self.inner.lock().await;
+        let cfg = &guard.config;
+        let mut extra = vec![("kind", cfg.kind.as_str().to_string())];
+        if let Some(project) = &cfg.project {
+            extra.push(("project", project.clone()));
+        }
+        if let Some(file) = &cfg.infra_file {
+            extra.push(("file", file.to_string_lossy().into_owned()));
+        }
+        if let Some(k) = self.instance {
+            extra.push(("inst", k.to_string()));
+        }
+        if cfg.kind == pm3_common::config::Kind::Cluster {
+            extra.push(("insts", cfg.instances.to_string()));
+        }
+        if cfg.kind == pm3_common::config::Kind::Cluster
+            && let Some(port) = cfg.port
+        {
+            extra.push(("base_port", port.to_string()));
+        }
+        if let Some(port) = cfg.instance_port(self.instance.unwrap_or(0)) {
+            extra.push(("port", port.to_string()));
+        }
+        if !cfg.active {
+            extra.push(("active", "0".into()));
+        }
+        if guard.health_state != HealthState::None {
+            extra.push(("health", guard.health_state.as_str().into()));
+        }
+        if let Some(job) = &guard.job {
+            let going = job.current.as_ref().or(None).map(|c| &c.record);
+            match going.or(job.others.first().map(|o| &o.record)) {
+                Some(run) => {
+                    extra.push(("job_last", "running".into()));
+                    extra.push(("job_at", (run.start_ms / 1000).to_string()));
+                }
+                None => {
+                    if let Some(last) = job.history.last() {
+                        extra.push(("job_last", last.outcome.short().into()));
+                        extra.push(("job_at", (last.start_ms / 1000).to_string()));
+                    }
+                }
+            }
+            if let Some(next) = job.next_ms {
+                extra.push(("job_next", (next / 1000).to_string()));
+            }
+        }
         let base = PmProcessStatusInfo {
-            id: self.idx,
+            extra,
+            id: self.id,
             name: self.proc_name.to_string(),
             status: guard.process_status.clone(),
             restarts: guard.restarts,
@@ -680,15 +1084,82 @@ impl PmProcess {
     /// Replaces the definition; the running application keeps the old one
     /// until it is restarted. The id stays.
     pub async fn set_config(&self, mut config: PmProcessConfig) {
-        config.id = Some(self.idx);
+        config.id = Some(self.id);
+        config.instance = self.instance;
         let mut guard = self.inner.lock().await;
         guard.config = config;
         guard.fast_exits = 0;
         guard.restarts = 0;
         guard.over_memory = 0;
+        guard.rebuild_job();
         guard.schedule();
         if !guard.config.active {
-            guard.restart_at = None;
+            guard.set_restart_at(None);
+        }
+    }
+
+    /// Notes how many instances its cluster has now (`pm3 scale`).
+    pub async fn set_instances(&self, n: u32) {
+        self.inner.lock().await.config.instances = n;
+    }
+
+    /// Waits until the application is ready: healthy when it has a health
+    /// check, otherwise up for `min-uptime`. An error says why not.
+    pub async fn wait_ready(&self) -> anyhow::Result<()> {
+        let (started, min_uptime, health) = {
+            let g = self.inner.lock().await;
+            (
+                g.started_unix,
+                g.config.restart.min_uptime_ms,
+                g.config.health.clone(),
+            )
+        };
+        if started.is_none() {
+            return Ok(());
+        }
+        let limit = match &health {
+            Some(h) => Duration::from_millis(
+                h.start_period_ms
+                    + u64::from(h.retries + h.passes) * h.interval_ms.max(h.start_interval_ms)
+                    + h.timeout_ms,
+            )
+            .max(Duration::from_secs(5)),
+            None => Duration::from_millis(min_uptime),
+        };
+        let deadline = Instant::now() + limit;
+        loop {
+            {
+                let g = self.inner.lock().await;
+                if g.started_unix != started || g.handle.is_none() {
+                    let code = g.last_exit.map_or("?".into(), |c| c.to_string());
+                    anyhow::bail!(
+                        "{} exited (code {code}) before it was ready",
+                        self.display_name()
+                    );
+                }
+                match g.health_state {
+                    HealthState::Healthy => return Ok(()),
+                    HealthState::Unhealthy if health.is_some() => {
+                        anyhow::bail!(
+                            "{} is unhealthy: {}",
+                            self.display_name(),
+                            g.health_note.clone().unwrap_or_default()
+                        )
+                    }
+                    _ => {}
+                }
+            }
+            if Instant::now() >= deadline {
+                if health.is_some() {
+                    anyhow::bail!(
+                        "{} did not become healthy within {}",
+                        self.display_name(),
+                        pm3_common::config::format_duration_ms(limit.as_millis() as u64)
+                    );
+                }
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }
 
@@ -713,6 +1184,572 @@ impl PmProcess {
     /// application has exited, reports its metrics and applies its memory
     /// limit and schedule.
     pub async fn tick(self: &Arc<Self>, sampler: &mut Sampler) {
+        // The timer does this on time; this only catches one that was lost.
+        if self.restart_due().await {
+            return;
+        }
+        self.monitor(sampler).await;
+    }
+
+    /// A timer of this copy went off.
+    pub async fn on_timer(self: &Arc<Self>, fired: Fired) {
+        match fired.key.purpose {
+            Purpose::Restart => {
+                self.restart_due().await;
+            }
+            Purpose::Cron if self.inner.lock().await.job.is_some() => {
+                let due = {
+                    let mut guard = self.inner.lock().await;
+                    let active = guard.config.active;
+                    let key = Key::new(self.idx, Purpose::Cron);
+                    let Some(job) = guard.job.as_mut() else {
+                        return;
+                    };
+                    let Some(at) = job.next_ms else {
+                        return;
+                    };
+                    if fired.wall_ms != Some(at) {
+                        return;
+                    }
+                    job.last_civil = Some(job.zone.civil(at.div_euclid(1000)));
+                    job.next_ms = job.next_after(scheduler::wall_now_ms().max(at));
+                    if let Some(next) = job.next_ms {
+                        scheduler::at_wall(key, next);
+                    }
+                    if fired.late_ms > 1000 {
+                        eprintln!(
+                            "[pm3] {} runs {} ms late (the daemon or the machine was busy or asleep)",
+                            self.proc_name, fired.late_ms
+                        );
+                    }
+                    active.then_some(at)
+                };
+                if let Some(at) = due {
+                    let p = Arc::clone(self);
+                    tokio::spawn(async move {
+                        if let Err(e) = p.run_job(Trigger::Schedule, Some(at)).await {
+                            eprintln!("[pm3] {}: {e:#}", p.proc_name);
+                        }
+                    });
+                }
+            }
+            Purpose::Retry => {
+                let trigger = {
+                    let mut guard = self.inner.lock().await;
+                    guard.job.as_mut().and_then(|j| j.retry.take())
+                };
+                if let Some(trigger) = trigger {
+                    let p = Arc::clone(self);
+                    tokio::spawn(async move {
+                        if let Err(e) = p.run_job(trigger, None).await {
+                            eprintln!("[pm3] {}: {e:#}", p.proc_name);
+                        }
+                    });
+                }
+            }
+            Purpose::Timeout => {
+                let over = {
+                    let mut guard = self.inner.lock().await;
+                    let now = Instant::now();
+                    match guard.job.as_mut().and_then(|j| j.current.as_mut()) {
+                        Some(run) if run.deadline.is_some_and(|d| d <= now) => {
+                            run.ended_by = Some(Outcome::Timeout);
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if over {
+                    let p = Arc::clone(self);
+                    tokio::spawn(async move {
+                        let _cycling = p.cycling.lock().await;
+                        if let Err(e) = p.terminate(None).await {
+                            eprintln!(
+                                "[pm3] {}: cannot stop a run past its timeout: {e:#}",
+                                p.proc_name
+                            );
+                        }
+                    });
+                }
+            }
+            Purpose::Cron => {
+                let restart = {
+                    let mut guard = self.inner.lock().await;
+                    let Some(at) = guard.next_cron else {
+                        return;
+                    };
+                    // A timer for a time that has been moved since.
+                    if fired.wall_ms != Some(at.saturating_mul(1000)) {
+                        return;
+                    }
+                    guard
+                        .cron_due(at)
+                        .then(|| guard.config.cron.clone())
+                        .flatten()
+                };
+                if let Some(expr) = restart {
+                    self.restart_in_background(RestartReason::Cron(expr));
+                }
+            }
+            Purpose::Health => self.health_due().await,
+        }
+    }
+
+    /// Why the last health check failed, or how it became unhealthy.
+    pub async fn health_note(&self) -> Option<String> {
+        self.inner.lock().await.health_note.clone()
+    }
+
+    /// The health check is due: run it apart from the runner, then count
+    /// the result.
+    async fn health_due(self: &Arc<Self>) {
+        let mut guard = self.inner.lock().await;
+        let Some(h) = guard.config.health.clone() else {
+            return;
+        };
+        if guard.handle.is_none() {
+            return;
+        }
+        let run = guard.health_run;
+        if h.check == pm3_common::config::HealthCheck::Notify {
+            let ready = take_ready(&mut guard);
+            drop(guard);
+            let result = match ready {
+                Some(true) => Ok(()),
+                Some(false) => Err("no READY=1 yet".to_string()),
+                None => Err("notify needs Linux".to_string()),
+            };
+            self.health_result(run, result).await;
+            return;
+        }
+        let port = guard.config.instance_port(self.instance.unwrap_or(0));
+        let cwd = guard.config.exec_dir.clone();
+        let name = guard.config.proc_name.clone();
+        drop(guard);
+        let p = Arc::clone(self);
+        tokio::spawn(async move {
+            let env = super::env_file::load(&name).unwrap_or_default();
+            let result = super::health::check(&h, port, &cwd, &env).await;
+            p.health_result(run, result).await;
+        });
+    }
+
+    /// Counts a check's result for run `run`; restarts an application that
+    /// became unhealthy when `on-unhealthy "restart"`.
+    async fn health_result(self: &Arc<Self>, run: u64, result: Result<(), String>) {
+        let restart = {
+            let mut g = self.inner.lock().await;
+            if g.health_run != run || g.handle.is_none() {
+                return;
+            }
+            let Some(h) = g.config.health.clone() else {
+                return;
+            };
+            let in_start = g
+                .health_started
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(h.start_period_ms));
+            let now = match g.health_state {
+                HealthState::Healthy => Some(true),
+                HealthState::Unhealthy => Some(false),
+                _ => None,
+            };
+            let change = g.health_tally.add(&h, result.is_ok(), in_start, now);
+            if let Err(e) = &result {
+                g.health_note = Some(e.clone());
+            }
+            let mut restart = None;
+            match change {
+                super::health::Change::Healthy => {
+                    g.health_state = HealthState::Healthy;
+                    g.health_note = None;
+                    println!("[pm3] {} is healthy", self.display_name());
+                }
+                super::health::Change::Unhealthy => {
+                    g.health_state = HealthState::Unhealthy;
+                    let why = format!(
+                        "{} ×{}",
+                        result.as_ref().err().cloned().unwrap_or_default(),
+                        g.health_tally.fails
+                    );
+                    g.health_note = Some(why.clone());
+                    eprintln!("[pm3] {} is unhealthy: {why}", self.display_name());
+                    if h.restart_unhealthy {
+                        restart = Some(why);
+                    }
+                }
+                super::health::Change::None => {}
+            }
+            // A notify check has nothing more to ask once ready.
+            let done = h.check == pm3_common::config::HealthCheck::Notify
+                && g.health_state == HealthState::Healthy;
+            if !done {
+                let every = if g.health_state == HealthState::Starting {
+                    h.start_interval_ms
+                } else {
+                    h.interval_ms
+                };
+                scheduler::after(
+                    Key::new(self.idx, Purpose::Health),
+                    Duration::from_millis(every.max(1)),
+                );
+            }
+            restart
+        };
+        if let Some(why) = restart {
+            self.restart_in_background(RestartReason::Unhealthy(why));
+        }
+    }
+
+    /// Starts a run of this job. With a run going on, `concurrency` decides:
+    /// `forbid` skips this one (an error for `pm3 job run`), `replace` stops
+    /// the old one first, `allow` runs both. Returns the run's number.
+    pub async fn run_job(
+        self: &Arc<Self>,
+        trigger: Trigger,
+        due_ms: Option<i64>,
+    ) -> anyhow::Result<u64> {
+        let _cycling = self.cycling.lock().await;
+        let (settings, busy) = {
+            let guard = self.inner.lock().await;
+            let Some(job) = &guard.job else {
+                anyhow::bail!("{} is not a job", self.proc_name);
+            };
+            let settings = guard.config.job.clone().expect("a job has job settings");
+            (settings, job.current.as_ref().map(|c| c.record.number))
+        };
+        let mut beside = false;
+        if let Some(going) = busy {
+            match settings.concurrency {
+                pm3_common::config::Concurrency::Forbid => {
+                    let number = {
+                        let mut guard = self.inner.lock().await;
+                        let name = guard.config.proc_name.clone();
+                        let job = guard.job.as_mut().expect("checked above");
+                        let now = scheduler::wall_now_ms();
+                        let number = job.next_number();
+                        job.record(
+                            &name,
+                            RunRecord {
+                                number,
+                                trigger: trigger.clone(),
+                                due_ms,
+                                start_ms: now,
+                                end_ms: Some(now),
+                                outcome: Outcome::Skipped,
+                                code: None,
+                                signal: None,
+                                peak_mem: 0,
+                            },
+                            settings.keep_runs,
+                        );
+                        number
+                    };
+                    LoggingService::note(
+                        self.idx,
+                        &format!("[pm3] ── run #{number} skipped: run #{going} is still going ──"),
+                    )
+                    .await;
+                    if trigger == Trigger::Manual {
+                        return Err(ErrorReport::new(format!(
+                            "{}: run #{going} is still going; concurrency forbid skips this one",
+                            self.proc_name
+                        ))
+                        .hint(format!("stop it first: pm3 job cancel {}", self.proc_name))
+                        .into());
+                    }
+                    return Ok(number);
+                }
+                pm3_common::config::Concurrency::Replace => {
+                    if let Some(run) = self
+                        .inner
+                        .lock()
+                        .await
+                        .job
+                        .as_mut()
+                        .and_then(|j| j.current.as_mut())
+                    {
+                        run.ended_by = Some(Outcome::Cancelled);
+                    }
+                    self.terminate(None).await?;
+                }
+                pm3_common::config::Concurrency::Allow => beside = true,
+            }
+        }
+
+        let (cfg, record, header) = {
+            let mut guard = self.inner.lock().await;
+            let cfg = guard.config.clone();
+            let job = guard.job.as_mut().expect("checked above");
+            let record = RunRecord {
+                number: job.next_number(),
+                trigger: trigger.clone(),
+                due_ms,
+                start_ms: scheduler::wall_now_ms(),
+                end_ms: None,
+                outcome: Outcome::Running,
+                code: None,
+                signal: None,
+                peak_mem: 0,
+            };
+            let header = job.header(&record);
+            (cfg, record, header)
+        };
+        let number = record.number;
+        let env = [
+            ("PM3_JOB_RUN", number.to_string()),
+            ("PM3_JOB_TRIGGER", trigger.to_string()),
+        ];
+        let child = match self.launch(&cfg, &env) {
+            Ok(child) => child,
+            Err(e) => {
+                let footer = {
+                    let mut guard = self.inner.lock().await;
+                    let job = guard.job.as_mut().expect("checked above");
+                    let mut failed = record;
+                    failed.end_ms = Some(scheduler::wall_now_ms());
+                    failed.outcome = Outcome::Failed;
+                    let footer = jobs::footer(&failed);
+                    let attempt = failed.trigger.attempt();
+                    job.record(&cfg.proc_name, failed, settings.keep_runs);
+                    if attempt < settings.retries {
+                        job.retry = Some(Trigger::Retry(attempt + 1));
+                        scheduler::after(
+                            Key::new(self.idx, Purpose::Retry),
+                            Duration::from_millis(settings.retry_delay_ms),
+                        );
+                    }
+                    footer
+                };
+                LoggingService::note(self.idx, &format!("{}{header}", jobs::SEPARATOR)).await;
+                LoggingService::note(self.idx, &format!("[pm3] cannot start: {e:#}")).await;
+                LoggingService::note(self.idx, &footer).await;
+                return Err(e);
+            }
+        };
+        // The header goes in before the run's first line can.
+        LoggingService::note(self.idx, &format!("{}{header}", jobs::SEPARATOR)).await;
+        let deadline = settings
+            .timeout_ms
+            .map(|ms| Instant::now() + Duration::from_millis(ms));
+        let mut guard = self.inner.lock().await;
+        let pid = child.id().unwrap_or(0);
+        if beside {
+            guard
+                .job
+                .as_mut()
+                .expect("checked above")
+                .others
+                .push(OtherRun {
+                    record,
+                    pid,
+                    ended_by: None,
+                });
+            drop(guard);
+            let p = Arc::clone(self);
+            tokio::spawn(async move { p.wait_other_run(number, child, deadline).await });
+            return Ok(number);
+        }
+        #[cfg(unix)]
+        {
+            guard.process_group = child.id();
+        }
+        guard.handle = Some(child);
+        guard.started_at = Some(Instant::now());
+        guard.started_unix = Some(unix_now());
+        guard.stats = None;
+        guard.user = None;
+        guard.process_status = PmProcessStatus::Running;
+        guard.job.as_mut().expect("checked above").current = Some(CurrentRun {
+            record,
+            deadline,
+            ended_by: None,
+        });
+        if let Some(at) = deadline {
+            scheduler::at(Key::new(self.idx, Purpose::Timeout), at);
+        }
+        drop(guard);
+        let p = Arc::clone(self);
+        tokio::spawn(async move { p.watch_job_exit(number).await });
+        Ok(number)
+    }
+
+    /// Notices the end of run `number` soon after it exits, not at the next
+    /// one-second tick, so its duration in the history is right: looks
+    /// after 5 ms, then twice as long each time, up to every 250 ms.
+    async fn watch_job_exit(self: Arc<Self>, number: u64) {
+        let mut every = Duration::from_millis(5);
+        loop {
+            tokio::time::sleep(every).await;
+            every = (every * 2).min(Duration::from_millis(250));
+            let mut guard = self.inner.lock().await;
+            let current = guard
+                .job
+                .as_ref()
+                .and_then(|j| j.current.as_ref())
+                .map(|r| r.record.number);
+            if current != Some(number) {
+                return;
+            }
+            let Some(child) = guard.handle.as_mut() else {
+                return;
+            };
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let (code, signal) = reap(&mut guard, status);
+                    let footer = guard.end_job_run(Some(code), signal);
+                    drop(guard);
+                    if let Some(footer) = footer {
+                        LoggingService::note(self.idx, &footer).await;
+                    }
+                    return;
+                }
+                Ok(None) => {}
+                Err(_) => return,
+            }
+        }
+    }
+
+    /// Waits for a run beside the current one, stopping it at its timeout.
+    async fn wait_other_run(
+        self: Arc<Self>,
+        number: u64,
+        mut child: Child,
+        deadline: Option<Instant>,
+    ) {
+        let grace = Duration::from_millis(self.inner.lock().await.config.kill_timeout_ms);
+        let timed_out = match deadline {
+            Some(at) => tokio::time::timeout_at(at, child.wait()).await.is_err(),
+            None => false,
+        };
+        let status = if timed_out {
+            let group = child.id();
+            #[cfg(not(unix))]
+            let group: Option<u32> = {
+                let _ = group;
+                None
+            };
+            let _ = terminate_child(&mut child, group, grace, &self.proc_name).await;
+            None
+        } else {
+            child.wait().await.ok()
+        };
+        let code = status.and_then(|s| s.code());
+        #[cfg(unix)]
+        let signal = status.and_then(|s| std::os::unix::process::ExitStatusExt::signal(&s));
+        #[cfg(not(unix))]
+        let signal = None;
+        let footer = {
+            let mut guard = self.inner.lock().await;
+            let settings = guard.config.job.clone();
+            let name = guard.config.proc_name.clone();
+            let Some(job) = guard.job.as_mut() else {
+                return;
+            };
+            let Some(at) = job.others.iter().position(|o| o.record.number == number) else {
+                return;
+            };
+            let other = job.others.remove(at);
+            let mut rec = other.record;
+            rec.end_ms = Some(scheduler::wall_now_ms());
+            rec.code = code;
+            rec.signal = signal;
+            rec.outcome = if timed_out {
+                Outcome::Timeout
+            } else {
+                other.ended_by.unwrap_or(if code == Some(0) {
+                    Outcome::Succeeded
+                } else {
+                    Outcome::Failed
+                })
+            };
+            let footer = jobs::footer(&rec);
+            job.record(&name, rec, settings.map_or(1, |s| s.keep_runs));
+            footer
+        };
+        LoggingService::note(self.idx, &footer).await;
+    }
+
+    /// Stops every run of this job that is going on; returns how many.
+    pub async fn cancel_job_runs(self: &Arc<Self>) -> usize {
+        let _cycling = self.cycling.lock().await;
+        let (main, others) = {
+            let mut guard = self.inner.lock().await;
+            let Some(job) = guard.job.as_mut() else {
+                return 0;
+            };
+            job.retry = None;
+            scheduler::cancel(Key::new(self.idx, Purpose::Retry));
+            let main = match job.current.as_mut() {
+                Some(run) => {
+                    run.ended_by = Some(Outcome::Cancelled);
+                    1
+                }
+                None => 0,
+            };
+            let mut pids = Vec::new();
+            for o in &mut job.others {
+                o.ended_by = Some(Outcome::Cancelled);
+                pids.push(o.pid);
+            }
+            (main, pids)
+        };
+        for pid in &others {
+            #[cfg(unix)]
+            if let Err(e) = signal_group(*pid, libc::SIGTERM) {
+                eprintln!("[pm3] {}: cannot stop run (pid {pid}): {e}", self.proc_name);
+            }
+            #[cfg(not(unix))]
+            let _ = pid;
+        }
+        if main > 0
+            && let Err(e) = self.terminate(None).await
+        {
+            eprintln!("[pm3] {}: cannot stop its run: {e:#}", self.proc_name);
+        }
+        main + others.len()
+    }
+
+    /// `pm3 job history`: every run kept, the ones going on included.
+    pub async fn job_history_json(&self) -> serde_json::Value {
+        let guard = self.inner.lock().await;
+        let Some(job) = &guard.job else {
+            return serde_json::json!({ "job": self.proc_name.to_string(), "runs": [] });
+        };
+        serde_json::json!({
+            "job": self.proc_name.to_string(),
+            "schedule": guard.config.job.as_ref().map(|s| s.schedule.clone()),
+            "timezone": job.zone.name(),
+            "next": job.next_ms,
+            "runs": job.runs().iter().map(|r| r.to_json()).collect::<Vec<_>>(),
+        })
+    }
+
+    /// At daemon start: a job with `catch-up` whose schedule passed a time
+    /// while the daemon was down runs once now.
+    pub async fn catch_up(self: &Arc<Self>) {
+        let due = {
+            let guard = self.inner.lock().await;
+            let wanted =
+                guard.config.active && guard.config.job.as_ref().is_some_and(|s| s.catch_up);
+            wanted
+                && guard
+                    .job
+                    .as_ref()
+                    .is_some_and(|j| j.missed(scheduler::wall_now_ms()))
+        };
+        if due {
+            let p = Arc::clone(self);
+            tokio::spawn(async move {
+                if let Err(e) = p.run_job(Trigger::CatchUp, None).await {
+                    eprintln!("[pm3] {}: {e:#}", p.proc_name);
+                }
+            });
+        }
+    }
+
+    /// Performs the automatic restart when its delay is over. Returns
+    /// whether it was due.
+    async fn restart_due(self: &Arc<Self>) -> bool {
         let due = {
             let guard = self.inner.lock().await;
             guard.process_status == PmProcessStatus::Restarting
@@ -721,12 +1758,12 @@ impl PmProcess {
         if due {
             // Never while a restart by hand is under way; nor wait for it here.
             let Ok(_cycling) = self.cycling.try_lock() else {
-                return;
+                return true;
             };
             let reason = {
                 let mut guard = self.inner.lock().await;
                 if guard.process_status != PmProcessStatus::Restarting {
-                    return;
+                    return true;
                 }
                 guard.pending.take().unwrap_or(RestartReason::Exited {
                     code: guard.last_exit.unwrap_or(-1),
@@ -744,9 +1781,8 @@ impl PmProcess {
                         .on_exit(-1, None, None, &self.proc_name);
                 }
             }
-            return;
         }
-        self.monitor(sampler).await;
+        due
     }
 
     async fn monitor(self: &Arc<Self>, sampler: &mut Sampler) {
@@ -754,22 +1790,15 @@ impl PmProcess {
 
         let mut guard = self.inner.lock().await;
 
-        // The schedule runs whether or not the process does; only a running
-        // one is restarted, and missed times are not made up for.
-        let now = unix_now() as i64;
+        // The schedule has its own timer; without the timer task (tests)
+        // the tick looks at it.
         let mut cron_due = None;
-        if let Some(at) = guard.next_cron
-            && at <= now
+        if !scheduler::running()
+            && let Some(at) = guard.next_cron
+            && at <= unix_now() as i64
+            && guard.cron_due(at)
         {
-            let fired = pm3_common::time::local(at);
-            guard.last_cron = Some(fired);
-            guard.next_cron = guard
-                .cron
-                .as_ref()
-                .and_then(|c| c.next_run(now.max(at), Some(&fired)));
-            if guard.handle.is_some() && guard.process_status == PmProcessStatus::Running {
-                cron_due = guard.config.cron.clone();
-            }
+            cron_due = guard.config.cron.clone();
         }
 
         let Some(child) = guard.handle.as_mut() else {
@@ -780,19 +1809,15 @@ impl PmProcess {
 
         match child.try_wait() {
             Ok(Some(status)) => {
-                let code = status.code().unwrap_or(-1);
-                #[cfg(unix)]
-                let signal = std::os::unix::process::ExitStatusExt::signal(&status);
-                #[cfg(not(unix))]
-                let signal = None;
-
-                #[cfg(unix)]
-                if let Some(group) = guard.process_group.take()
-                    && let Err(error) = signal_group(group, libc::SIGKILL)
-                {
-                    eprintln!("[pm3] descendant cleanup failed: {error}");
+                let (code, signal) = reap(&mut guard, status);
+                if guard.job.is_some() {
+                    let footer = guard.end_job_run(Some(code), signal);
+                    drop(guard);
+                    if let Some(footer) = footer {
+                        LoggingService::note(self.idx, &footer).await;
+                    }
+                    return;
                 }
-
                 let uptime = guard.started_at.map(|t| t.elapsed());
                 guard.on_exit(code, signal, uptime, &name);
                 return;
@@ -814,6 +1839,9 @@ impl PmProcess {
             return;
         };
         guard.stats = Some(stats);
+        if let Some(run) = guard.job.as_mut().and_then(|j| j.current.as_mut()) {
+            run.record.peak_mem = run.record.peak_mem.max(stats.mem);
+        }
         let over_limit = match guard.config.max_memory {
             Some(limit) if stats.mem > limit => {
                 guard.over_memory += 1;
@@ -865,6 +1893,64 @@ impl PmProcess {
 
     pub async fn not_initialized(&self) {
         self.set_status(PmProcessStatus::InitializingFailed).await;
+        // A job held back does not run on its schedule either.
+        let mut guard = self.inner.lock().await;
+        if let Some(job) = guard.job.as_mut() {
+            job.next_ms = None;
+            scheduler::cancel(Key::new(self.idx, Purpose::Cron));
+        }
+    }
+
+    /// The time zone problem of a job's schedule, or of the server's zone.
+    pub async fn zone_warning(&self) -> Option<String> {
+        let guard = self.inner.lock().await;
+        match &guard.job {
+            Some(job) => job.zone_warning.clone(),
+            None => pm3_common::time::local_zone_warning().map(str::to_string),
+        }
+    }
+
+    pub async fn is_job(&self) -> bool {
+        self.inner.lock().await.job.is_some()
+    }
+}
+
+/// An exited child's code and signal; its process group is killed, so
+/// nothing it started stays behind.
+fn reap(g: &mut PmProcessInner, status: std::process::ExitStatus) -> (i32, Option<i32>) {
+    let code = status.code().unwrap_or(-1);
+    #[cfg(unix)]
+    let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+    #[cfg(not(unix))]
+    let signal = None;
+    #[cfg(unix)]
+    if let Some(group) = g.process_group.take()
+        && let Err(error) = signal_group(group, libc::SIGKILL)
+    {
+        eprintln!("[pm3] descendant cleanup failed: {error}");
+    }
+    #[cfg(not(unix))]
+    let _ = g;
+    (code, signal)
+}
+
+/// Whether the application said `READY=1` on its sd_notify socket (None:
+/// no socket here).
+fn take_ready(g: &mut PmProcessInner) -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        let socket = g.notify.as_ref()?;
+        let mut buf = [0u8; 4096];
+        let mut ready = false;
+        while let Ok(n) = socket.try_recv(&mut buf) {
+            ready |= super::health::says_ready(&buf[..n]);
+        }
+        Some(ready || g.health_state == HealthState::Healthy)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = g;
+        None
     }
 }
 
@@ -924,7 +2010,7 @@ async fn terminate_child(
 
 fn infra_hint(setting: &str, infra_file: &Path) -> String {
     format!(
-        "restore it, or change `{setting}` in {} and run pm3 apply there",
+        "restore it, or change `{setting}` in {} and run pm3 up there",
         infra_file.display()
     )
 }
@@ -1039,7 +2125,7 @@ mod tests {
         let mut config = PmProcessConfig::new("t".into(), root.into(), root.into(), vec![]);
         config.restart.min_uptime_ms = min_uptime_ms;
         config.restart.max_restarts = max_restarts;
-        PmProcessInner::new(config, PmProcessStatus::Running)
+        PmProcessInner::new(config, PmProcessStatus::Running, 1)
     }
 
     #[test]

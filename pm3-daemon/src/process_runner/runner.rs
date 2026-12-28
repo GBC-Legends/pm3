@@ -37,11 +37,11 @@ fn batch_json(action: &str, results: Vec<TargetOutcome>) -> String {
     .unwrap_or_default()
 }
 
-fn outcome(target: &str, p: Option<&PmProcess>) -> TargetOutcome {
+pub(super) fn outcome(target: &str, p: Option<&PmProcess>) -> TargetOutcome {
     TargetOutcome {
         target: target.to_string(),
-        id: p.map(|p| p.idx),
-        name: p.map(|p| p.proc_name.to_string()),
+        id: p.map(|p| p.id),
+        name: p.map(|p| p.display_name()),
         ms: 0,
         note: None,
         error: None,
@@ -61,7 +61,7 @@ where
 {
     let mut set = JoinSet::new();
     for (order, p) in procs.into_iter().enumerate() {
-        let base = outcome(&p.proc_name, Some(&p));
+        let base = outcome(&p.display_name(), Some(&p));
         let fut = op(p);
         set.spawn(async move {
             let started = std::time::Instant::now();
@@ -125,7 +125,12 @@ fn assign_ids(configs: &[PmProcessConfig], previous: &HashMap<u64, Arc<str>>) ->
 
 /// Drops what the daemon keeps about a removed process: log bookkeeping (its
 /// `pm3 logs` readers get EOF) and its metrics history. Log files stay.
+pub(super) fn batch_reply(action: &str, results: Vec<TargetOutcome>) -> String {
+    batch_json(action, results)
+}
+
 pub(super) async fn forget(subs: &mpsc::Sender<LoggingSubscriptionAction>, idx: u64) {
+    crate::scheduler::forget(idx);
     let _ = subs.send(LoggingSubscriptionAction::Forget { idx }).await;
     if let Err(e) = MetricsService::forget(idx).await {
         eprintln!("[pm3] could not drop metrics of process {idx}: {e}");
@@ -152,42 +157,142 @@ impl ProcessRunner {
         (slf, Vec::new())
     }
 
-    /// Resolves ids or names; an empty list or `all` means every process.
-    /// The processes `targets` name (ids or names; none or `all`: every
-    /// process), and an outcome with an explained error for each target that
-    /// matches nothing.
-    fn resolve(&self, targets: &[String]) -> (Vec<Arc<PmProcess>>, Vec<TargetOutcome>) {
+    /// The copies `targets` name, and an outcome with an explained error
+    /// for each target that matches nothing. A target is `all` (also: none
+    /// at all), an id or a name (every instance of a cluster), `@project`,
+    /// `project/name`, or `ID:k` / `name:k` for one instance.
+    pub(super) async fn resolve(
+        &self,
+        targets: &[String],
+    ) -> (Vec<Arc<PmProcess>>, Vec<TargetOutcome>) {
         if targets.is_empty() || targets.iter().any(|t| t == "all") {
             return (self.processes.clone(), Vec::new());
         }
         let mut found: Vec<Arc<PmProcess>> = Vec::new();
         let mut missing = Vec::new();
         for target in targets {
-            let hit = target
-                .parse::<u64>()
-                .ok()
-                .and_then(|id| self.processes.iter().find(|p| p.idx == id))
-                .or_else(|| {
-                    self.processes
-                        .iter()
-                        .find(|p| p.proc_name.as_ref() == target)
-                });
-            match hit {
-                Some(p) if !found.iter().any(|f| f.idx == p.idx) => found.push(Arc::clone(p)),
-                Some(_) => {}
-                None => {
-                    let mut o = outcome(target, None);
-                    o.error = Some(self.not_found(target));
-                    missing.push(o);
+            let hits = self.find(target).await;
+            if hits.is_empty() {
+                let mut o = outcome(target, None);
+                o.error = Some(self.not_found(target).await);
+                missing.push(o);
+            }
+            for p in hits {
+                if !found.iter().any(|f| f.idx == p.idx) {
+                    found.push(p);
                 }
             }
         }
         (found, missing)
     }
 
-    /// Why `target` matched nothing, with the processes there are and the
-    /// closest name.
-    fn not_found(&self, target: &str) -> ErrorReport {
+    /// The copies one target names, in list order.
+    pub(super) async fn find(&self, target: &str) -> Vec<Arc<PmProcess>> {
+        let mut out = Vec::new();
+        if let Some(project) = target.strip_prefix('@') {
+            for p in &self.processes {
+                if p.config().await.project.as_deref() == Some(project) {
+                    out.push(Arc::clone(p));
+                }
+            }
+            return out;
+        }
+        let (entity, instance) = match target.rsplit_once(':') {
+            Some((e, k)) if k.parse::<u32>().is_ok() => (e, k.parse::<u32>().ok()),
+            _ => (target, None),
+        };
+        let (project, name) = match entity.split_once('/') {
+            Some((p, n)) => (Some(p), n),
+            None => (None, entity),
+        };
+        let id = name.parse::<u64>().ok().filter(|_| project.is_none());
+        let by_id = id.is_some_and(|id| self.processes.iter().any(|p| p.id == id));
+        for p in &self.processes {
+            let hit = if by_id {
+                Some(p.id) == id
+            } else {
+                *p.proc_name == *name
+            };
+            if !hit || (instance.is_some() && p.instance != instance) {
+                continue;
+            }
+            if let Some(project) = project
+                && p.config().await.project.as_deref() != Some(project)
+            {
+                continue;
+            }
+            out.push(Arc::clone(p));
+        }
+        out
+    }
+
+    /// The copies of each entity, in list order: (id, copies by instance).
+    pub(super) fn entities(procs: &[Arc<PmProcess>]) -> Vec<(u64, Vec<Arc<PmProcess>>)> {
+        let mut out: Vec<(u64, Vec<Arc<PmProcess>>)> = Vec::new();
+        for p in procs {
+            match out.iter_mut().find(|(id, _)| *id == p.id) {
+                Some((_, copies)) => copies.push(Arc::clone(p)),
+                None => out.push((p.id, vec![Arc::clone(p)])),
+            }
+        }
+        for (_, copies) in &mut out {
+            copies.sort_by_key(|p| p.instance);
+        }
+        out
+    }
+
+    /// Why `target` matched nothing, with what there is and the closest name.
+    pub(super) async fn not_found(&self, target: &str) -> ErrorReport {
+        if let Some(project) = target.strip_prefix('@') {
+            let mut projects: Vec<String> = Vec::new();
+            for p in &self.processes {
+                if let Some(name) = p.config().await.project
+                    && !projects.contains(&name)
+                {
+                    projects.push(name);
+                }
+            }
+            let mut report = ErrorReport::new(format!("no project named '{project}'"));
+            report = if projects.is_empty() {
+                report
+                    .detail("projects", "none yet")
+                    .hint("start one where its infra.pm3.kdl is: pm3 up")
+            } else {
+                report.detail("projects", projects.join(", "))
+            };
+            if let Some(name) =
+                pm3_common::suggest::closest(project, projects.iter().map(String::as_str))
+            {
+                report = report.hint(format!("did you mean '@{name}'?"));
+            }
+            return report;
+        }
+        if let Some((entity, k)) = target.rsplit_once(':')
+            && let Ok(k) = k.parse::<u32>()
+        {
+            let copies = self.find(entity).await;
+            if let Some(first) = copies.first() {
+                let n = copies.len();
+                return match first.instance {
+                    None => ErrorReport::new(format!(
+                        "{} is a {}, not a cluster: it has no instance {k}",
+                        first.proc_name,
+                        first.config().await.kind
+                    ))
+                    .hint(format!("name it without :{k}: {}", first.proc_name)),
+                    Some(_) => ErrorReport::new(format!("{} has no instance {k}", first.proc_name))
+                        .detail(
+                            "instances",
+                            format!("{}:0 to {}:{}", first.proc_name, first.proc_name, n - 1),
+                        )
+                        .hint(format!(
+                            "more instances: pm3 scale {} {}",
+                            first.proc_name,
+                            k + 1
+                        )),
+                };
+            }
+        }
         let mut report = if target.parse::<u64>().is_ok() {
             ErrorReport::new(format!("no process with id {target}"))
         } else {
@@ -196,13 +301,12 @@ impl ProcessRunner {
         if self.processes.is_empty() {
             return report
                 .detail("processes", "none: this daemon manages no processes yet")
-                .hint("start one: pm3 start ./server.js --name api")
+                .hint("start one: pm3 start ./server.js --name api, or a project: pm3 up")
                 .hint("or bring back the saved list: pm3 revive");
         }
-        let known: Vec<String> = self
-            .processes
+        let known: Vec<String> = Self::entities(&self.processes)
             .iter()
-            .map(|p| format!("{} ({})", p.proc_name, p.idx))
+            .map(|(id, copies)| format!("{} ({id})", copies[0].proc_name))
             .collect();
         let shown = known.len().min(12);
         let mut list = known[..shown].join(", ");
@@ -210,61 +314,104 @@ impl ProcessRunner {
             list.push_str(&format!(", ... {} more", known.len() - shown));
         }
         report = report.detail("processes", list);
-        if let Some(name) = pm3_common::suggest::closest(
-            target,
-            self.processes.iter().map(|p| p.proc_name.as_ref()),
-        ) {
+        let name = target.rsplit('/').next().unwrap_or(target);
+        if let Some(name) =
+            pm3_common::suggest::closest(name, self.processes.iter().map(|p| p.proc_name.as_ref()))
+        {
             report = report.hint(format!("did you mean '{name}'?"));
         }
-        report.hint("names and ids are listed by: pm3 list")
+        report.hint("names and ids are listed by: pm3 ls")
     }
 
-    pub async fn run(&mut self) -> Result<()> {
-        Self::start_all(self.processes.clone()).await;
-        Ok(())
-    }
-
-    /// Starts every process whose desired state is running.
-    async fn start_all(processes: Vec<Arc<PmProcess>>) {
-        let mut set = JoinSet::new();
-
-        for process in processes {
-            set.spawn(async move {
-                if !process.is_active().await {
-                    return;
-                }
-
-                if let Err(e) = process.awake().await {
-                    process.not_initialized().await;
-                    eprintln!("[pm3] {} failed to start: {e}", process.proc_name);
-                }
-            });
+    /// Starts every copy whose desired state is running, in layers by
+    /// `depends-on`: a layer starts once what it depends on is ready.
+    pub(super) async fn start_all(processes: Vec<Arc<PmProcess>>) {
+        let mut deps = Vec::new();
+        for (_, copies) in Self::entities(&processes) {
+            let cfg = copies[0].config().await;
+            deps.push((cfg.proc_name.clone(), cfg.depends_on.clone()));
         }
-
-        while let Some(res) = set.join_next().await {
-            if let Err(e) = res {
-                eprintln!("[pm3] task join error: {e}");
+        let awaited: std::collections::HashSet<String> =
+            deps.iter().flat_map(|(_, d)| d.iter().cloned()).collect();
+        for layer in super::projects::layers(&deps) {
+            let mut set = JoinSet::new();
+            for process in processes
+                .iter()
+                .filter(|p| layer.iter().any(|n| **n == *p.proc_name))
+            {
+                let process = Arc::clone(process);
+                let wait = awaited.contains(&*process.proc_name);
+                set.spawn(async move {
+                    if !process.is_active().await
+                        || process.config().await.kind == pm3_common::config::Kind::Job
+                    {
+                        return;
+                    }
+                    if let Err(e) = process.awake().await {
+                        process.not_initialized().await;
+                        eprintln!("[pm3] {} failed to start: {e}", process.display_name());
+                        return;
+                    }
+                    if wait && let Err(e) = process.wait_ready().await {
+                        eprintln!("[pm3] {e:#}");
+                    }
+                });
+            }
+            while let Some(res) = set.join_next().await {
+                if let Err(e) = res {
+                    eprintln!("[pm3] task join error: {e}");
+                }
             }
         }
     }
 
     pub async fn restore(&mut self) -> Result<()> {
         // At boot, start what is valid; the daemon log names the rest.
-        let (configs, _problems) = crate::utils::pm3_safe_cfg_handler::parse_configs()?;
+        let (configs, problems) = crate::utils::pm3_safe_cfg_handler::parse_configs()?;
+        // All or nothing per project: one invalid file keeps its whole project down.
+        let broken = crate::process_runner::projects::broken(&problems);
         let ids = assign_ids(&configs, &HashMap::new());
         let mut metrics = Vec::with_capacity(configs.len());
+        let mut held = Vec::new();
         for (cfg, id) in configs.into_iter().zip(ids) {
-            let process = PmProcess::new(cfg, id);
-            metrics.push((process.idx, process.proc_name.to_string()));
-            self.processes.push(Arc::new(process));
+            let hold = cfg.project.as_ref().is_some_and(|p| broken.contains(p));
+            for process in PmProcess::copies(cfg, id) {
+                metrics.push((process.idx, process.state_name()));
+                let process = Arc::new(process);
+                if hold {
+                    held.push(Arc::clone(&process));
+                }
+                self.processes.push(process);
+            }
         }
         MetricsService::sync_processes(metrics).await?;
-        self.run().await
+        for p in &held {
+            eprintln!(
+                "[pm3] {} not started: another definition of its project is invalid",
+                p.display_name()
+            );
+            p.not_initialized().await;
+        }
+        Self::start_all(
+            self.processes
+                .iter()
+                .filter(|p| !held.iter().any(|h| h.idx == p.idx))
+                .cloned()
+                .collect(),
+        )
+        .await;
+        for p in &self.processes {
+            if !held.iter().any(|h| h.idx == p.idx) {
+                p.catch_up().await;
+            }
+        }
+        Ok(())
     }
 
     pub async fn dispatch(
         &mut self,
         rx: &mut mpsc::Receiver<RunnerCommand>,
+        timers: &mut mpsc::UnboundedReceiver<crate::scheduler::Fired>,
         mut shutdown: oneshot::Receiver<()>,
     ) {
         println!("Dispatching processes...");
@@ -277,6 +424,11 @@ impl ProcessRunner {
                 _ = &mut shutdown => {
                     rx.close();
                     break;
+                }
+                Some(fired) = timers.recv() => {
+                    if let Some(p) = self.processes.iter().find(|p| p.idx == fired.key.idx) {
+                        p.on_timer(fired).await;
+                    }
                 }
                 _ = tick.tick() => {
                     if !self.processes.is_empty() {
@@ -400,7 +552,7 @@ impl ProcessRunner {
                             "process '{}' already exists and is running",
                             config.proc_name
                         ))
-                        .detail("id", existing.idx)
+                        .detail("id", existing.id)
                         .detail("command", current.exec_name.display())
                         .detail("cwd", current.exec_dir.display())
                         .hint(format!("restart it: pm3 restart {}", config.proc_name))
@@ -426,28 +578,33 @@ impl ProcessRunner {
 
                 // Ids are the daemon's to give; one in the request is ignored.
                 let started = std::time::Instant::now();
-                let process = PmProcess::new(config, idx::alloc_id());
-
-                if let Err(e) = process.awake().await {
-                    // Nothing of it stays: no definition, no `.env` it got just now.
-                    if overrides_created_env {
-                        env_file::remove(&process.proc_name);
+                let copies = PmProcess::copies(config, idx::alloc_id());
+                let mut results = Vec::new();
+                for process in &copies {
+                    if let Err(e) = process.awake().await {
+                        // Nothing of it stays: no definition, no `.env` it got just now.
+                        for p in &copies {
+                            let _ = p.terminate(None).await;
+                        }
+                        if overrides_created_env {
+                            env_file::remove(&process.proc_name);
+                        }
+                        let _ = reply.send(Err(e));
+                        return Ok(());
                     }
-                    let _ = reply.send(Err(e));
-                    return Ok(());
+                    let mut o = outcome(&process.proc_name, Some(process));
+                    o.ms = started.elapsed().as_millis() as u64;
+                    results.push(o);
                 }
-
-                if let Err(e) =
-                    MetricsService::sync_new_process((process.idx, process.proc_name.to_string()))
-                        .await
-                {
-                    eprintln!("[pm3] metrics registration failed: {e}");
+                for process in copies {
+                    if let Err(e) =
+                        MetricsService::sync_new_process((process.idx, process.state_name())).await
+                    {
+                        eprintln!("[pm3] metrics registration failed: {e}");
+                    }
+                    self.processes.push(Arc::new(process));
                 }
-
-                let mut o = outcome(&process.proc_name, Some(&process));
-                o.ms = started.elapsed().as_millis() as u64;
-                self.processes.push(Arc::new(process));
-                let _ = reply.send(Ok(batch_json("started", vec![o])));
+                let _ = reply.send(Ok(batch_json("started", results)));
 
                 Ok(())
             }
@@ -455,7 +612,7 @@ impl ProcessRunner {
                 stop_programs,
                 reply,
             } => {
-                let (procs, missing) = self.resolve(&stop_programs);
+                let (procs, missing) = self.resolve(&stop_programs).await;
                 for p in &procs {
                     p.set_desired_active(false).await;
                 }
@@ -469,10 +626,23 @@ impl ProcessRunner {
             }
             RunnerCommand::List { reply } => {
                 let mut lines: Vec<String> = Vec::with_capacity(self.processes.len());
+                let declared = super::projects::declared();
 
                 for process in &self.processes {
                     match process.get_current_status(system).await {
-                        Ok(info) => lines.push(info.to_qs_line()),
+                        Ok(info) => {
+                            let mut line = info.to_qs_line();
+                            if process.instance.is_some() {
+                                let cfg = process.config().await;
+                                if let Some(project) = cfg.project
+                                    && let Some(n) = declared.get(&(project, cfg.proc_name.clone()))
+                                    && *n != cfg.instances
+                                {
+                                    line.push_str(&format!("&decl={n}"));
+                                }
+                            }
+                            lines.push(line)
+                        }
                         Err(e) => {
                             lines.push(format!("status=error&msg={}", e));
                         }
@@ -495,7 +665,7 @@ impl ProcessRunner {
                 let out: Vec<String> = self
                     .processes
                     .iter()
-                    .map(|p| format!("{} {}", p.idx, p.proc_name))
+                    .map(|p| format!("{} {}", p.idx, p.display_name()))
                     .collect();
                 let _ = reply.send(Ok(out.join(" ")));
                 Ok(())
@@ -507,7 +677,7 @@ impl ProcessRunner {
                 follow,
             } => {
                 // Names and ids both work; no targets means every process.
-                let (procs, missing) = self.resolve(&programs);
+                let (procs, missing) = self.resolve(&programs).await;
                 if let Some(report) = missing.into_iter().find_map(|m| m.error) {
                     let _ = stream.try_send(Err(report.into()));
                     return Ok(());
@@ -582,7 +752,7 @@ impl ProcessRunner {
                 programs: restart_programs,
                 reply,
             } => {
-                let (procs, missing) = self.resolve(&restart_programs);
+                let (procs, missing) = self.resolve(&restart_programs).await;
                 Self::spawn_batch(procs, missing, "restarted", reply, |p| async move {
                     p.restart().await.map(|_| None)
                 });
@@ -592,7 +762,30 @@ impl ProcessRunner {
                 programs: delete_programs,
                 reply,
             } => {
-                let (procs, missing) = self.resolve(&delete_programs);
+                let (mut procs, mut missing) = self.resolve(&delete_programs).await;
+                // An instance alone is not deleted: the cluster would come back with it.
+                procs.retain(|p| {
+                    let whole = p.instance.is_none()
+                        || delete_programs.iter().all(|t| {
+                            t.rsplit_once(':')
+                                .is_none_or(|(_, k)| k.parse::<u32>().is_err())
+                        });
+                    if !whole {
+                        let mut o = outcome(&p.display_name(), Some(p));
+                        o.error = Some(
+                            ErrorReport::new(format!(
+                                "{} is one instance of a cluster",
+                                p.display_name()
+                            ))
+                            .hint(format!("fewer instances: pm3 scale {} -1", p.proc_name))
+                            .hint(format!("the whole cluster: pm3 delete {}", p.proc_name)),
+                        );
+                        if !missing.iter().any(|m| m.target == o.target) {
+                            missing.push(o);
+                        }
+                    }
+                    whole
+                });
                 // Forget them right away; their applications stop in the background.
                 self.processes
                     .retain(|p| !procs.iter().any(|d| d.idx == p.idx));
@@ -612,7 +805,7 @@ impl ProcessRunner {
                 Ok(())
             }
             RunnerCommand::Reset { programs, reply } => {
-                let (procs, missing) = self.resolve(&programs);
+                let (procs, missing) = self.resolve(&programs).await;
                 Self::spawn_batch(procs, missing, "reset", reply, |p| async move {
                     p.reset_counters().await;
                     Ok(None)
@@ -620,7 +813,7 @@ impl ProcessRunner {
                 Ok(())
             }
             RunnerCommand::Flush { programs, reply } => {
-                let (procs, missing) = self.resolve(&programs);
+                let (procs, missing) = self.resolve(&programs).await;
                 let mut results: Vec<TargetOutcome> = procs
                     .iter()
                     .map(|p| outcome(&p.proc_name, Some(p)))
@@ -670,6 +863,34 @@ impl ProcessRunner {
                 self.apply(request, reply).await;
                 Ok(())
             }
+            RunnerCommand::Down {
+                project,
+                delete,
+                reply,
+            } => {
+                self.down(project, delete, reply).await;
+                Ok(())
+            }
+            RunnerCommand::Scale {
+                target,
+                count,
+                reply,
+            } => {
+                self.scale(target, count, reply).await;
+                Ok(())
+            }
+            RunnerCommand::Reload { programs, reply } => {
+                self.reload(programs, reply).await;
+                Ok(())
+            }
+            RunnerCommand::Job {
+                action,
+                target,
+                reply,
+            } => {
+                self.job(action, target, reply).await;
+                Ok(())
+            }
         }
     }
 
@@ -678,9 +899,9 @@ impl ProcessRunner {
         if target.is_empty() || target == "all" {
             anyhow::bail!("describe takes one process id or name");
         }
-        let (procs, _) = self.resolve(&[target.to_string()]);
+        let (procs, _) = self.resolve(&[target.to_string()]).await;
         let Some(p) = procs.first() else {
-            return Err(self.not_found(target).into());
+            return Err(self.not_found(target).await.into());
         };
         let mut out = p.get_current_status(system).await?.to_json();
         let config = p.config().await;
@@ -699,6 +920,24 @@ impl ProcessRunner {
         out["env_keys"] = serde_json::json!(vars.keys().collect::<Vec<_>>());
         // Those `pm3 export` has to keep; the rest every process gets.
         out["env_custom_keys"] = serde_json::json!(env_file::custom_keys(&vars));
+        if procs.len() > 1 || p.instance.is_some() {
+            let mut instances = Vec::new();
+            for copy in &procs {
+                instances.push(copy.get_current_status(system).await?.to_json());
+            }
+            out["instances"] = serde_json::json!(instances);
+        }
+        if let Some(port) = config.port
+            && config.kind == pm3_common::config::Kind::Cluster
+            && env_file::read_or_empty(&config.proc_name).contains_key("PORT")
+        {
+            out["port_note"] = serde_json::json!(format!(
+                "PORT in the .env is replaced for each instance (instance k gets {port} + k)"
+            ));
+        }
+        out["timezone_warning"] = serde_json::json!(p.zone_warning().await);
+        out["health_spec"] = serde_json::json!(config.health.as_ref().map(|h| h.spec()));
+        out["health_note"] = serde_json::json!(p.health_note().await);
         Ok(out.to_string())
     }
 
@@ -715,7 +954,11 @@ impl ProcessRunner {
             tokio::fs::remove_dir_all(&new_dir).await?;
         }
         tokio::fs::create_dir_all(&new_dir).await?;
-        for proc in &self.processes {
+        for proc in self
+            .processes
+            .iter()
+            .filter(|p| p.instance.unwrap_or(0) == 0)
+        {
             proc.dump_config(&new_dir).await?;
         }
         // Marks the set as complete, for recovery if the swap is interrupted.
@@ -732,8 +975,11 @@ impl ProcessRunner {
         crate::utils::pm3_safe_cfg_handler::sync_dir(&home);
 
         Ok(format!(
-            "{} configs saved to ~/.pm3/configs (backup created in ~/.pm3/configs.old)",
-            self.processes.len()
+            "{} definitions saved to ~/.pm3/configs (backup created in ~/.pm3/configs.old)",
+            self.processes
+                .iter()
+                .filter(|p| p.instance.unwrap_or(0) == 0)
+                .count()
         ))
     }
 
@@ -772,23 +1018,28 @@ impl ProcessRunner {
         let previous: HashMap<u64, Arc<str>> = self
             .processes
             .iter()
-            .map(|p| (p.idx, p.proc_name.clone()))
+            .map(|p| (p.id, p.proc_name.clone()))
             .collect();
+        let previous_keys: Vec<u64> = self.processes.iter().map(|p| p.idx).collect();
         let old: Vec<Arc<PmProcess>> = std::mem::take(&mut self.processes);
         for p in &old {
             p.set_desired_active(false).await;
         }
 
-        let cnt = configs.len();
         let ids = assign_ids(&configs, &previous);
-        for gone in previous.keys().filter(|id| !ids.contains(id)) {
-            forget(&self.subs_sender, *gone).await;
-        }
-        let mut metrics_processes = Vec::with_capacity(cnt);
+        let mut metrics_processes = Vec::new();
         for (cfg, id) in configs.into_iter().zip(ids) {
-            let process = PmProcess::new(cfg, id);
-            metrics_processes.push((process.idx, process.proc_name.to_string()));
-            self.processes.push(Arc::new(process));
+            for process in PmProcess::copies(cfg, id) {
+                metrics_processes.push((process.idx, process.state_name()));
+                self.processes.push(Arc::new(process));
+            }
+        }
+        let cnt = self.processes.len();
+        for gone in previous_keys
+            .iter()
+            .filter(|k| !self.processes.iter().any(|p| p.idx == **k))
+        {
+            forget(&self.subs_sender, *gone).await;
         }
         MetricsService::sync_processes(metrics_processes).await?;
 
@@ -799,7 +1050,7 @@ impl ProcessRunner {
             // the same ports and log files.
             let mut stops = JoinSet::new();
             for proc in old {
-                stops.spawn(async move { (proc.proc_name.clone(), proc.terminate(None).await) });
+                stops.spawn(async move { (proc.display_name(), proc.terminate(None).await) });
             }
             let mut failed = Vec::new();
             while let Some(res) = stops.join_next().await {

@@ -12,10 +12,24 @@ The full list of shipped work is on the [roadmap page](/roadmap/). Follow the [G
 
 In release order, without dates.
 
-- **0.7.0, zero downtime**: several instances (`-i 4`), readiness checks (TCP, HTTP, ready signal), rolling `pm3 reload`, cluster for Node.js, watch mode, groups (`@api`) and `pm3 scale`.
 - **0.8.0, alerts and metrics**: crash notifications (webhook, Telegram, Slack), Prometheus export with a Grafana dashboard, health checks and alert rules, a year of minute averages.
 - **Platforms**: `pm3 run` in containers, macOS (launchd), Windows service, OpenRC.
 - **Later**: `pm3-web`, a panel for many servers.
+
+## 0.7.0
+
+Projects, jobs and clusters in a short file. See [Projects](/docs/process-management/projects/).
+
+- **Projects**: `pm3 up` starts every process, job and cluster of `infra.pm3.kdl` in `depends-on` order, `pm3 down` stops them. `@shop` and `shop/api` address a project and its entities in every command; `pm3 ls` shows them as a tree.
+- **A short file**: only `run` is needed, everything else has a default. A typo, a repeated or mistyped setting is an error with its line and a hint, and `pm3 up` shows each change as before → after. Files of 0.3 to 0.6.1 are read and rewritten in the new form.
+- **Clusters**: `instances 4` and `port 3000` give instance k `PORT = 3000 + k`. `pm3 scale web +1`, `pm3 reload` one instance after another, `pm3 stop web:2` for one copy.
+- **Jobs**: `schedule` with seconds, `@every 10m` and `timezone`; `retries`, `timeout`, `concurrency` and `catch-up`. Every run is recorded: `pm3 job history`, `pm3 job run`, `pm3 job cancel`, `pm3 logs backup --run last`.
+- **A scheduler of its own**: a timer wheel with millisecond resolution, time zones from the system's TZif files, and exact cron.
+- **Health checks**: HTTP, TCP, a command or `notify` (sd_notify). An unhealthy app is restarted; `depends-on`, `pm3 up` and `pm3 reload` wait until it is healthy.
+- **`pm3 init`** asks at most five questions and writes a minimal file with hints in comments.
+- **`pm3 import`** turns PM2 clusters into `cluster` blocks with their port, and namespaces into projects.
+- **KDL only**: `daemon.kdl` and `pm3.kdl` replace `config.proc` and `pm3.env`. A server on 0.1 updates through 0.6.1 first; see [Updating](/docs/getting-started/updating/).
+- **`pm3 update`** installs the latest release with its own installer; `--check` only looks, `--yes` runs it from a job or cron.
 
 ## 0.6.1
 

@@ -5,8 +5,17 @@ use crossterm::style::Color;
 use pm3_common::protocol::{Command, ErrorReport};
 use serde_json::Value;
 
-/// `pm3 describe <id|name>`: status, definition and log locations of one process.
+/// `pm3 describe <id|name>`: status, definition and log locations of one
+/// process, job or cluster; `pm3 describe @project`: the project's tree.
 pub fn describe_program(target: String) -> Result<()> {
+    if target.starts_with('@') {
+        return super::status::list(super::status::ListOptions {
+            targets: vec![target],
+            compact: false,
+            flat: false,
+            projects: false,
+        });
+    }
     let reply = send_command(Command::Describe { target })?;
     let info: Value = serde_json::from_str(&reply)
         .map_err(|e| ErrorReport::new("unexpected reply from the daemon").detail("cause", e))?;
@@ -86,6 +95,15 @@ fn render(info: &Value, width: usize) -> String {
     }
     rows.push(("name", text(&info["name"])));
     rows.push(("id", text(&info["id"])));
+    let kind = cfg["kind"].as_str().unwrap_or("process");
+    rows.push(("type", kind.to_string()));
+    if let Some(project) = cfg["project"].as_str() {
+        rows.push(("project", project.to_string()));
+    }
+    if let Some(deps) = cfg["depends_on"].as_array().filter(|d| !d.is_empty()) {
+        let deps: Vec<&str> = deps.iter().filter_map(Value::as_str).collect();
+        rows.push(("depends on", deps.join(", ")));
+    }
     rows.push(("status", status));
     rows.push(("pid", text(&info["pid"])));
     rows.push(("started", since(&info["started_at"])));
@@ -128,6 +146,98 @@ fn render(info: &Value, width: usize) -> String {
         rows.push(("memory", row));
     }
     rows.push(("user", text(&info["user"])));
+    if let Some(port) = cfg["port"].as_u64() {
+        let n = cfg["instances"].as_u64().unwrap_or(1);
+        rows.push((
+            "port",
+            if kind == "cluster" && n > 1 {
+                format!("{port}-{} (instance k: PORT = {port} + k)", port + n - 1)
+            } else {
+                port.to_string()
+            },
+        ));
+    }
+    if let Some(note) = info["port_note"].as_str() {
+        rows.push(("", note.to_string()));
+    }
+    if let Some(instances) = info["instances"].as_array() {
+        let lines: Vec<String> = instances
+            .iter()
+            .map(|i| {
+                let k = i["facts"]["inst"].as_str().unwrap_or("0");
+                let mut line = format!("{}:{k}  {}", text(&info["name"]), text(&i["status"]));
+                if let Some(pid) = i["pid"].as_u64() {
+                    line.push_str(&format!("  pid {pid}"));
+                }
+                if let Some(port) = i["facts"]["port"].as_str() {
+                    line.push_str(&format!("  port {port}"));
+                }
+                if let Some(h) = i["facts"]["health"].as_str() {
+                    line.push_str(&format!("  {h}"));
+                }
+                line
+            })
+            .collect();
+        rows.push(("instances", lines.join("\n")));
+    }
+    if let Some(spec) = info["health_spec"].as_str() {
+        let mut row = spec.to_string();
+        if let Some(state) = info["facts"]["health"].as_str().filter(|s| !s.is_empty()) {
+            row.push_str(&format!(" · {state}"));
+        }
+        if let Some(note) = info["health_note"].as_str() {
+            row.push_str(&format!(" · last: {note}"));
+        }
+        rows.push(("health", row));
+    }
+    if let Some(job) = cfg["job"].as_object() {
+        let get = |k: &str| job.get(k).map(text).unwrap_or_default();
+        rows.push((
+            "schedule",
+            format!(
+                "{} ({})",
+                get("schedule"),
+                job.get("timezone")
+                    .and_then(Value::as_str)
+                    .unwrap_or("server time")
+            ),
+        ));
+        rows.push((
+            "runs",
+            format!(
+                "{} · retries {} · concurrency {} · keeps {} runs",
+                match job.get("timeout_ms").and_then(Value::as_u64) {
+                    Some(ms) => format!("timeout {ms} ms"),
+                    None => "no timeout".into(),
+                },
+                get("retries"),
+                get("concurrency"),
+                get("keep_runs")
+            ),
+        ));
+    }
+    if cfg["job"].is_object() {
+        let facts = &info["facts"];
+        let secs = |k: &str| facts[k].as_str().and_then(|s| s.parse::<u64>().ok());
+        if let (Some(last), Some(at)) = (facts["job_last"].as_str(), secs("job_at")) {
+            rows.push(("last run", format!("{last} · {}", local_time(at))));
+        }
+        let name = text(&info["name"]);
+        rows.push((
+            "next run",
+            match secs("job_next") {
+                Some(next) => local_time(next),
+                None => "not scheduled (stopped)".into(),
+            },
+        ));
+        rows.push((
+            "history",
+            format!("pm3 job history {name} · pm3 logs {name} --run last"),
+        ));
+    }
+    if let Some(w) = info["timezone_warning"].as_str() {
+        rows.push(("time zone", w.to_string()));
+    }
 
     let mut command = vec![quote(&text(&cfg["exec_name"]))];
     if let Some(args) = cfg["exec_args"].as_array() {

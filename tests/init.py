@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""`pm3 init` end to end in a real terminal (pexpect): the questions, the
-checks on each answer, the file it writes, and `pm3 apply` started from it.
-Also changing a process of the file, `--yes`, and the refusal without a TTY."""
+"""`pm3 init` end to end in a real terminal (pexpect): the five questions,
+the checks on each answer, the minimal file it writes, and `pm3 up` started
+from it. Also `--add`, `--yes`, and the refusal without a TTY."""
 import argparse
 import json
 import os
@@ -77,59 +77,86 @@ class Init(unittest.TestCase):
             time.sleep(.05)
 
     def processes(self):
-        return {p['name']: p for p in json.loads(self.run_cli('list', '--json').stdout)}
+        return {p['name']: p for p in json.loads(self.run_cli('list', '--flat', '--json').stdout)}
 
-    def test_the_builder_writes_a_whole_file_and_applies_it(self):
+    def type_over(self, child, text):
+        for key in ['\x7f'] * 12 + [text, ENTER]:
+            child.send(key)
+            time.sleep(.05)
+
+    def test_five_questions_write_a_minimal_project_and_start_it(self):
         child = self.spawn()
         child.expect_exact('pm3 init')
         # A wrong name is caught on the spot, with the reason.
-        self.answer(child, 'Process name', *['\x7f'] * 10, 'bad name!', ENTER)
+        self.answer(child, 'Project name')
+        self.type_over(child, 'bad name!')
         child.expect_exact("use letters, digits, '.', '_' or '-'")
-        for key in ['\x7f'] * 10 + ['web', ENTER]:
-            child.send(key)
-            time.sleep(.05)
+        self.type_over(child, 'shop')
         self.answer(child, 'What to run?', ENTER)                       # ./run.sh, found in the project
-        self.answer(child, 'Restart', ENTER)                            # Always
-        self.answer(child, 'Memory limit', DOWN, DOWN, ENTER)           # 512M
-        self.answer(child, 'Restart on a schedule', DOWN, ENTER)        # every night at 03:00
-        child.expect_exact('next restarts')
-        self.answer(child, 'Variables file', ENTER)                     # .env
-        self.answer(child, 'Add another process?', ENTER)               # no
-        child.expect_exact('format=4')
-        child.expect_exact('pm3 apply --dry-run')
-        child.expect(r'\+ │ web')
-        self.answer(child, 'What next?', ENTER)                         # write and apply
-        child.expect(pexpect.EOF, timeout=30)
+        self.answer(child, 'Is it a web application?', ENTER)           # no: no port found
+        self.answer(child, 'How many instances?', DOWN, ENTER)          # one per core: a cluster
+        self.answer(child, 'Also a job on a schedule?', DOWN, ENTER)    # every night at 03:00
+        child.expect_exact('next runs')
+        self.answer(child, 'What does the job run?')
+        self.type_over(child, './run.sh')
+        child.expect_exact('pm3 up --dry-run')
+        child.expect(r'\+ │ shop')
+        self.answer(child, 'What next?', ENTER)                         # start it now
+        child.expect(pexpect.EOF, timeout=60)
         child.close()
         self.assertEqual(child.exitstatus, 0, (self.home/'init.out').read_text())
 
         text = (self.project/'infra.pm3.kdl').read_text()
-        for line in ('process "web" format=4', 'exec "./run.sh"', 'cwd "."', 'max-memory "512M"',
-                     'cron "0 3 * * *"', 'env-file "./.env"', 'stop-exit-codes #null', 'log-dir #null'):
+        for line in ('project "shop"', 'cluster "shop" {', 'run "./run.sh"', 'instances ',
+                     'env-file ".env"', 'job "nightly" {', 'schedule "0 3 * * *"', '// max-memory'):
             self.assertIn(line, text)
+        for old in ('format=', 'cwd ', 'exec '):
+            self.assertNotIn(old, text)
         self.assertEqual(self.run_cli('check', str(self.project/'infra.pm3.kdl')).returncode, 0)
         deadline = time.monotonic() + 10
-        while self.processes().get('web', {}).get('status') != 'running':
+        while self.processes().get('shop', {}).get('status') != 'running':
             self.assertLess(time.monotonic(), deadline, self.processes())
             time.sleep(.1)
-        plan = json.loads(self.run_cli('apply', str(self.project/'infra.pm3.kdl'), '--dry-run', '--json').stdout)
-        self.assertEqual([e['change'] for e in plan['plan']], ['unchanged'])
+        plan = json.loads(self.run_cli('up', '--dry-run', '--json', cwd=self.project).stdout)
+        self.assertEqual({e['change'] for e in plan['plan']}, {'unchanged'})
 
-        # Again: change the process; every answer starts at what the file says.
-        child = self.spawn()
-        self.answer(child, 'What now?', DOWN, ENTER)                    # Change web
-        for prompt in ('Process name', 'What to run?', 'Restart', 'Memory limit',
-                       'Restart on a schedule', 'Variables file', 'Add another process?'):
+        # A file that exists is added to only with --add.
+        refused = self.run_cli('init', '--yes', cwd=self.project)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn('pm3 init --add', refused.stderr)
+        child = self.spawn('--add')
+        self.answer(child, 'Name', ENTER)                               # shop-2
+        for prompt in ('What to run?', 'Is it a web application?', 'How many instances?',
+                       'Also a job on a schedule?'):
             self.answer(child, prompt, ENTER)
         self.answer(child, 'What next?', DOWN, ENTER)                   # only write it
         child.expect(pexpect.EOF)
         child.close()
         self.assertEqual(child.exitstatus, 0, (self.home/'init.out').read_text())
-        self.assertEqual((self.project/'infra.pm3.kdl').read_text(), text)
+        added = (self.project/'infra.pm3.kdl').read_text()
+        self.assertTrue(added.startswith(text), added)
+        self.assertIn('process "shop-2" {', added)
+
+    def test_a_web_application_gets_its_port_and_a_check(self):
+        (self.project/'.env').write_text('PORT=4321\n')
+        child = self.spawn()
+        self.answer(child, 'Project name', ENTER)
+        self.answer(child, 'What to run?', ENTER)
+        self.answer(child, 'Is it a web application?', ENTER)           # yes: PORT=4321 in .env
+        self.answer(child, 'Port', ENTER)
+        self.answer(child, 'How many instances?', ENTER)
+        self.answer(child, 'Also a job on a schedule?', ENTER)
+        self.answer(child, 'What next?', DOWN, ENTER)                   # only write it
+        child.expect(pexpect.EOF)
+        child.close()
+        text = (self.project/'infra.pm3.kdl').read_text()
+        self.assertIn('process "shop" {', text)
+        self.assertIn('port 4321', text)
+        self.assertIn('health "tcp:{port}"', text)
 
     def test_cancel_writes_nothing(self):
         child = self.spawn()
-        self.answer(child, 'Process name', ENTER)
+        self.answer(child, 'Project name', ENTER)
         child.sendcontrol('c')
         child.expect(pexpect.EOF)
         child.close()
@@ -145,8 +172,8 @@ class Init(unittest.TestCase):
         done = self.run_cli('init', '--yes', cwd=self.project)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         text = (self.project/'infra.pm3.kdl').read_text()
-        self.assertIn('process "shop" format=4', text)
-        self.assertIn('exec "./run.sh"', text)
+        self.assertIn('project "shop"', text)
+        self.assertIn('process "shop" {\n    run "./run.sh"', text)
         self.assertIn('shop', self.processes())
 
 

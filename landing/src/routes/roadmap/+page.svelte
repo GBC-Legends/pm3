@@ -24,7 +24,7 @@
 
 <Seo
 	title="Roadmap — PM3"
-	description="What comes to PM3 next: zero-downtime reloads, free alerts and metrics, and more platforms."
+	description="What comes to PM3 next: free alerts and metrics, and more platforms. What shipped in each release."
 	path="/roadmap/"
 />
 
@@ -36,7 +36,7 @@
 			Where PM3 is, and where it is going.
 		</h1>
 		<p class="mt-4 max-w-2xl text-lg text-ink-200">
-			No dates, just order. 0.6.1 is out, with a bordered <code class="font-mono text-base text-white">pm3 list</code> that reads in every terminal. 0.6.0 brought memory limits, cron restarts, the whole process tree in metrics, log search and <code class="font-mono text-base text-white">pm3 init</code>. Next is 0.7.0.
+			No dates, just order. 0.7.0 is out: projects with <code class="font-mono text-base text-white">pm3 up</code>, scheduled jobs with history, clusters with a port per instance, health checks and a short project file. Next is 0.8.0.
 		</p>
 		<div class="mt-8 max-w-2xl">
 			<div class="flex h-2 overflow-hidden rounded-full bg-ink-700">

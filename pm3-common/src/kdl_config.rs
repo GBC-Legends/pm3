@@ -1,49 +1,18 @@
-//! The KDL format of saved process definitions (`~/.pm3/configs/NAME.kdl`):
+//! Saved definitions (`~/.pm3/configs/NAME.kdl`) and the reader of older
+//! files.
 //!
-//! ```kdl
-//! process "api" format=4 id=3 {
-//!     exec "/usr/bin/node"
-//!     args "server.js" "--motd" "hello world"
-//!     cwd "/srv/api"
-//!     active #true
-//!     restart autorestart=#true max-restarts=15 min-uptime-ms=1000 delay-ms=0
-//!     stop-exit-codes #null
-//!     kill-timeout-ms 5000
-//!     max-memory "500M"
-//!     cron "0 3 * * *"
-//!     max-log-size-mb 10
-//!     log-timestamps #false
-//!     log-dir #null
-//!     env-file "/srv/api/.env.production"
-//!     infra-file "/srv/api/infra.pm3.kdl"
-//! }
-//! ```
+//! The current format is in [`crate::format`]. Files are read by a list of
+//! readers, newest first, until one takes them ([`read_file`]):
 //!
-//! Every setting is required, each exactly once, and `restart` needs all
-//! four properties: a file that lost a line (a bad edit, a cut-off copy) is
-//! an error naming what is missing, never a silently different process. An
-//! unclosed `{` or a cut-off string fails to parse. `args` may be empty
-//! (`args` alone); `stop-exit-codes`, `max-memory`, `cron`, `log-dir`,
-//! `env-file` and `infra-file` say "none" as `#null`.
+//! 1. the current format (also takes files that only use older spellings,
+//!    such as `exec`/`args` or `kill-timeout-ms`, and files that leave
+//!    settings out);
+//! 2. the strict format of pm3 0.3 to 0.6.1, with or without `format=2|3|4`
+//!    on the `process` line: every setting of its version present, each once.
 //!
-//! `infra-file` is the project file `pm3 apply` created the process from (its
-//! owner) and `env-file` where apply took its variables. The variables are
-//! not part of the definition: they live in the process's own `.env` file.
-//!
-//! Older files are read by the rules of the format they were written in, with
-//! the settings they did not have turned off:
-//! - `format=3` (pm3 0.5) has no `delay-ms`, `stop-exit-codes`, `max-memory`,
-//!   `cron`, `log-timestamps` and `log-dir`. Like `format=2` files they stay
-//!   as they are until the next `pm3 save` or `pm3 apply`.
-//! - `format=2` (pm3 0.4) has no `env-file` and `infra-file`: there was no
-//!   `pm3 apply`, so its processes have neither. The rest is required. These
-//!   files stay as they are until the next `pm3 save` or `pm3 apply`, so that
-//!   an update the installer rolls back leaves files 0.4 can read.
-//! - no `format` (pm3 0.3) also left out `args` when empty and
-//!   `max-log-size-mb` when default. The daemon rewrites these when it loads
-//!   them.
-//!
-//! The project file itself (`infra.pm3.kdl`) is read by [`crate::infra`].
+//! A file the newest reader does not take but the older one does is written
+//! anew in the current form. One that neither takes gets the newest
+//! reader's error, with a note that it is no older file either.
 
 use crate::config::{ProcessConfig, RestartPolicy};
 use kdl::{KdlDocument, KdlNode, KdlValue};
@@ -77,101 +46,15 @@ pub(crate) fn path_str(p: &std::path::Path) -> String {
     quote(&p.to_string_lossy())
 }
 
-fn bool_lit(b: bool) -> &'static str {
-    if b { "#true" } else { "#false" }
-}
-
-/// Serializes one definition. The output parses back to an equal config
-/// (environment variables excluded).
+/// Serializes one definition in the current format, every setting spelled
+/// out. The output parses back to an equal config (environment variables
+/// excluded).
 pub fn to_kdl(cfg: &ProcessConfig) -> String {
-    let mut out = String::new();
-    match &cfg.infra_file {
-        None => out.push_str("// pm3 process definition. Edit it, then run `pm3 revive`.\n"),
-        Some(file) => out.push_str(&format!(
-            "// Written by `pm3 apply`; edit the infra file, not this one: {}\n",
-            path_str(file)
-        )),
-    }
-    out.push_str(&format!(
-        "// Environment variables: ~/.pm3/processes/{}/.env\n",
-        cfg.proc_name
-    ));
-    out.push_str(&format!(
-        "process {} format={FORMAT}",
-        quote(&cfg.proc_name)
-    ));
-    if let Some(id) = cfg.id {
-        out.push_str(&format!(" id={id}"));
-    }
-    out.push_str(" {\n");
-    for (key, value) in settings_of(cfg) {
-        out.push_str("    ");
-        out.push_str(key);
-        if !value.is_empty() {
-            out.push(' ');
-            out.push_str(&value);
-        }
-        out.push('\n');
-    }
-    out.push_str("}\n");
-    out
-}
-
-/// Every setting of a definition as it is written in KDL, in file order.
-/// `pm3 apply` compares definitions with it.
-pub fn settings_of(cfg: &ProcessConfig) -> Vec<(&'static str, String)> {
-    let args: Vec<String> = cfg.exec_args.iter().map(|a| quote(a)).collect();
-    let optional = |p: &Option<PathBuf>| p.as_deref().map_or("#null".to_string(), path_str);
-    vec![
-        ("exec", path_str(&cfg.exec_name)),
-        ("args", args.join(" ")),
-        ("cwd", path_str(&cfg.exec_dir)),
-        ("active", bool_lit(cfg.active).to_string()),
-        (
-            "restart",
-            format!(
-                "autorestart={} max-restarts={} min-uptime-ms={} delay-ms={}",
-                bool_lit(cfg.restart.autorestart),
-                cfg.restart.max_restarts,
-                cfg.restart.min_uptime_ms,
-                cfg.restart.delay_ms
-            ),
-        ),
-        (
-            "stop-exit-codes",
-            if cfg.stop_exit_codes.is_empty() {
-                "#null".to_string()
-            } else {
-                let codes: Vec<String> = cfg.stop_exit_codes.iter().map(i32::to_string).collect();
-                codes.join(" ")
-            },
-        ),
-        ("kill-timeout-ms", cfg.kill_timeout_ms.to_string()),
-        (
-            "max-memory",
-            cfg.max_memory.map_or("#null".to_string(), |b| {
-                quote(&crate::config::format_size(b))
-            }),
-        ),
-        (
-            "cron",
-            cfg.cron.as_deref().map_or("#null".to_string(), quote),
-        ),
-        (
-            "max-log-size-mb",
-            cfg.max_log_size
-                .unwrap_or(crate::config::DEFAULT_MAX_LOG_SIZE_MB)
-                .to_string(),
-        ),
-        ("log-timestamps", bool_lit(cfg.log_timestamps).to_string()),
-        ("log-dir", optional(&cfg.log_dir)),
-        ("env-file", optional(&cfg.env_file)),
-        ("infra-file", optional(&cfg.infra_file)),
-    ]
+    crate::format::to_saved(cfg)
 }
 
 /// Line (1-based) of a byte offset, for error messages.
-fn line_of(text: &str, offset: usize) -> usize {
+pub(crate) fn line_of(text: &str, offset: usize) -> usize {
     text[..offset.min(text.len())].matches('\n').count() + 1
 }
 
@@ -248,14 +131,14 @@ impl Ctx<'_> {
 
     /// The node's positional arguments; properties are rejected unless
     /// allowed, and so is a `{ ... }` block.
-    fn args<'n>(&self, node: &'n KdlNode, props: &[&str]) -> Res<Vec<&'n KdlValue>> {
+    pub(crate) fn args<'n>(&self, node: &'n KdlNode, props: &[&str]) -> Res<Vec<&'n KdlValue>> {
         if node.children().is_some_and(|c| !c.nodes().is_empty()) {
             return Err(self.err(node, format!("'{}' takes no block", node.name().value())));
         }
         self.entries(node, props)
     }
 
-    fn entries<'n>(&self, node: &'n KdlNode, props: &[&str]) -> Res<Vec<&'n KdlValue>> {
+    pub(crate) fn entries<'n>(&self, node: &'n KdlNode, props: &[&str]) -> Res<Vec<&'n KdlValue>> {
         let mut args = Vec::new();
         for entry in node.entries() {
             match entry.name() {
@@ -276,26 +159,31 @@ impl Ctx<'_> {
         Ok(args)
     }
 
-    fn one<'n>(&self, node: &'n KdlNode) -> Res<&'n KdlValue> {
+    pub(crate) fn one<'n>(&self, node: &'n KdlNode) -> Res<&'n KdlValue> {
         match self.args(node, &[])?.as_slice() {
             [v] => Ok(v),
             _ => Err(self.err(node, format!("'{}' takes one value", node.name().value()))),
         }
     }
 
-    fn string(&self, node: &KdlNode) -> Res<String> {
+    pub(crate) fn string(&self, node: &KdlNode) -> Res<String> {
         self.one(node)?
             .as_string()
             .map(str::to_string)
             .ok_or_else(|| self.err(node, format!("'{}' must be a string", node.name().value())))
     }
 
-    fn boolean(&self, node: &KdlNode, v: &KdlValue, what: &str) -> Res<bool> {
+    pub(crate) fn boolean(&self, node: &KdlNode, v: &KdlValue, what: &str) -> Res<bool> {
         v.as_bool()
             .ok_or_else(|| self.err(node, format!("{what} must be #true or #false")))
     }
 
-    fn number<T: TryFrom<i128>>(&self, node: &KdlNode, v: &KdlValue, what: &str) -> Res<T> {
+    pub(crate) fn number<T: TryFrom<i128>>(
+        &self,
+        node: &KdlNode,
+        v: &KdlValue,
+        what: &str,
+    ) -> Res<T> {
         v.as_integer()
             .and_then(|n| T::try_from(n).ok())
             .ok_or_else(|| self.err(node, format!("{what} must be a non-negative whole number")))
@@ -310,7 +198,7 @@ impl Ctx<'_> {
     }
 
     /// A path, or `#null` for none.
-    fn optional_path(&self, node: &KdlNode) -> Res<Option<PathBuf>> {
+    pub(crate) fn optional_path(&self, node: &KdlNode) -> Res<Option<PathBuf>> {
         let v = self.one(node)?;
         if v.is_null() {
             return Ok(None);
@@ -597,32 +485,50 @@ pub(crate) fn parse_document(text: &str) -> Result<KdlDocument, Problem> {
     })
 }
 
-/// Every `process` node of a document.
-pub fn parse_processes(text: &str) -> Result<Vec<ProcessConfig>, String> {
-    let doc = parse_document(text).map_err(|e| e.to_string())?;
-    let ctx = Ctx { text };
-    doc.nodes()
-        .iter()
-        .map(|n| {
-            ctx.process(n)
-                .map(|(cfg, _)| cfg)
-                .map_err(|e| e.to_string())
-        })
-        .collect()
-}
-
-/// A saved definition file `NAME.kdl`: one `process` node whose name is the
-/// file's name.
+/// A saved definition file `NAME.kdl`: one block whose name is the file's.
 pub fn from_kdl_file(text: &str, file_stem: &str) -> Result<ProcessConfig, String> {
     read_file(text, file_stem).map(|(cfg, _)| cfg)
 }
 
-/// Like [`from_kdl_file`], also telling whether the file is in the 0.3 format
-/// and should be rewritten.
+/// Which reader took a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reader {
+    Current,
+    /// pm3 0.3 to 0.6.1.
+    Older,
+}
+
+/// Reads a saved definition with the newest reader that takes it. The flag
+/// says whether the file should be written anew: it was read by the older
+/// reader, or does not spell out every setting as pm3 writes them.
 pub fn read_file(text: &str, file_stem: &str) -> Result<(ProcessConfig, bool), String> {
+    read_versioned(text, file_stem).map(|(cfg, _, rewrite)| (cfg, rewrite))
+}
+
+/// [`read_file`], also telling which reader took it.
+pub fn read_versioned(
+    text: &str,
+    file_stem: &str,
+) -> Result<(ProcessConfig, Reader, bool), String> {
+    match crate::format::read_saved(text, file_stem) {
+        Ok(cfg) => {
+            let rewrite = text != crate::format::to_saved(&cfg);
+            Ok((cfg, Reader::Current, rewrite))
+        }
+        Err(newest) => match read_older(text, file_stem) {
+            Ok(cfg) => Ok((cfg, Reader::Older, true)),
+            Err(older) => Err(format!(
+                "{newest} (nor is it a file of pm3 0.3 to 0.6.1: {older})"
+            )),
+        },
+    }
+}
+
+/// The older strict reader, for one saved file.
+fn read_older(text: &str, file_stem: &str) -> Result<ProcessConfig, String> {
     let doc = parse_document(text).map_err(|e| e.to_string())?;
     let ctx = Ctx { text };
-    let (cfg, legacy) = match doc.nodes() {
+    let (mut cfg, _) = match doc.nodes() {
         [node] => ctx.process(node).map_err(|e| e.to_string())?,
         [] => return Err("no 'process' node".into()),
         nodes => {
@@ -638,17 +544,26 @@ pub fn read_file(text: &str, file_stem: &str) -> Result<(ProcessConfig, bool), S
             cfg.proc_name, cfg.proc_name
         ));
     }
-    Ok((cfg, legacy))
+    cfg.project = project_of(cfg.infra_file.as_deref());
+    Ok(cfg)
 }
 
-/// The version of the file format [`to_kdl`] writes.
-pub const FORMAT: u64 = 4;
+/// The project of a process `pm3 apply` made before projects existed: the
+/// name of its infra file's directory.
+pub fn project_of(infra_file: Option<&std::path::Path>) -> Option<String> {
+    let dir = infra_file?.parent()?.file_name()?.to_str()?;
+    crate::config::validate_proc_name(dir).ok()?;
+    Some(dir.to_string())
+}
+
+/// The newest `format=` the older reader knows.
+pub(crate) const FORMAT: u64 = 4;
 
 /// Settings pm3 0.3 left out at their defaults.
 const OPTIONAL_IN_0_3: &[&str] = &["args", "max-log-size-mb"];
 
 /// Settings of a saved `process` block.
-pub const SETTINGS: &[&str] = &[
+pub(crate) const SETTINGS: &[&str] = &[
     "exec",
     "args",
     "cwd",
@@ -689,15 +604,6 @@ const SETTINGS_2: &[&str] = &[
     "max-log-size-mb",
 ];
 
-pub fn from_kdl(text: &str) -> Result<ProcessConfig, String> {
-    let mut all = parse_processes(text)?;
-    match all.len() {
-        1 => Ok(all.remove(0)),
-        0 => Err("no 'process' node".into()),
-        n => Err(format!("{n} 'process' nodes; a saved definition holds one")),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -710,8 +616,8 @@ mod tests {
         }
     }
 
-    /// A complete definition, with `replace` swapping one setting line
-    /// (`None` drops it).
+    /// A complete file of pm3 0.6 (`format=4`), with `replace` swapping one
+    /// setting line (`None` drops it).
     fn file(name: &str, replace: Option<(&str, Option<&str>)>) -> String {
         file_in(FORMAT, name, replace)
     }
@@ -725,6 +631,7 @@ mod tests {
         } else {
             "restart autorestart=#true max-restarts=15 min-uptime-ms=1000"
         };
+        let infra = quote(&abs("files/shop/infra.pm3.kdl").to_string_lossy());
         let lines = [
             ("exec", format!("exec {exec}")),
             ("args", "args \"a b\"".to_string()),
@@ -739,10 +646,10 @@ mod tests {
             ("log-timestamps", "log-timestamps #false".to_string()),
             ("log-dir", "log-dir #null".to_string()),
             ("env-file", "env-file #null".to_string()),
-            ("infra-file", "infra-file #null".to_string()),
+            ("infra-file", format!("infra-file {infra}")),
         ];
         let layout = Layout::of(format).unwrap();
-        let mut out = format!("process \"{name}\" format={format} {{\n");
+        let mut out = format!("process \"{name}\" format={format} id=7 {{\n");
         for (key, line) in lines {
             if !layout.settings.contains(&key) {
                 continue;
@@ -758,271 +665,75 @@ mod tests {
     }
 
     #[test]
-    fn round_trips_tricky_values() {
-        let mut cfg = ProcessConfig::new(
-            "api-1.v2".into(),
-            abs("srv dir/\"q\""),
-            abs("bin/node"),
-            vec![
-                "hello world".into(),
-                "".into(),
-                "a\\b\n\"c\"\t".into(),
-                "#true".into(),
-            ],
-        );
-        cfg.id = Some(42);
-        cfg.active = false;
-        cfg.max_log_size = Some(3);
-        cfg.kill_timeout_ms = 1234;
-        cfg.restart.autorestart = false;
-        cfg.restart.max_restarts = 2;
-        cfg.env_file = Some(abs("srv dir/.env.production"));
-        cfg.infra_file = Some(abs("srv\n dir/infra.pm3.kdl"));
-        cfg.stop_exit_codes = vec![0, 2];
-        cfg.max_memory = Some(1536 << 20);
-        cfg.cron = Some("*/5 9 * * mon-fri".into());
-        cfg.log_timestamps = true;
-        cfg.log_dir = Some(abs("var/log/a b"));
-        cfg.restart.delay_ms = 250;
-        let text = to_kdl(&cfg);
-        assert_eq!(from_kdl(&text).unwrap(), cfg, "{text}");
-        cfg.exec_args.clear();
-        cfg.id = None;
-        cfg.max_log_size = None;
-        let back = from_kdl(&to_kdl(&cfg)).unwrap();
-        // The default is written out explicitly.
-        cfg.max_log_size = Some(crate::config::DEFAULT_MAX_LOG_SIZE_MB);
-        assert_eq!(back, cfg);
-    }
-
-    #[test]
-    fn a_complete_file_parses() {
-        let cfg = from_kdl_file(&file("web", None), "web").unwrap();
+    fn files_of_0_6_are_read_by_the_older_reader_and_rewritten() {
+        let (cfg, reader, rewrite) = read_versioned(&file("web", None), "web").unwrap();
+        assert_eq!((reader, rewrite), (Reader::Older, true));
         assert_eq!(cfg.exec_args, ["a b"]);
-        assert!(cfg.active && cfg.restart.autorestart);
-        assert_eq!(cfg.id, None);
-        let empty = from_kdl(&file("web", Some(("args", Some("args"))))).unwrap();
-        assert!(empty.exec_args.is_empty());
+        assert_eq!(cfg.id, Some(7));
+        assert_eq!(cfg.project.as_deref(), Some("shop"));
+        // Written anew, the newest reader takes it and nothing is lost.
+        let new = to_kdl(&cfg);
+        assert!(!new.contains("format="), "{new}");
+        let (back, reader, rewrite) = read_versioned(&new, "web").unwrap();
+        assert_eq!((reader, rewrite), (Reader::Current, false));
+        let mut want = cfg.clone();
+        want.max_log_size = Some(10);
+        assert_eq!(back, want);
     }
 
     #[test]
-    fn every_lost_line_is_an_error() {
+    fn the_older_reader_stays_strict() {
         for key in SETTINGS {
-            let err = from_kdl(&file("web", Some((key, None)))).unwrap_err();
+            let err = read_file(&file("web", Some((key, None))), "web").unwrap_err();
             assert!(err.contains(&format!("missing '{key}'")), "{key}: {err}");
-            assert!(err.starts_with("line 1:"), "{key}: {err}");
+            assert!(
+                err.contains("nor is it a file of pm3 0.3 to 0.6.1"),
+                "{err}"
+            );
         }
-        let partial = file(
-            "web",
-            Some(("restart", Some("restart autorestart=#true max-restarts=15"))),
-        );
-        let err = from_kdl(&partial).unwrap_err();
-        assert!(err.contains("'restart' is missing min-uptime-ms"), "{err}");
-        // Cut off mid-file: unclosed block.
-        let full = file("web", None);
-        let cut = &full[..full.len() / 2];
-        assert!(from_kdl(cut).is_err());
-    }
-
-    #[test]
-    fn files_from_0_3_are_read_and_marked_for_rewrite() {
-        let exec = quote(&abs("bin/x").to_string_lossy());
-        let old = format!(
-            "process \"web\" id=4 {{\n    exec {exec}\n    cwd {exec}\n    active #true\n    restart autorestart=#true max-restarts=15 min-uptime-ms=1000\n    kill-timeout-ms 5000\n}}\n"
-        );
-        let (cfg, legacy) = read_file(&old, "web").unwrap();
-        assert!(legacy && cfg.exec_args.is_empty() && cfg.max_log_size.is_none());
-        assert_eq!(cfg.id, Some(4));
-        // Still strict about everything 0.3 always wrote.
-        let err = from_kdl(&old.replace("    active #true\n", "")).unwrap_err();
-        assert!(err.contains("missing 'active'"), "{err}");
-        // Rewritten files are in the current format and strict.
-        let new = to_kdl(&cfg);
-        assert!(new.contains("process \"web\" format=4 id=4 {"), "{new}");
-        assert!(!read_file(&new, "web").unwrap().1);
-        let err = from_kdl(&file("web", Some(("args", None)))).unwrap_err();
-        assert!(err.contains("missing 'args'"), "{err}");
-        let err = from_kdl(&file("web", None).replace("format=4", "format=5")).unwrap_err();
+        let err = read_file(&file("web", None).replace("format=4", "format=5"), "web").unwrap_err();
         assert!(err.contains("newer pm3"), "{err}");
-    }
-
-    #[test]
-    fn format_2_files_are_read_by_their_own_strict_rules() {
-        let v2 = file_in(2, "web", None);
-        let (cfg, rewrite) = read_file(&v2, "web").unwrap();
-        assert!(!rewrite && cfg.env_file.is_none() && cfg.infra_file.is_none());
-        let new = to_kdl(&cfg);
-        assert!(new.contains("infra-file #null"), "{new}");
-        assert_eq!(read_file(&new, "web").unwrap(), (cfg, false));
-        // Still strict, and without the settings it never had.
-        let err = from_kdl(&v2.replace("    args \"a b\"\n", "")).unwrap_err();
-        assert!(err.contains("missing 'args'"), "{err}");
-        let err = from_kdl(&file_in(3, "web", None).replace("format=3", "format=2")).unwrap_err();
-        assert!(err.contains("unknown setting 'env-file'"), "{err}");
-        // The same two lines missing from a format 3 file are an error.
-        let err = from_kdl(&v2.replace("format=2", "format=3")).unwrap_err();
-        assert!(err.contains("missing 'env-file', 'infra-file'"), "{err}");
-        assert!(from_kdl(&v2.replace("format=2", "format=1")).is_err());
-    }
-
-    #[test]
-    fn format_3_files_are_read_with_the_new_settings_off() {
-        let v3 = file_in(3, "web", None);
-        let (cfg, rewrite) = read_file(&v3, "web").unwrap();
-        assert!(!rewrite, "kept as it is until the next save or apply");
-        assert!(cfg.stop_exit_codes.is_empty() && cfg.max_memory.is_none() && cfg.cron.is_none());
-        assert!(!cfg.log_timestamps && cfg.log_dir.is_none() && cfg.restart.delay_ms == 0);
-        // Written anew, it is a complete format 4 file.
-        let new = to_kdl(&cfg);
+        // The newest reader's own error comes first.
+        let err = read_file(&file("web", Some(("active", Some("active 1")))), "web").unwrap_err();
         assert!(
-            new.contains("format=4") && new.contains("    cron #null\n"),
-            "{new}"
-        );
-        assert_eq!(read_file(&new, "web").unwrap(), (cfg, false));
-        // Its own settings are still required, and the new ones are not its own.
-        let err = from_kdl(&file_in(3, "web", Some(("cwd", None)))).unwrap_err();
-        assert!(err.contains("missing 'cwd'"), "{err}");
-        let err = from_kdl(
-            &file_in(3, "web", None).replace("min-uptime-ms=1000", "min-uptime-ms=1000 delay-ms=5"),
-        )
-        .unwrap_err();
-        assert!(err.contains("has no property 'delay-ms'"), "{err}");
-        // A format 4 file without the new lines is not mistaken for format 3.
-        let err = from_kdl(&v3.replace("format=3", "format=4")).unwrap_err();
-        assert!(err.contains("'restart' is missing delay-ms"), "{err}");
-        let fixed = v3
-            .replace("format=3", "format=4")
-            .replace("min-uptime-ms=1000", "min-uptime-ms=1000 delay-ms=0");
-        let err = from_kdl(&fixed).unwrap_err();
-        assert!(
-            err.contains("missing 'stop-exit-codes', 'max-memory', 'cron'"),
+            err.starts_with("line 1: 'process' has no property 'format'"),
             "{err}"
         );
     }
 
     #[test]
-    fn new_settings_read_their_values() {
-        let cfg = from_kdl(&file(
+    fn older_versions_keep_their_own_rules() {
+        let (cfg, reader, _) = read_versioned(&file_in(3, "web", None), "web").unwrap();
+        assert_eq!(reader, Reader::Older);
+        assert!(cfg.stop_exit_codes.is_empty() && cfg.cron.is_none() && cfg.restart.delay_ms == 0);
+        let (cfg, _, _) = read_versioned(&file_in(2, "web", None), "web").unwrap();
+        assert!(cfg.infra_file.is_none() && cfg.project.is_none());
+        let err = read_file(
+            &file_in(3, "web", None).replace("format=3", "format=2"),
             "web",
-            Some(("max-memory", Some("max-memory 1048576"))),
-        ))
-        .unwrap();
-        assert_eq!(cfg.max_memory, Some(1 << 20));
-        for (key, line, want) in [
-            (
-                "max-memory",
-                "max-memory \"lots\"",
-                "line 9: max-memory: 'lots' is not a size",
-            ),
-            (
-                "max-memory",
-                "max-memory #true",
-                "line 9: 'max-memory' must be a size",
-            ),
-            ("cron", "cron 5", "line 10: 'cron' must be a string"),
-            ("cron", "cron \"61 * * * *\"", "line 10: cron: minute 61"),
-            (
-                "stop-exit-codes",
-                "stop-exit-codes \"0\"",
-                "line 7: every stop exit code must be",
-            ),
-            (
-                "stop-exit-codes",
-                "stop-exit-codes 1 1",
-                "line 7: stop-exit-codes: 1 is given twice",
-            ),
-            (
-                "log-timestamps",
-                "log-timestamps 1",
-                "line 12: log-timestamps must be #true or #false",
-            ),
-            ("log-dir", "log-dir \"\"", "line 13: 'log-dir' is empty"),
-            (
-                "log-dir",
-                "log-dir \"rel\"",
-                "line 13: log-dir must be an absolute path",
-            ),
-            (
-                "restart",
-                "restart autorestart=#true max-restarts=1 min-uptime-ms=1 delay-ms=99999999",
-                "line 6: delay-ms must be at most",
-            ),
-        ] {
-            let err = from_kdl(&file("api", Some((key, Some(line))))).unwrap_err();
-            assert!(err.starts_with(want), "{line}: {err}");
-        }
+        )
+        .unwrap_err();
+        assert!(err.contains("unknown setting 'env-file'"), "{err}");
     }
 
     #[test]
-    fn errors_name_the_line() {
-        let cases = [
-            (
-                file("a", Some(("active", Some("colour 1")))),
-                "line 5: unknown setting 'colour'",
-            ),
-            (
-                file("a", Some(("active", Some("active 1")))),
-                "line 5: active must be",
-            ),
-            (
-                file("a", Some(("args", Some("exec \"/x\"")))),
-                "line 3: 'exec' is given twice",
-            ),
-            (file("a/b", None), "contains '/'"),
-            (
-                "process \"a\" {\n exec \"unterminated\n}".to_string(),
-                "line ",
-            ),
-        ];
-        for (text, want) in cases {
-            let err = from_kdl(&text).unwrap_err();
-            assert!(err.contains(want), "{text:?}: {err}");
-        }
+    fn files_of_0_3_are_taken_by_the_newest_reader() {
+        let exec = quote(&abs("bin/x").to_string_lossy());
+        let old = format!(
+            "process \"web\" id=4 {{\n    exec {exec}\n    cwd {exec}\n    active #true\n    restart autorestart=#true max-restarts=15 min-uptime-ms=1000\n    kill-timeout-ms 5000\n}}\n"
+        );
+        let (cfg, reader, rewrite) = read_versioned(&old, "web").unwrap();
+        assert_eq!((reader, rewrite), (Reader::Current, true));
+        assert!(cfg.exec_args.is_empty() && cfg.max_log_size.is_none());
+        assert_eq!(cfg.id, Some(4));
     }
 
     #[test]
-    fn strict_files_and_ranges() {
-        assert!(from_kdl_file(&file("api", None), "api").is_ok());
-        let err = from_kdl_file(&file("api", None), "web").unwrap_err();
+    fn file_names_must_match() {
+        let err = read_file(&file("api", None), "web").unwrap_err();
         assert!(err.contains("file is web.kdl"), "{err}");
-        let cases = [
-            (
-                ("kill-timeout-ms", "kill-timeout-ms 99999999"),
-                "line 8: kill-timeout-ms must be at most",
-            ),
-            (
-                ("max-log-size-mb", "max-log-size-mb 0"),
-                "line 11: max-log-size-mb must be 1 to",
-            ),
-            (
-                (
-                    "restart",
-                    "restart autorestart=#true max-restarts=20000 min-uptime-ms=1 delay-ms=0",
-                ),
-                "line 6: max-restarts must be at most",
-            ),
-            (
-                ("kill-timeout-ms", "kill-timout-ms 1"),
-                "did you mean 'kill-timeout-ms'?",
-            ),
-        ];
-        for ((key, line), want) in cases {
-            let err = from_kdl(&file("api", Some((key, Some(line))))).unwrap_err();
-            assert!(err.contains(want), "{line}: {err}");
-        }
-        // Saved files spell out every setting.
-        let cfg = from_kdl(&file("api", None)).unwrap();
-        let text = to_kdl(&cfg);
-        for key in SETTINGS {
-            assert!(text.contains(&format!("    {key}")), "{key} in {text}");
-        }
-    }
-
-    #[test]
-    fn documents_can_hold_several_processes() {
-        let text = format!("// two apps\n{}{}", file("a", None), file("b", None));
-        let all = parse_processes(&text).unwrap();
-        assert_eq!(all.len(), 2);
-        assert!(from_kdl(&text).is_err());
+        let cfg = read_file(&file("api", None), "api").unwrap().0;
+        let err = read_file(&to_kdl(&cfg), "web").unwrap_err();
+        assert!(err.contains("file is web.kdl"), "{err}");
     }
 }

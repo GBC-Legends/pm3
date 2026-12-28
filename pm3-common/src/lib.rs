@@ -3,10 +3,18 @@
 pub mod config;
 pub mod cron;
 pub mod crypto;
+pub mod daemon_files;
 pub mod envfile;
+pub mod format;
 pub mod infra;
 pub mod kdl_config;
 pub mod paths;
 pub mod protocol;
 pub mod suggest;
 pub mod time;
+pub mod tz;
+pub mod wheel;
+pub mod words;
+
+/// The KDL parser pm3 files are read with, for the daemon's own files.
+pub use kdl;

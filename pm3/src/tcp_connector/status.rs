@@ -1,6 +1,6 @@
-use crate::models::process::{PmProcessStatusInfo, ProcessStatus};
+use crate::models::process::{Kind, PmProcessStatusInfo, ProcessStatus};
 use crate::tcp_connector::{Result, send_command};
-use crate::utils::table;
+use crate::utils::{table, tree};
 use pm3_common::protocol::Command;
 
 /// Every process, as the daemon reports it.
@@ -14,14 +14,62 @@ pub fn fetch() -> Result<Vec<PmProcessStatusInfo>> {
         .collect())
 }
 
-/// `pm3 list`.
-pub fn list() -> Result<()> {
-    let processes = fetch()?;
+pub struct ListOptions {
+    pub targets: Vec<String>,
+    pub compact: bool,
+    pub flat: bool,
+    pub projects: bool,
+}
+
+/// Whether `p` is one of `targets`: `@project`, a name, an id, `name:k`.
+pub(crate) fn wanted(p: &PmProcessStatusInfo, targets: &[String]) -> bool {
+    targets.is_empty()
+        || targets.iter().any(|t| match t.strip_prefix('@') {
+            Some(project) => p.project.as_deref() == Some(project),
+            None => {
+                *t == p.name
+                    || *t == p.id.to_string()
+                    || *t == p.display_name()
+                    || *t == p.id_label()
+                    || p.project
+                        .as_ref()
+                        .is_some_and(|pr| *t == format!("{pr}/{}", p.name))
+            }
+        })
+}
+
+/// `pm3 ls`.
+pub fn list(opts: ListOptions) -> Result<()> {
+    let processes: Vec<PmProcessStatusInfo> = fetch()?
+        .into_iter()
+        .filter(|p| wanted(p, &opts.targets))
+        .collect();
+    if !opts.targets.is_empty() && processes.is_empty() {
+        let projects = opts.targets.iter().any(|t| t.starts_with('@'));
+        return Err(pm3_common::protocol::ErrorReport::new(format!(
+            "nothing matches {}",
+            opts.targets.join(" ")
+        ))
+        .hint(if projects {
+            "the projects are listed by: pm3 ls --projects"
+        } else {
+            "see everything: pm3 ls"
+        }));
+    }
+    let width = crate::ui::width();
     if crate::ui::json() {
-        let rows: Vec<_> = processes.iter().map(table::json_row).collect();
-        println!("{}", serde_json::Value::Array(rows));
+        if opts.flat {
+            let rows: Vec<_> = processes.iter().map(table::json_row).collect();
+            println!("{}", serde_json::Value::Array(rows));
+        } else {
+            println!("{}", tree::json(&processes));
+        }
+    } else if opts.flat {
+        print!("{}", table::render(&processes, width));
+    } else if opts.projects {
+        print!("{}", tree::render_projects(&processes, width));
     } else {
-        print!("{}", table::render(&processes, crate::ui::width()));
+        print!("{}", tree::render(&processes, width, opts.compact));
     }
     Ok(())
 }
@@ -39,6 +87,20 @@ pub(crate) fn parse_process(line: &[u8]) -> Option<PmProcessStatusInfo> {
     let mut restarts = 0;
     let mut last_exit = None;
     let mut procs = None;
+    let mut kind = Kind::Process;
+    let mut project = None;
+    let mut file = None;
+    let mut instance = None;
+    let mut instances = 1;
+    let mut port = None;
+    let mut base_port = None;
+    let mut active = true;
+    let mut health = None;
+    let mut declared = None;
+    let mut job_last = None;
+    let mut job_at = None;
+    let mut job_next = None;
+    let text = |v: &[u8]| Some(String::from_utf8_lossy(&percent_decode(v)).into_owned());
 
     for field in line.split(|b| *b == b'&') {
         let eq = match memchr::memchr(b'=', field) {
@@ -53,8 +115,27 @@ pub(crate) fn parse_process(line: &[u8]) -> Option<PmProcessStatusInfo> {
                 id = atoi(value);
             }
             b"name" => {
-                name = Some(String::from_utf8_lossy(value).into_owned());
+                name = text(value);
             }
+            b"kind" => {
+                kind = match value {
+                    b"job" => Kind::Job,
+                    b"cluster" => Kind::Cluster,
+                    _ => Kind::Process,
+                }
+            }
+            b"project" => project = text(value),
+            b"file" => file = text(value),
+            b"inst" => instance = Some(atoi(value) as u32),
+            b"insts" => instances = atoi(value) as u32,
+            b"port" => port = Some(atoi(value) as u16),
+            b"base_port" => base_port = Some(atoi(value) as u16),
+            b"active" => active = value != b"0",
+            b"health" => health = text(value),
+            b"decl" => declared = Some(atoi(value) as u32),
+            b"job_last" => job_last = text(value),
+            b"job_at" => job_at = Some(atoi(value)),
+            b"job_next" => job_next = Some(atoi(value) as i64),
             b"status" => {
                 status = match value {
                     b"running" => ProcessStatus::Running,
@@ -108,7 +189,40 @@ pub(crate) fn parse_process(line: &[u8]) -> Option<PmProcessStatusInfo> {
         restarts,
         last_exit,
         procs,
+        kind,
+        project,
+        file,
+        instance,
+        instances,
+        port,
+        base_port,
+        active,
+        health,
+        declared,
+        job_last,
+        job_at,
+        job_next,
     })
+}
+
+/// `%XX` escapes, as the daemon writes text values.
+pub(crate) fn percent_decode(v: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(v.len());
+    let mut i = 0;
+    while i < v.len() {
+        if v[i] == b'%'
+            && i + 2 < v.len()
+            && let Ok(b) =
+                u8::from_str_radix(std::str::from_utf8(&v[i + 1..i + 3]).unwrap_or("x"), 16)
+        {
+            out.push(b);
+            i += 3;
+        } else {
+            out.push(v[i]);
+            i += 1;
+        }
+    }
+    out
 }
 
 #[inline]

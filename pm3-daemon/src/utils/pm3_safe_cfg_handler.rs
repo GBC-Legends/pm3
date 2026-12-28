@@ -1,5 +1,4 @@
-use crate::models::pm3_config::{PmProcessConfig, parse_legacy_proc};
-use crate::process_runner::env_file;
+use crate::models::pm3_config::PmProcessConfig;
 use pm3_common::kdl_config;
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -11,19 +10,12 @@ pub(crate) fn configs_dir() -> PathBuf {
     crate::utils::pm3_safe_dir::pm3_home_dir_safe().join("configs")
 }
 
-fn rank(path: &Path) -> u8 {
-    match path.extension().and_then(OsStr::to_str) {
-        Some("kdl") => 0,
-        Some("json") => 1,
-        _ => 2,
-    }
-}
-
-/// Loads saved process definitions: `<name>.kdl`, plus older `<name>.json`
-/// (0.2) and `<name>.proc` (0.1) files that have no KDL counterpart. Those are
-/// migrated in place: written as KDL, their environment moved into the
-/// process's `.env`, the old file removed. Invalid files are returned as
-/// problems (path, message with line number) next to the valid definitions.
+/// Loads the saved definitions `<name>.kdl`, each with the newest reader
+/// that takes it (see [`kdl_config::read_versioned`]); a file read by an
+/// older reader, or not written the way pm3 writes it, is written anew.
+/// Invalid files are returned as problems (path, message with line number)
+/// next to the valid definitions. `.json` (pm3 0.2) and `.proc` (0.1) files
+/// are no longer read: they are problems with a hint.
 pub(crate) type Problems = Vec<(PathBuf, String)>;
 
 pub(crate) fn parse_configs() -> io::Result<(Vec<PmProcessConfig>, Problems)> {
@@ -33,75 +25,44 @@ pub(crate) fn parse_configs() -> io::Result<(Vec<PmProcessConfig>, Problems)> {
     let mut paths: Vec<PathBuf> = fs::read_dir(&dir)?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .collect();
-    // KDL first, so it wins over an older file for the same name.
-    paths.sort_by_key(|p| (rank(p), p.clone()));
+    paths.sort();
 
     let mut seen = HashSet::new();
     let mut res = Vec::new();
     let mut problems = Vec::new();
     for path in paths {
-        let read = || fs::read_to_string(&path).map_err(|e| e.to_string());
         let parsed = match path.extension().and_then(OsStr::to_str) {
-            Some("kdl") => read().and_then(|t| {
-                let stem = path.file_stem().and_then(OsStr::to_str).unwrap_or_default();
-                let (cfg, legacy) = kdl_config::read_file(&t, stem)?;
-                if legacy {
-                    // A 0.3 file: write the defaults it left out.
-                    match save_config(&cfg, &dir) {
-                        Ok(p) => println!(
-                            "[pm3] rewrote {} in format {}",
-                            p.display(),
-                            kdl_config::FORMAT
-                        ),
-                        Err(e) => eprintln!("[pm3] cannot rewrite {}: {e}", path.display()),
+            Some("kdl") => fs::read_to_string(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|t| {
+                    let stem = path.file_stem().and_then(OsStr::to_str).unwrap_or_default();
+                    let (cfg, rewrite) = kdl_config::read_file(&t, stem)?;
+                    if rewrite {
+                        match save_config(&cfg, &dir) {
+                            Ok(p) => {
+                                println!("[pm3] rewrote {} in the current format", p.display())
+                            }
+                            Err(e) => eprintln!("[pm3] cannot rewrite {}: {e}", path.display()),
+                        }
                     }
-                }
-                Ok(cfg)
-            }),
-            Some("json") => read().and_then(|t| {
-                let cfg: PmProcessConfig = serde_json::from_str(&t).map_err(|e| e.to_string())?;
-                cfg.validate()?;
-                Ok(cfg)
-            }),
-            Some("proc") => read().and_then(|t| parse_legacy_proc(&t)),
+                    Ok(cfg)
+                }),
+            Some(ext @ ("json" | "proc")) => Err(format!(
+                "a .{ext} definition of pm3 {} is no longer read; update through pm3 0.6.1 first (it converts it to .kdl), or delete the file and create the process again",
+                if ext == "json" { "0.2" } else { "0.1" }
+            )),
             _ => continue,
         };
         match parsed {
-            Ok(cfg) if seen.insert(cfg.proc_name.clone()) => {
-                let cfg = if rank(&path) > 0 {
-                    migrate(cfg, &path, &dir)
-                } else {
-                    cfg
-                };
-                res.push(cfg);
-            }
-            // An older file shadowed by a KDL one: already migrated.
-            Ok(_) => {}
+            Ok(cfg) if seen.insert(cfg.proc_name.clone()) => res.push(cfg),
+            Ok(cfg) => problems.push((path, format!("'{}' is defined twice", cfg.proc_name))),
             Err(e) => {
-                eprintln!(
-                    "[pm3] skipping invalid process config {}: {e}",
-                    path.display()
-                );
+                eprintln!("[pm3] skipping invalid definition {}: {e}", path.display());
                 problems.push((path, e));
             }
         }
     }
     Ok((res, problems))
-}
-
-fn migrate(mut cfg: PmProcessConfig, old: &Path, dir: &Path) -> PmProcessConfig {
-    let env = std::mem::take(&mut cfg.env);
-    let result = env_file::prepare(&cfg.proc_name, &env)
-        .and_then(|_| save_config(&cfg, dir))
-        .and_then(|new| {
-            fs::remove_file(old)?;
-            Ok(new)
-        });
-    match result {
-        Ok(new) => println!("[pm3] migrated {} to {}", old.display(), new.display()),
-        Err(e) => eprintln!("[pm3] cannot migrate {}: {e}", old.display()),
-    }
-    cfg
 }
 
 /// `pm3 save` swaps `configs.new` in with two renames. A crash between them
@@ -206,15 +167,13 @@ pub(crate) fn stage_config(config: &PmProcessConfig, dir: &Path) -> io::Result<O
     stage_text(config, dir, &text).map(Some)
 }
 
-/// Removes the saved definition of a deleted process, older formats included.
+/// Removes the saved definition of a deleted process.
 pub(crate) fn remove_config(proc_name: &str, dir: &Path) {
-    for ext in ["kdl", "json", "proc"] {
-        let path = dir.join(format!("{proc_name}.{ext}"));
-        if let Err(e) = fs::remove_file(&path)
-            && e.kind() != io::ErrorKind::NotFound
-        {
-            eprintln!("[pm3] cannot remove {}: {e}", path.display());
-        }
+    let path = dir.join(format!("{proc_name}.kdl"));
+    if let Err(e) = fs::remove_file(&path)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        eprintln!("[pm3] cannot remove {}: {e}", path.display());
     }
 }
 

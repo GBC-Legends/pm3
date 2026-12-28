@@ -1,4 +1,4 @@
-//! `pm3 apply`: reads and checks `infra.pm3.kdl` here (paths against the
+//! `pm3 up` (also `pm3 apply`): reads and checks `infra.pm3.kdl` here (paths against the
 //! file's directory, commands against this shell's PATH, env files), shows the
 //! daemon's plan, then lets it make the processes match the file.
 
@@ -26,13 +26,15 @@ pub struct ApplyOptions {
     pub show_plan: bool,
 }
 
-/// An infra file that passed every check.
+/// A project file that passed every check.
 pub struct Infra {
-    /// Its canonical path, which is also the owner of its processes.
+    /// Its canonical path.
     pub file: PathBuf,
+    /// The project: with the file, the owner of its entities.
+    pub project: String,
     pub processes: Vec<ProcessConfig>,
-    /// Processes written in an older format.
-    pub outdated: Vec<String>,
+    /// The file in the current form, when it was written for pm3 0.5 to 0.6.1.
+    pub rewrite: Option<String>,
 }
 
 /// Absolute, symlinks resolved, without Windows' `\\?\` prefix.
@@ -52,7 +54,7 @@ pub fn read(file: &Path, env: Option<&str>) -> Result<Infra> {
     let cannot = |e: std::io::Error| {
         let r = ErrorReport::new(format!("cannot read {}", file.display())).detail("cause", &e);
         if e.kind() == std::io::ErrorKind::NotFound {
-            r.hint("run pm3 apply where the file is, or name it: pm3 apply path/to/infra.pm3.kdl")
+            r.hint("run pm3 up where the file is, or name it: pm3 up path/to/infra.pm3.kdl")
                 .hint("write one from what runs now: pm3 export  (from PM2: pm3 import --to infra.pm3.kdl)")
         } else {
             r
@@ -78,8 +80,9 @@ pub fn read(file: &Path, env: Option<&str>) -> Result<Infra> {
     match infra::parse(&text, &source) {
         Ok(parsed) => Ok(Infra {
             file: path,
+            rewrite: parsed.older().then(|| parsed.render()),
+            project: parsed.project,
             processes: parsed.processes,
-            outdated: parsed.outdated,
         }),
         Err(problems) => {
             let mut report = ErrorReport::new(format!(
@@ -94,6 +97,20 @@ pub fn read(file: &Path, env: Option<&str>) -> Result<Infra> {
             Err(report)
         }
     }
+}
+
+/// Writes `text` over `file`, keeping the old one next to it as `.old`.
+fn rewrite_file(file: &Path, text: &str) -> std::io::Result<PathBuf> {
+    let mut old = file.as_os_str().to_owned();
+    old.push(".old");
+    let old = PathBuf::from(old);
+    let mut tmp = file.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    std::fs::copy(file, &old)?;
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, file)?;
+    Ok(old)
 }
 
 /// `path` as seen from the infra file.
@@ -127,6 +144,9 @@ fn plan_row(e: &PlanEntry, dir: &Path) -> Vec<Cell> {
     let mut facts = vec![match (e.change, e.restart) {
         (PlanChange::Create, true) => "new".to_string(),
         (PlanChange::Create, false) => "new, not started (active #false)".into(),
+        (PlanChange::Update, true) if e.kind == pm3_common::config::Kind::Cluster => {
+            "changed, restarts one instance at a time".into()
+        }
         (PlanChange::Update, true) => "changed, restarts".into(),
         (PlanChange::Update, false) => "changed, no restart".into(),
         (PlanChange::Unchanged, _) => "unchanged".into(),
@@ -172,9 +192,13 @@ fn plan_row(e: &PlanEntry, dir: &Path) -> Vec<Cell> {
         }
     }
     let change = Cell::new(change);
+    let kind = match e.kind {
+        pm3_common::config::Kind::Process => String::new(),
+        k => format!(" {k}"),
+    };
     vec![
         Cell::new(sign).color(color),
-        Cell::new(format!("{}{id}", e.name)).bold(),
+        Cell::new(format!("{}{id}{kind}", e.name)).bold(),
         if e.change == PlanChange::Unchanged {
             change.color(Color::DarkGrey)
         } else {
@@ -194,14 +218,18 @@ pub(crate) fn render_plan_in(
     width: usize,
 ) -> String {
     let dir = infra.file.parent().unwrap_or(&infra.file);
-    let mut out = ui::bold(infra.file.display().to_string());
+    let mut out = format!(
+        "{} {}",
+        ui::bold(format!("project {}", infra.project)),
+        ui::dim(infra.file.display().to_string())
+    );
     if let Some(env) = env {
         out.push_str(&ui::dim(format!(" {} --env {env}", ui::glyphs().dot)));
     }
     out.push('\n');
     let mut grid = Grid::new(vec![
         Column::left(" "),
-        Column::left("PROCESS").give(Give::Cut),
+        Column::left("NAME").give(Give::Cut),
         Column::left("CHANGE").give(Give::Wrap),
     ]);
     for e in plan {
@@ -247,6 +275,7 @@ pub fn run(opts: ApplyOptions) -> Result<()> {
     let infra = read(&opts.file, opts.env.as_deref())?;
     let env = opts.env.as_deref();
     let make = |dry_run| ApplyRequest {
+        project: infra.project.clone(),
         infra_file: infra.file.clone(),
         processes: infra.processes.clone(),
         prune: opts.prune,
@@ -255,18 +284,16 @@ pub fn run(opts: ApplyOptions) -> Result<()> {
         dry_run,
     };
 
-    if !infra.outdated.is_empty() && !ui::json() {
+    if infra.rewrite.is_some() && !ui::json() {
         println!(
-            "{} {} in the pm3 0.5 format (format=3): read with the new settings off.\n  After this apply, write the file anew with every setting: pm3 export {} --only {} --force",
+            "{} {} is written for pm3 0.5 to 0.6.1; {}",
             ui::paint(ui::warn_mark(), Color::Yellow),
-            infra.outdated.join(", "),
             opts.file.display(),
-            infra
-                .processes
-                .iter()
-                .map(|c| c.proc_name.as_str())
-                .collect::<Vec<_>>()
-                .join(",")
+            if opts.dry_run {
+                "pm3 up rewrites it in the current form"
+            } else {
+                "once it is up, it is rewritten in the current form (the old one is kept as .old)"
+            }
         );
     }
     // People see the plan before anything stops; a script gets both at the end.
@@ -321,6 +348,24 @@ pub fn run(opts: ApplyOptions) -> Result<()> {
         }
     }
     let ok = applied.results.iter().all(|o| o.ok());
+    if ok && let Some(text) = &infra.rewrite {
+        match rewrite_file(&infra.file, text) {
+            Ok(old) => {
+                if !ui::json() {
+                    println!(
+                        "rewrote {} in the current form; the old one is {}",
+                        opts.file.display(),
+                        old.display()
+                    );
+                }
+            }
+            Err(e) => eprintln!(
+                "{} could not rewrite {}: {e}; it still works as it is",
+                ui::paint(ui::warn_mark(), Color::Yellow),
+                opts.file.display()
+            ),
+        }
+    }
     if ui::json() {
         println!(
             "{}",
@@ -357,6 +402,7 @@ mod tests {
         let entry = |name: &str, id, change, restart| PlanEntry {
             name: name.into(),
             id,
+            kind: Default::default(),
             change,
             restart,
             settings: vec![],
@@ -383,8 +429,9 @@ mod tests {
         ];
         let infra = Infra {
             file: "/srv/shop/infra.pm3.kdl".into(),
+            project: "shop".into(),
             processes: vec![],
-            outdated: vec![],
+            rewrite: None,
         };
         let text = ui::with_look(false, &ui::UNICODE, || {
             render_plan_in(&plan, &infra, Some("production"), 80)
@@ -392,9 +439,9 @@ mod tests {
         assert_eq!(
             text,
             "\
-/srv/shop/infra.pm3.kdl · --env production
+project shop /srv/shop/infra.pm3.kdl · --env production
 ┌───┬────────────┬─────────────────────────────────────────────────────┐
-│   │ PROCESS    │ CHANGE                                              │
+│   │ NAME       │ CHANGE                                              │
 ├───┼────────────┼─────────────────────────────────────────────────────┤
 │ + │ api        │ new · env .env.production (PORT)                    │
 │ ~ │ worker (3) │ changed, restarts                                   │

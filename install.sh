@@ -19,15 +19,10 @@ CHANGED=0
 UNIT_CHANGED=0
 TARGET_EXISTS=0
 TARGET_ENABLED=0
-LEGACY_ACTIVE=0
-LEGACY_ENABLED=0
-LEGACY_MASKED=0
-LEGACY_MIGRATED=0
 
 info() { printf '%s\n' "$*" >&2; }
 fail() { info "Error: $*"; exit 1; }
 as_user() { runuser -u "$TARGET_USER" -- env -u PM3_HOME -u PM3_INSTANCE HOME="$TARGET_HOME" USER="$TARGET_USER" LOGNAME="$TARGET_USER" "$@"; }
-legacy_ctl() { as_user env XDG_RUNTIME_DIR="/run/user/$TARGET_UID" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$TARGET_UID/bus" systemctl --user "$@"; }
 cleanup() {
     status=$?
     trap - EXIT
@@ -50,15 +45,6 @@ cleanup() {
         fi
         if [ "$CHANGED" -eq 1 ]; then
             for service in $ACTIVE_UNITS; do systemctl restart "$service" || true; done
-        fi
-        if [ "$LEGACY_MASKED" -eq 1 ]; then
-            as_user rm -f "$TARGET_HOME/.config/systemd/user/pm3.service"
-            if [ -S "/run/user/$TARGET_UID/bus" ]; then
-                legacy_ctl daemon-reload || true
-                if [ "$LEGACY_ENABLED" -eq 1 ]; then legacy_ctl enable pm3.service || true; fi
-                if [ "$LEGACY_ACTIVE" -eq 1 ]; then legacy_ctl start pm3.service || true; fi
-            fi
-            info 'The legacy per-user service configuration has been restored.'
         fi
     fi
     [ -z "$TMP" ] || rm -rf -- "$TMP"
@@ -142,20 +128,11 @@ if [ "$REMOVE" -eq 1 ]; then
     exit 0
 fi
 
-# Recognize the original installer. Never start a second daemon for this account.
-LEGACY=0
-if [ -f /etc/systemd/user/pm3.service ] && [ "$TARGET_EXISTS" -eq 0 ]; then
-    local_unit="$TARGET_HOME/.config/systemd/user/pm3.service"
-    if [ "$(readlink "$local_unit" 2>/dev/null || true)" != /dev/null ]; then
-        [ ! -e "$local_unit" ] && [ ! -L "$local_unit" ] || fail 'custom user unit found; stop/disable and back it up before installing the system service'
-        LEGACY=1
-        if [ -S "/run/user/$TARGET_UID/bus" ]; then
-            if legacy_ctl is-active --quiet pm3.service; then LEGACY_ACTIVE=1; fi
-            if legacy_ctl is-enabled --quiet pm3.service; then LEGACY_ENABLED=1; fi
-        elif as_user /usr/bin/pm3/pm3 ping 2>/dev/null | grep -q pong; then
-            fail 'the old daemon is running but its user manager is unavailable; stop it before migrating'
-        fi
-    fi
+# pm3 0.1 ran under a per-user systemd unit. 0.7 no longer migrates it: such a
+# server updates through 0.6.1 first, which moves it to the system service.
+if [ -f /etc/systemd/user/pm3.service ] && [ "$TARGET_EXISTS" -eq 0 ] &&
+   [ "$(readlink "$TARGET_HOME/.config/systemd/user/pm3.service" 2>/dev/null || true)" != /dev/null ]; then
+    fail 'this server runs pm3 0.1; update it with the 0.6.1 installer first (curl -fsSL https://raw.githubusercontent.com/StegailoDev/pm3/v0.6.1/install.sh | sudo sh -s -- --yes --version v0.6.1), then install this release'
 fi
 # URL of a release asset with exactly this file name, from release.json.
 asset_url() {
@@ -239,7 +216,6 @@ for service in $ACTIVE_UNITS; do
     account=${service#pm3-}; account=${account%.service}
     save_user "$account" "$PREFIX/current/pm3"
 done
-if [ "$LEGACY_ACTIVE" -eq 1 ]; then save_user "$TARGET_USER" /usr/bin/pm3/pm3; fi
 
 # Stage all release files before stopping or changing any service.
 install -d -m 0755 "$PREFIX/releases" /usr/local/bin /etc/systemd/system
@@ -253,23 +229,10 @@ elif [ -f "$0" ]; then install -m 0755 "$0" "$RELEASE/install.sh"; fi
 # writer merely because no system/user unit claims the running process.
 case " $ACTIVE_UNITS " in
     *" $UNIT "*) ;;
-    *) if [ "$LEGACY_ACTIVE" -eq 0 ] && as_user "$RELEASE/pm3" ping 2>/dev/null | grep -q pong; then
+    *) if as_user "$RELEASE/pm3" ping 2>/dev/null | grep -q pong; then
            fail "a daemon for $TARGET_USER is already running outside the managed service; save and stop it before installing"
        fi;;
 esac
-if [ "$LEGACY" -eq 1 ]; then
-    # Mask only this account. Other users can be migrated independently.
-    LEGACY_MASKED=1
-    if [ -S "/run/user/$TARGET_UID/bus" ]; then
-        legacy_ctl disable --now pm3.service
-    fi
-    as_user mkdir -p "$TARGET_HOME/.config/systemd/user"
-    as_user ln -s /dev/null "$TARGET_HOME/.config/systemd/user/pm3.service"
-    if [ -S "/run/user/$TARGET_UID/bus" ]; then
-        legacy_ctl daemon-reload
-    fi
-    LEGACY_MIGRATED=1
-fi
 # Do filesystem work in the target account, never chown another user's entire home.
 as_user /bin/sh -c 'umask 077; mkdir -p "$HOME/.pm3"; chmod 700 "$HOME/.pm3"'
 # Quote systemd values (including literal % specifiers and whitespace in HOME).
@@ -279,10 +242,21 @@ unit_home=$(printf '%s' "$TARGET_HOME" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/%%/g')
 HARDENING=
 [ "$TARGET_UID" -eq 0 ] || HARDENING='NoNewPrivileges=yes'
 # The daemon asks systemd for more time when it stops (EXTEND_TIMEOUT_USEC),
-# so each process gets its own kill-timeout-ms. Without that request the stop
-# timeout still has to cover the longest saved kill-timeout-ms plus a margin.
-longest_ms=$(as_user /bin/sh -c 'cat "$HOME"/.pm3/configs/*.kdl 2>/dev/null' \
-    | awk '$1 == "kill-timeout-ms" && $2 ~ /^[0-9]+$/ && $2 + 0 > max { max = $2 + 0 } END { print max + 0 }')
+# so each process gets its own kill-timeout. Without that request the stop
+# timeout still has to cover the longest saved kill-timeout plus a margin.
+# Saved files say `kill-timeout "30s"` (0.7) or `kill-timeout-ms 30000` (0.6).
+longest_ms=$(as_user /bin/sh -c 'cat "$HOME"/.pm3/configs/*.kdl 2>/dev/null' | awk '
+    function ms(v,   n, u) {
+        gsub(/"/, "", v)
+        if (!match(v, /^[0-9]+/)) return 0
+        n = substr(v, 1, RLENGTH) + 0; u = substr(v, RLENGTH + 1)
+        if (u == "ms") return n; if (u == "s") return n * 1000
+        if (u == "m") return n * 60000; if (u == "h") return n * 3600000
+        return 0
+    }
+    $1 == "kill-timeout-ms" && $2 ~ /^[0-9]+$/ && $2 + 0 > max { max = $2 + 0 }
+    $1 == "kill-timeout" && ms($2) > max { max = ms($2) }
+    END { print max + 0 }')
 STOP_TIMEOUT=$(( (${longest_ms:-0} + 999) / 1000 + 15 ))
 [ "$STOP_TIMEOUT" -ge 30 ] || STOP_TIMEOUT=30
 cat > "$TMP/new.service" <<UNIT_FILE
@@ -331,25 +305,10 @@ for service in $RESTART_UNITS; do
     done
     [ "$ready" -eq 1 ] || fail "$service did not become ready; inspect journalctl -u $service"
 done
-# Old installs prepended /usr/bin/pm3 to each shell's PATH. Keep that exact CLI
-# path working, without editing profiles or touching other users' old daemons.
-if [ -f /etc/systemd/user/pm3.service ] && [ -f /usr/bin/pm3/pm3 ]; then
-    if [ ! -e /usr/bin/pm3/pm3.legacy ]; then cp -p /usr/bin/pm3/pm3 /usr/bin/pm3/pm3.legacy; fi
-    ln -sfn /usr/local/bin/pm3 /usr/bin/pm3/pm3
-    if [ -f /usr/bin/pm3/install.sh ] && [ -f "$PREFIX/current/install.sh" ]; then
-        if [ ! -e /usr/bin/pm3/install.sh.legacy ]; then cp -p /usr/bin/pm3/install.sh /usr/bin/pm3/install.sh.legacy; fi
-        ln -sfn "$PREFIX/current/install.sh" /usr/bin/pm3/install.sh
-    fi
-fi
 CHANGED=0
 UNIT_CHANGED=0
-LEGACY_MASKED=0
 info "Installed $UNIT. Daemon and applications run as $TARGET_USER."
-info "State and settings: $STATE (settings: pm3.env)."
+info "State and settings: $STATE (settings: pm3.kdl)."
 info "CLI: sudo -H -u $TARGET_USER /usr/local/bin/pm3 list"
 info "Service: sudo systemctl status $UNIT; logs: sudo journalctl -u $UNIT"
 info 'Use pm3 save after changing processes to restore them at boot.'
-if [ "$LEGACY_MIGRATED" -eq 1 ]; then
-    info 'Legacy user service disabled for this account; ~/.pm3 was retained in place.'
-    info 'The old /usr/bin/pm3/pm3 CLI path now forwards to the current CLI; the original binary is preserved as pm3.legacy.'
-fi

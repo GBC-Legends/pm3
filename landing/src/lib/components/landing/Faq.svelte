@@ -5,7 +5,7 @@
 	const faqs = [
 		{
 			q: 'Is PM3 a drop-in replacement for PM2?',
-			a: 'The everyday verbs are the same — start, stop, restart, delete, list, logs, save, monit — so muscle memory carries over. It is not a clone: there is no cluster mode and no watch mode, and instead of a JavaScript ecosystem file a project has infra.pm3.kdl, a strict KDL file that pm3 apply carries out; pm3 init writes it by asking a few questions, and pm3 import --to writes it from your PM2 apps. pm3 start reads its own options before or after the program, like pm2 start, and passes other flags to the program. Check the comparison table above before you migrate.'
+			a: 'The everyday verbs are the same — start, stop, restart, delete, list, logs, save, monit — so muscle memory carries over. It is not a clone: there is no watch mode, a cluster gives each instance its own port instead of sharing one, and instead of a JavaScript ecosystem file a project has infra.pm3.kdl, a short KDL file that pm3 up starts and pm3 down stops; pm3 init writes it after at most five questions, and pm3 import --to writes it from your PM2 apps. pm3 start reads its own options before or after the program, like pm2 start, and passes other flags to the program. Check the comparison table above before you migrate.'
 		},
 		{
 			q: 'Can I switch from PM2?',
@@ -26,6 +26,14 @@
 		{
 			q: 'Can it restart an app that leaks memory, or every night?',
 			a: 'Yes. pm3 start --max-memory 500M restarts the app when it and everything it started stay above 500 MiB for three seconds, and --cron "0 3 * * *" restarts it every night at 3:00, server time. pm3 describe shows the reason of the last restart.'
+		},
+		{
+			q: 'Can it run scheduled jobs?',
+			a: 'Yes. A job block in infra.pm3.kdl runs a command on a schedule: cron with an optional seconds field, @every 10m, or a time zone of its own. retries, timeout and concurrency (forbid, replace, allow) say what happens when it fails, hangs or is still running at the next time. Every run is kept: pm3 job history lists them, pm3 job run starts one now, and pm3 logs backup --run last prints the output of the last one.'
+		},
+		{
+			q: 'How do several instances of one app share the traffic?',
+			a: 'A cluster block with instances 4 and port 3000 runs four copies; instance k gets PORT=3000+k, so each listens on its own port. Put a proxy such as nginx, Caddy or Ferron in front. Health checks (HTTP, TCP, a command or sd_notify) tell pm3 when a copy is ready, pm3 reload restarts the copies one after another, and pm3 scale web +1 adds one.'
 		},
 		{
 			q: 'How do I set environment variables?',

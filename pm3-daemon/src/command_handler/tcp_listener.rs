@@ -370,6 +370,37 @@ impl TcpCommandHandler {
             Command::Apply(request) => {
                 Self::ask(tx, |reply| RunnerCommand::Apply { request, reply }).await
             }
+            Command::Down { project, delete } => {
+                Self::ask(tx, |reply| RunnerCommand::Down {
+                    project,
+                    delete,
+                    reply,
+                })
+                .await
+            }
+            Command::Scale { target, count } => {
+                Self::ask(tx, |reply| RunnerCommand::Scale {
+                    target,
+                    count,
+                    reply,
+                })
+                .await
+            }
+            Command::Reload { targets } => {
+                Self::ask(tx, |reply| RunnerCommand::Reload {
+                    programs: targets,
+                    reply,
+                })
+                .await
+            }
+            Command::Job { action, target } => {
+                Self::ask(tx, |reply| RunnerCommand::Job {
+                    action,
+                    target,
+                    reply,
+                })
+                .await
+            }
             Command::Logs {
                 targets,
                 lines,

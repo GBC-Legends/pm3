@@ -51,6 +51,8 @@ pub struct StartOptions {
     pub cron: Option<String>,
     pub log_timestamps: bool,
     pub log_dir: Option<PathBuf>,
+    pub instances: Option<u32>,
+    pub port: Option<u16>,
     pub wait: bool,
 }
 
@@ -173,6 +175,8 @@ pub fn start(opts: StartOptions) -> Result<()> {
         cron,
         log_timestamps,
         log_dir,
+        instances,
+        port,
         wait,
     } = opts;
     let has_settings = max_restarts.is_some()
@@ -209,29 +213,35 @@ pub fn start(opts: StartOptions) -> Result<()> {
         && !start_helpers::has_path_separators(&program)
         && !current.join(&program).exists()
         && let Ok(list) = super::status::fetch()
-        && let Some(existing) = list
+        && list
             .iter()
-            .find(|p| p.name == program || p.id.to_string() == program)
+            .any(|p| super::status::wanted(p, std::slice::from_ref(&program)))
     {
-        if existing.status == crate::models::process::ProcessStatus::Running {
-            return Err(
-                ErrorReport::new(format!("'{}' is already running", existing.name))
-                    .detail("id", existing.id)
-                    .detail(
-                        "pid",
-                        existing
-                            .pid
-                            .map(|p| p.to_string())
-                            .unwrap_or_else(|| "-".into()),
-                    )
-                    .hint(format!("to restart it: pm3 restart {}", existing.name)),
-            );
+        let matching: Vec<_> = list
+            .iter()
+            .filter(|p| super::status::wanted(p, std::slice::from_ref(&program)))
+            .collect();
+        let stopped: Vec<String> = matching
+            .iter()
+            .filter(|p| p.status != crate::models::process::ProcessStatus::Running)
+            .map(|p| p.display_name())
+            .collect();
+        if stopped.is_empty() {
+            let existing = matching[0];
+            return Err(ErrorReport::new(format!("'{program}' is already running"))
+                .detail("id", existing.id_label())
+                .detail(
+                    "pid",
+                    existing
+                        .pid
+                        .map(|p| p.to_string())
+                        .unwrap_or_else(|| "-".into()),
+                )
+                .hint(format!("to restart it: pm3 restart {program}")));
         }
         let reply = batch::request(
-            Command::Restart {
-                targets: vec![existing.name.clone()],
-            },
-            &format!("starting {}", existing.name),
+            Command::Restart { targets: stopped },
+            &format!("starting {program}"),
         )?;
         let reply = pm3_common::protocol::BatchReply {
             action: "started".into(),
@@ -303,6 +313,11 @@ pub fn start(opts: StartOptions) -> Result<()> {
     if let Some(dir) = log_dir {
         config.log_dir = Some(resolve_log_dir(&current, &dir)?);
     }
+    if let Some(n) = instances {
+        config.kind = pm3_common::config::Kind::Cluster;
+        config.instances = n;
+    }
+    config.port = port;
     config.validate().map_err(|e| {
         ErrorReport::new("the process definition is not valid")
             .detail("problem", e)

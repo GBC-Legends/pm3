@@ -1,0 +1,533 @@
+//! `pm3 update`: installs a newer release with the release's own
+//! `install.sh`, the way pm3 was installed. The installer checks the
+//! download against the release's SHA-256 sums, saves the processes of
+//! every pm3 service on the server, switches `/opt/pm3/current`, restarts
+//! the services and goes back to the old binaries if one does not come up.
+//! This command only finds the release, asks, and runs the installer (with
+//! sudo when it is not root).
+
+use crate::tcp_connector::Result;
+use crate::ui;
+use crossterm::style::Color;
+use pm3_common::protocol::ErrorReport;
+use std::io::{BufRead, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const REPO: &str = "StegailoDev/pm3";
+/// Where the installer puts each release (`/opt/pm3/releases/...`).
+const PREFIX: &str = "/opt/pm3";
+/// The oldest release this one can update to: 0.6 cannot read what 0.7 writes.
+const OLDEST: Version = Version(0, 7, 0);
+
+pub struct UpdateOptions {
+    /// A release tag (`v0.7.1`); the latest one without it.
+    pub version: Option<String>,
+    /// Only say whether there is a newer release.
+    pub check: bool,
+    /// Show the installer command instead of running it.
+    pub dry_run: bool,
+    pub yes: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Version(u32, u32, u32);
+
+impl Version {
+    /// `v0.7.1`, `0.7.1` or `0.7.1-rc.1` (the suffix is left out).
+    pub fn parse(text: &str) -> Option<Self> {
+        let core = text.trim().trim_start_matches('v');
+        let core = core.split(['-', '+']).next()?;
+        let mut parts = core.split('.').map(|p| p.parse::<u32>().ok());
+        let v = Version(
+            parts.next()??,
+            parts.next()??,
+            parts.next().unwrap_or(Some(0))?,
+        );
+        parts.next().is_none().then_some(v)
+    }
+}
+
+impl std::fmt::Display for Version {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}.{}", self.0, self.1, self.2)
+    }
+}
+
+/// A tag safe to put in a URL and a command line, as install.sh checks it.
+fn valid_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// The release to go to.
+#[derive(Debug, PartialEq)]
+pub struct Release {
+    pub tag: String,
+    pub version: Version,
+    pub url: String,
+}
+
+/// Reads GitHub's answer about a release.
+pub fn parse_release(json: &str) -> std::result::Result<Release, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("not a release: {e}"))?;
+    let tag = v["tag_name"]
+        .as_str()
+        .ok_or("the answer names no release tag")?
+        .to_string();
+    if !valid_tag(&tag) {
+        return Err(format!("'{tag}' is not a release tag"));
+    }
+    let version = Version::parse(&tag).ok_or_else(|| format!("'{tag}' is not a version"))?;
+    let url = v["html_url"]
+        .as_str()
+        .map(String::from)
+        .unwrap_or_else(|| format!("https://github.com/{REPO}/releases/tag/{tag}"));
+    Ok(Release { tag, version, url })
+}
+
+/// What `pm3 update` does with the release it found.
+#[derive(Debug, PartialEq)]
+pub enum Decision {
+    UpToDate,
+    Install,
+    /// An older release than this one, asked for by name.
+    Downgrade,
+    /// Older than 0.7.0: it cannot read the files this one wrote.
+    TooOld,
+}
+
+pub fn decide(current: Version, target: Version, named: bool) -> Decision {
+    if named && target < OLDEST {
+        Decision::TooOld
+    } else if target == current && !named {
+        Decision::UpToDate
+    } else if target < current {
+        if named {
+            Decision::Downgrade
+        } else {
+            Decision::UpToDate
+        }
+    } else {
+        Decision::Install
+    }
+}
+
+/// Runs `curl` (install.sh needs it too) and returns what it printed.
+fn fetch(url: &str, to: Option<&Path>) -> std::result::Result<String, ErrorReport> {
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-fsSL",
+        "--retry",
+        "2",
+        "-H",
+        "Accept: application/vnd.github+json",
+    ])
+    .args(["-A", "pm3-update"])
+    .arg(url);
+    if let Some(path) = to {
+        cmd.arg("-o").arg(path);
+    }
+    let out = cmd.output().map_err(|e| {
+        ErrorReport::new("cannot run curl")
+            .detail("cause", e)
+            .hint("install curl, which install.sh needs as well")
+    })?;
+    if !out.status.success() {
+        let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(ErrorReport::new("cannot reach GitHub")
+            .detail("url", url)
+            .detail(
+                "curl",
+                if why.is_empty() {
+                    out.status.to_string()
+                } else {
+                    why
+                },
+            )
+            .hint(format!(
+                "see the releases at https://github.com/{REPO}/releases"
+            )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// `id ARG`'s answer: the account this pm3 runs as.
+fn id(arg: &str) -> Option<String> {
+    let out = Command::new("id").arg(arg).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !text.is_empty()).then_some(text)
+}
+
+/// The account this pm3 belongs to: the installer sets up its service.
+fn account() -> Option<String> {
+    id("-un").or_else(|| std::env::var("USER").ok().filter(|u| !u.is_empty()))
+}
+
+/// The account whose service the installer refreshes: this one when it has
+/// a pm3 service, otherwise the one account that has (root updating the
+/// pm3 of `ubuntu` must not get a `pm3-root.service` of its own).
+pub fn service_account(me: &str, units: &[String]) -> std::result::Result<String, String> {
+    let has = |a: &str| units.iter().any(|u| u == a);
+    if has(me) {
+        return Ok(me.to_string());
+    }
+    match units {
+        [one] => Ok(one.clone()),
+        [] => Err("no pm3 service was installed by install.sh on this server".into()),
+        many => Err(format!(
+            "{me} has no pm3 service; run pm3 update as one of: {}",
+            many.join(", ")
+        )),
+    }
+}
+
+/// Accounts with a pm3 service that install.sh wrote.
+fn installed_services() -> Vec<String> {
+    let mut accounts: Vec<String> = std::fs::read_dir("/etc/systemd/system")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let account = name
+                .strip_prefix("pm3-")?
+                .strip_suffix(".service")?
+                .to_string();
+            let text = std::fs::read_to_string(e.path()).ok()?;
+            text.lines()
+                .any(|l| l == "# Managed by PM3 per-user installer")
+                .then_some(account)
+        })
+        .collect();
+    accounts.sort();
+    accounts
+}
+
+fn is_root() -> bool {
+    id("-u").as_deref() == Some("0")
+}
+
+/// Whether systemd can run the installer in a unit of its own.
+fn systemd_run() -> bool {
+    Path::new("/run/systemd/system").is_dir()
+        && Command::new("systemd-run")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+}
+
+/// The installer's command line for `tag`. With `unit`, systemd runs it in
+/// a unit of its own: the installer restarts the pm3 services, and when
+/// `pm3 update` runs from a pm3 job, that restart would otherwise kill the
+/// installer halfway along with the job.
+pub fn installer_command(
+    script: &Path,
+    tag: &str,
+    user: &str,
+    root: bool,
+    unit: Option<&str>,
+) -> Vec<String> {
+    let mut argv = Vec::new();
+    if !root {
+        argv.push("sudo".to_string());
+    }
+    if let Some(unit) = unit {
+        argv.extend(
+            [
+                "systemd-run",
+                "--quiet",
+                "--wait",
+                "--pipe",
+                "--collect",
+                &format!("--unit={unit}"),
+            ]
+            .map(String::from),
+        );
+    }
+    argv.extend(
+        [
+            "sh",
+            &script.to_string_lossy(),
+            "--yes",
+            "--version",
+            tag,
+            "--user",
+            user,
+        ]
+        .map(String::from),
+    );
+    argv
+}
+
+/// Whether this pm3 came from the installer: it runs from `/opt/pm3`.
+fn installed_by_installer() -> std::result::Result<(), ErrorReport> {
+    let exe = std::env::current_exe()
+        .and_then(|p| p.canonicalize())
+        .unwrap_or_default();
+    if exe.starts_with(PREFIX) {
+        return Ok(());
+    }
+    Err(
+        ErrorReport::new("this pm3 was not installed by install.sh, so pm3 update cannot replace it")
+            .detail("pm3", exe.display())
+            .detail("install.sh puts it in", format!("{PREFIX}/current"))
+            .hint("update it the way you installed it (cargo install, a package, a copied binary)")
+            .hint("or install the release with: curl -fsSL https://pm3.stegailo.com/install.sh | sudo sh -s -- --yes"),
+    )
+}
+
+fn ask(question: &str) -> Result<()> {
+    if !std::io::stdin().is_terminal() {
+        return Err(ErrorReport::new("pm3 update needs confirmation")
+            .detail("would", question)
+            .hint("add --yes to update without asking (from cron or a deploy script)"));
+    }
+    eprint!(
+        "{} {question} [y/N] ",
+        ui::paint_err(ui::warn_mark(), Color::Yellow)
+    );
+    let _ = std::io::stderr().flush();
+    let mut answer = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut answer);
+    if matches!(answer.trim(), "y" | "Y" | "yes") {
+        Ok(())
+    } else {
+        Err(ErrorReport::new("cancelled; nothing was changed"))
+    }
+}
+
+pub fn run(opts: UpdateOptions) -> Result<()> {
+    let current = Version::parse(env!("CARGO_PKG_VERSION")).expect("the crate has a version");
+    if let Some(tag) = &opts.version
+        && !valid_tag(tag)
+    {
+        return Err(ErrorReport::new(format!("'{tag}' is not a release tag"))
+            .hint("name one like v0.7.1; see pm3 update --check"));
+    }
+    let api = match &opts.version {
+        Some(tag) => format!("https://api.github.com/repos/{REPO}/releases/tags/{tag}"),
+        None => format!("https://api.github.com/repos/{REPO}/releases/latest"),
+    };
+    let answer = fetch(&api, None).map_err(|e| match &opts.version {
+        Some(tag) if e.to_string().contains("error: 404") => {
+            ErrorReport::new(format!("there is no release {tag}"))
+                .hint(format!("the releases: https://github.com/{REPO}/releases"))
+        }
+        _ => e,
+    })?;
+    let release = parse_release(&answer).map_err(|e| {
+        ErrorReport::new("unexpected answer from GitHub")
+            .detail("url", &api)
+            .detail("cause", e)
+    })?;
+    let decision = decide(current, release.version, opts.version.is_some());
+    if ui::json() && (opts.check || decision == Decision::UpToDate) {
+        println!(
+            "{}",
+            serde_json::json!({
+                "current": current.to_string(),
+                "latest": release.version.to_string(),
+                "tag": release.tag,
+                "newer": decision == Decision::Install,
+                "url": release.url,
+            })
+        );
+        return Ok(());
+    }
+    match decision {
+        Decision::UpToDate => {
+            println!(
+                "{} pm3 {current} is up to date (the latest release is {})",
+                ui::paint(ui::ok_mark(), Color::Green),
+                release.tag
+            );
+            return Ok(());
+        }
+        Decision::TooOld => {
+            return Err(ErrorReport::new(format!(
+                "pm3 {} cannot read the files pm3 {current} wrote",
+                release.version
+            ))
+            .hint("go back to 0.6 only from a backup of ~/.pm3 taken before the update"));
+        }
+        Decision::Downgrade | Decision::Install => {}
+    }
+    if opts.check && release.version == current {
+        println!(
+            "{} pm3 {current} is up to date ({} is this release)",
+            ui::paint(ui::ok_mark(), Color::Green),
+            release.tag
+        );
+        return Ok(());
+    }
+    if opts.check {
+        println!(
+            "{} pm3 {} is out; this is {current}",
+            ui::paint("new:", Color::Cyan),
+            release.version
+        );
+        println!("  what changed: {}", release.url);
+        println!("  update: pm3 update");
+        return Ok(());
+    }
+    if !cfg!(target_os = "linux") {
+        return Err(
+            ErrorReport::new("pm3 update works on Linux, where install.sh installs pm3")
+                .hint(format!("download a release from {}", release.url)),
+        );
+    }
+    installed_by_installer()?;
+    let me = account().ok_or_else(|| ErrorReport::new("cannot tell which account this is"))?;
+    let user = service_account(&me, &installed_services()).map_err(|e| {
+        ErrorReport::new(e).hint("install pm3 with: curl -fsSL https://pm3.stegailo.com/install.sh | sudo sh -s -- --yes")
+    })?;
+    let dir = std::env::temp_dir().join(format!("pm3-update-{}", std::process::id()));
+    let script: PathBuf = dir.join("install.sh");
+    let root = is_root();
+    let unit = format!("pm3-update-{}", std::process::id());
+    let argv = installer_command(
+        &script,
+        &release.tag,
+        &user,
+        root,
+        systemd_run().then_some(unit.as_str()),
+    );
+    let installer_url = format!(
+        "https://raw.githubusercontent.com/{REPO}/{}/install.sh",
+        release.tag
+    );
+    if opts.dry_run {
+        println!("pm3 {current} → {} ({})", release.version, release.url);
+        println!("would download {installer_url}");
+        println!("would run: {}", argv.join(" "));
+        return Ok(());
+    }
+    let verb = if decision == Decision::Downgrade {
+        "Go back"
+    } else {
+        "Update"
+    };
+    if !opts.yes {
+        ask(&format!(
+            "{verb} pm3 {current} → {}? Every pm3 service on this server restarts; their processes are saved first and started again.",
+            release.version
+        ))?;
+    }
+    // A new directory only this account can write to: sudo runs what is in it.
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(&dir).map_err(|e| {
+        ErrorReport::new("cannot make a temporary directory")
+            .detail("directory", dir.display())
+            .detail("cause", e)
+    })?;
+    let cleanup = || {
+        let _ = std::fs::remove_dir_all(&dir);
+    };
+    if let Err(e) = fetch(&installer_url, Some(&script)) {
+        cleanup();
+        return Err(e);
+    }
+    if !root {
+        eprintln!(
+            "{}",
+            ui::dim("the installer needs root: sudo may ask for your password")
+        );
+    }
+    let status = Command::new(&argv[0]).args(&argv[1..]).status();
+    cleanup();
+    match status {
+        Ok(s) if s.success() => {
+            println!(
+                "{} pm3 {} installed · what changed: {}",
+                ui::paint(ui::ok_mark(), Color::Green),
+                release.version,
+                release.url
+            );
+            Ok(())
+        }
+        Ok(s) => Err(ErrorReport::new(format!("the installer of {} failed", release.tag))
+            .detail("exit", s.code().map_or("a signal".into(), |c| c.to_string()))
+            .hint("it puts the previous binaries back when a service does not come up; check: pm3 ls")
+            .hint(format!("the service log: sudo journalctl -u pm3-{user}"))),
+        Err(e) => Err(ErrorReport::new(format!("cannot run {}", argv[0]))
+            .detail("cause", e)
+            .hint(format!("run the installer as root: {}", argv.join(" ")))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_and_decisions() {
+        assert_eq!(Version::parse("v0.7.1"), Some(Version(0, 7, 1)));
+        assert_eq!(Version::parse("0.10.0-rc.1"), Some(Version(0, 10, 0)));
+        assert_eq!(Version::parse("1.2"), Some(Version(1, 2, 0)));
+        assert_eq!(Version::parse("v0.7.1.2"), None);
+        assert_eq!(Version::parse("latest"), None);
+        assert!(Version(0, 10, 0) > Version(0, 9, 9));
+        let now = Version(0, 7, 0);
+        assert_eq!(decide(now, Version(0, 7, 0), false), Decision::UpToDate);
+        assert_eq!(decide(now, Version(0, 7, 1), false), Decision::Install);
+        assert_eq!(decide(now, Version(0, 7, 0), true), Decision::Install);
+        assert_eq!(
+            decide(Version(0, 7, 2), Version(0, 7, 1), true),
+            Decision::Downgrade
+        );
+        assert_eq!(
+            decide(Version(0, 7, 2), Version(0, 7, 1), false),
+            Decision::UpToDate
+        );
+        assert_eq!(decide(now, Version(0, 6, 1), true), Decision::TooOld);
+        // The latest release may be older than a build from the source.
+        assert_eq!(decide(now, Version(0, 6, 1), false), Decision::UpToDate);
+    }
+
+    #[test]
+    fn the_service_to_refresh() {
+        let units = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            service_account("ubuntu", &units(&["root", "ubuntu"])).unwrap(),
+            "ubuntu"
+        );
+        assert_eq!(
+            service_account("root", &units(&["ubuntu"])).unwrap(),
+            "ubuntu"
+        );
+        assert!(
+            service_account("root", &units(&["a", "b"]))
+                .unwrap_err()
+                .contains("a, b")
+        );
+        assert!(service_account("root", &[]).is_err());
+    }
+
+    #[test]
+    fn releases_and_the_installer_command() {
+        let r = parse_release(
+            r#"{"tag_name":"v0.7.1","html_url":"https://github.com/StegailoDev/pm3/releases/tag/v0.7.1"}"#,
+        )
+        .unwrap();
+        assert_eq!((r.tag.as_str(), r.version), ("v0.7.1", Version(0, 7, 1)));
+        assert!(parse_release(r#"{"tag_name":"v1; rm -rf /"}"#).is_err());
+        assert!(parse_release(r#"{"message":"Not Found"}"#).is_err());
+        let script = Path::new("/tmp/pm3-update-1/install.sh");
+        assert_eq!(
+            installer_command(script, "v0.7.1", "deploy", false, None).join(" "),
+            "sudo sh /tmp/pm3-update-1/install.sh --yes --version v0.7.1 --user deploy"
+        );
+        assert_eq!(
+            installer_command(script, "v0.7.1", "root", true, Some("pm3-update-1")).join(" "),
+            "systemd-run --quiet --wait --pipe --collect --unit=pm3-update-1 \
+             sh /tmp/pm3-update-1/install.sh --yes --version v0.7.1 --user root"
+        );
+    }
+}

@@ -1,4 +1,4 @@
-use pm3_common::protocol::ApplyRequest;
+use pm3_common::protocol::{ApplyRequest, JobAction};
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
@@ -66,6 +66,25 @@ pub enum RunnerCommand {
     },
     Apply {
         request: ApplyRequest,
+        reply: oneshot::Sender<anyhow::Result<String>>,
+    },
+    Down {
+        project: String,
+        delete: bool,
+        reply: oneshot::Sender<anyhow::Result<String>>,
+    },
+    Scale {
+        target: String,
+        count: String,
+        reply: oneshot::Sender<anyhow::Result<String>>,
+    },
+    Reload {
+        programs: Vec<String>,
+        reply: oneshot::Sender<anyhow::Result<String>>,
+    },
+    Job {
+        action: JobAction,
+        target: String,
         reply: oneshot::Sender<anyhow::Result<String>>,
     },
 }

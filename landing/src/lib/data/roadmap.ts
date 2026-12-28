@@ -17,7 +17,6 @@ export const ROADMAP_STATUS: Record<RoadmapStatus, { label: string; note: string
 
 /** What each planned release is about. */
 export const RELEASES: { version: string; theme: string }[] = [
-	{ version: '0.7.0', theme: 'Zero downtime' },
 	{ version: '0.8.0', theme: 'Alerts and metrics, free' },
 	{ version: 'Platforms', theme: 'Beyond Linux with systemd' },
 	{ version: 'Later', theme: 'Many servers' }
@@ -281,39 +280,58 @@ export const ROADMAP: RoadmapItem[] = [
 
 	// 0.7.0
 	{
-		status: 'planned',
-		release: '0.7.0',
-		title: 'Several instances of one app',
-		body: 'instances 4 (or -i 4) runs copies with PM3_INSTANCE set, each on its own port or sharing one with SO_REUSEPORT.',
-		tags: ['scale']
+		status: 'shipped',
+		title: 'Projects: pm3 up and pm3 down',
+		body: 'A project groups processes, jobs and clusters. pm3 up starts it in depends-on order, pm3 down stops it; @shop and shop/api address it in every command. pm3 ls shows the projects as a tree.',
+		tags: ['deploy', 'cli', '0.7.0']
 	},
 	{
-		status: 'planned',
-		release: '0.7.0',
-		title: 'Readiness checks',
-		body: 'A process counts as started when its TCP port answers, an HTTP URL returns 2xx or it signals ready, for any language.',
-		tags: ['reliability', 'deploy']
+		status: 'shipped',
+		title: 'A short project file',
+		body: 'Only run is needed; every other setting has a default. The parser is strict: a typo, a repeated or mistyped setting is an error with its line and a hint. pm3 up shows each change as before → after. Files of 0.3 to 0.6.1 are read and rewritten in the new form.',
+		tags: ['config', '0.7.0']
 	},
 	{
-		status: 'planned',
-		release: '0.7.0',
-		title: 'Rolling reload',
-		body: 'pm3 reload starts a new copy, waits until it is ready, then stops the old one, instance by instance; pm3 apply uses it for changed processes.',
-		tags: ['deploy', 'scale']
+		status: 'shipped',
+		title: 'Clusters with a port per instance',
+		body: 'cluster "web" { instances 4; port 3000 } runs four copies; instance k gets PORT = 3000 + k. pm3 scale web +1, pm3 reload one instance after another, pm3 stop web:2 for one copy.',
+		tags: ['scale', '0.7.0']
 	},
 	{
-		status: 'planned',
-		release: '0.7.0',
-		title: 'Cluster for Node.js',
-		body: 'A small built-in wrapper on the cluster module: one shared port, no changes to the application code.',
-		tags: ['node', 'scale']
+		status: 'shipped',
+		title: 'Scheduled jobs',
+		body: 'job blocks with schedule (cron with seconds, @every 10m, time zones), retries, timeout, concurrency forbid|replace|allow and catch-up. Every run is recorded: pm3 job history, pm3 job run, pm3 logs backup --run last.',
+		tags: ['jobs', '0.7.0']
 	},
 	{
-		status: 'planned',
-		release: '0.7.0',
-		title: 'Watch mode and groups',
-		body: 'Restart on file changes with a delay and ignore list; group processes and address them as @api in every command. pm3 scale api 8 changes the instance count.',
-		tags: ['cli', 'dev']
+		status: 'shipped',
+		title: 'A scheduler of its own',
+		body: 'A hierarchical timer wheel with millisecond resolution, a TZif reader for time zones and DST, and cron checked against brute force over ten years. Timers survive clock jumps.',
+		tags: ['jobs', 'internals', '0.7.0']
+	},
+	{
+		status: 'shipped',
+		title: 'Health checks',
+		body: 'health "http://127.0.0.1:{port}/health", tcp:{port}, cmd: ./check.sh or notify (sd_notify READY=1). starting → healthy ↔ unhealthy; an unhealthy app is restarted, and depends-on, pm3 up and reload wait for healthy.',
+		tags: ['reliability', '0.7.0']
+	},
+	{
+		status: 'shipped',
+		title: 'pm3 init in five questions',
+		body: 'Name, what to run, web app and port, instances, a scheduled job: pm3 init writes a minimal project file with hints in comments, shows the plan and starts it.',
+		tags: ['cli', 'deploy', '0.7.0']
+	},
+	{
+		status: 'shipped',
+		title: 'KDL everywhere',
+		body: 'daemon.kdl and pm3.kdl replace config.proc and pm3.env; the .proc and .json files of 0.1 and 0.2 are gone. Servers on 0.1 update through 0.6.1.',
+		tags: ['config', '0.7.0']
+	},
+	{
+		status: 'shipped',
+		title: 'pm3 update',
+		body: 'pm3 update installs the latest release with its own installer: it checks the download, saves and restarts every pm3 service and goes back if one does not come up. --check only looks; --yes runs it from a job or cron.',
+		tags: ['cli', 'systemd', '0.7.0']
 	},
 
 	// 0.8.0

@@ -15,10 +15,15 @@ pm3 start [OPTIONS] PROGRAM [ARGS...]
 As with PM2, pm3's own options are recognised anywhere before `--`, before or after the program, and both `--name api` and `--name=api` work. Flags pm3 does not know go to the program:
 
 ```sh
-pm3 start server.js --name api --port 3000
+pm3 start server.js --name api --verbose
 ```
 
-Here `--name api` is for pm3, and `server.js` gets `--port 3000`. Everything after `--` goes to the program unchanged, which is how you pass it a flag pm3 also has:
+Here `--name api` is for pm3, and `server.js` gets `--verbose`. `--port` is the one exception: it is pm3's only before the program. After the program it goes to the program, as in PM2 and in earlier releases of pm3:
+
+```sh
+pm3 start --port 3000 server.js    # pm3 sets PORT=3000
+pm3 start server.js --port 3000    # server.js gets --port 3000
+``` Everything after `--` goes to the program unchanged, which is how you pass it a flag pm3 also has:
 
 ```sh
 pm3 start app.js --name api -- --name x    # app.js gets --name x
@@ -67,7 +72,17 @@ Before anything is sent to the daemon, `pm3 start` checks that the program exist
 | `--max-memory SIZE` | Restart when the whole process tree stays above this memory (`500M`, `1G`). |
 | `--cron SCHEDULE` | Restart on this schedule, in server time (`"0 3 * * *"`: every night at 3:00). |
 | `--kill-timeout DURATION` | How long `pm3 stop` waits after `SIGTERM` before `SIGKILL` (`10s`, `500ms`; default `5s`). |
+| `-i`, `--instances N` | Run `N` copies as a [cluster](/docs/process-management/clusters/), 1 to 1024. Instance k gets `PM3_INSTANCE=k`. |
+| `-p`, `--port PORT` | Before the program only. The port it listens on: the process gets `PORT`, unless its `.env` already sets it; instance k of a cluster gets `port + k`. The port must be free when it starts. |
 | `--no-wait` | Do not watch the first second for a crash. |
+
+To run several copies of one program, each on its own port:
+
+```sh
+pm3 start -i 4 --port 3000 --name web web.js
+```
+
+See [Clusters](/docs/process-management/clusters/). To describe processes, clusters and jobs together, use a [project file](/docs/process-management/projects/).
 
 ## The working directory
 
@@ -132,7 +147,7 @@ Words after the program are passed to it, and so are flags pm3 does not know. An
 
 ```sh
 pm3 start ./bin/worker queue-a
-pm3 start server.js --name api --port 3000 --host 0.0.0.0
+pm3 start server.js --name api --port 3000 --host 0.0.0.0    # server.js gets --port 3000 --host 0.0.0.0
 pm3 start ./bin/tool -- --env production --cwd /tmp
 ```
 
@@ -146,7 +161,7 @@ pm3 start --name api --max-size 50 server.js
 
 ## Environment variables
 
-Each process gets only the variables in its own file, `~/.pm3/processes/NAME/.env`. `pm3 start` creates it from a small base (`PATH`, `HOME`, `USER`, locale and a few more), the app defaults in [`~/.pm3/pm3.env`](/docs/configuration/pm3-env/), `PYTHONUNBUFFERED=1`, the variables of `--env-file` and the `--env` values, in that order, so `--env` wins:
+Each process gets only the variables in its own file, `~/.pm3/processes/NAME/.env`. `pm3 start` creates it from a small base (`PATH`, `HOME`, `USER`, locale and a few more), the app defaults in [`~/.pm3/pm3.kdl`](/docs/configuration/pm3-env/), `PYTHONUNBUFFERED=1`, the variables of `--env-file` and the `--env` values, in that order, so `--env` wins:
 
 ```sh
 pm3 start --name api --env-file .env.production -e PORT=3000 server.js
@@ -183,9 +198,9 @@ Every restart has a reason. `pm3 describe` shows the last one, and the process's
 [pm3] restarted: exited with code 1
 ```
 
-The reasons are `exited with code N`, `killed by signal SIGKILL (9)`, `memory … over max-memory …`, `cron "…"`, `pm3 apply` and `pm3 restart`.
+The reasons are `exited with code N`, `killed by signal SIGKILL (9)`, `memory … over max-memory …`, `cron "…"`, `unhealthy: …` from a [health check](/docs/process-management/health/), `pm3 up`, `pm3 restart` and `pm3 reload`.
 
-The limits live in the process's saved definition, `~/.pm3/configs/NAME.kdl`: the `restart` line (`autorestart`, `max-restarts`, `min-uptime-ms`, `delay-ms`) and the `stop-exit-codes` and `kill-timeout-ms` lines. Edit the file after `pm3 save`, check it with `pm3 check` and run `pm3 revive` to apply it. See [Save and revive](/docs/process-management/save-and-revive/#the-saved-files).
+The limits live in the process's saved definition, `~/.pm3/configs/NAME.kdl`: the `restart`, `max-restarts`, `min-uptime`, `restart-delay`, `stop-exit-codes` and `kill-timeout` lines. In a [project file](/docs/process-management/infra-file/#processes-and-clusters) they are settings of the same names. Edit the file after `pm3 save`, check it with `pm3 check` and run `pm3 revive` to apply it. See [Save and revive](/docs/process-management/save-and-revive/#the-saved-files).
 
 ## Memory limit
 
@@ -203,7 +218,9 @@ The memory counted is that of the [whole process tree](/docs/process-management/
 pm3 start server.js --name api --cron "0 3 * * *"
 ```
 
-`--cron` restarts a running process at set times. Quote the schedule so the shell does not expand the `*`. It has the five fields of system cron: minute, hour, day of the month, month and day of the week.
+`--cron` restarts a running process at set times. Quote the schedule so the shell does not expand the `*`. It has the five fields of system cron: minute, hour, day of the month, month and day of the week. A sixth field in front, for seconds, and `@every 15m` work too, as in [job schedules](/docs/process-management/jobs/#schedules).
+
+For a command that should run on a schedule and end, rather than a process to restart, use a [job](/docs/process-management/jobs/#a-job-or-cron).
 
 | Field | Values |
 | --- | --- |
@@ -240,6 +257,7 @@ pm3 describe api
 ┌──────────────┬──────────────────────────────────────────────────┐
 │ name         │ api                                              │
 │ id           │ 1                                                │
+│ type         │ process                                          │
 │ status       │ running                                          │
 │ pid          │ 4121                                             │
 │ started      │ 2026-12-27 11:02 (2h 4m ago)                     │

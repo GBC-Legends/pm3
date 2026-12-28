@@ -6,7 +6,9 @@ order: 1
 
 # Environment variables
 
-A process gets exactly the variables in its own file, `~/.pm3/processes/NAME/.env`, and nothing else: not the daemon's environment, not [`pm3.env`](/docs/configuration/pm3-env/), not another process's variables.
+A process gets exactly the variables in its own file, `~/.pm3/processes/NAME/.env`, and nothing else: not the daemon's environment, not [`pm3.kdl`](/docs/configuration/pm3-env/), not another process's variables.
+
+The instances of a [cluster](/docs/process-management/clusters/) share the file of their cluster, and pm3 adds `PM3_INSTANCE`, `PM3_INSTANCES` and, with a `port`, `PORT` and `PM3_INSTANCE_PORT` to each. Each run of a [job](/docs/process-management/jobs/#runs) also gets `PM3_JOB_RUN` and `PM3_JOB_TRIGGER`. These are set when the process starts and are not written to the file.
 
 ## Setting variables at start
 
@@ -29,7 +31,7 @@ The values are written to the process's `.env` file. A malformed line in the `--
 `pm3 start` creates the file, with mode 0600, from:
 
 1. a small base taken from the daemon's environment: `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LANGUAGE`, `LC_ALL`, `TZ` and `TMPDIR`, when they are set;
-2. the app defaults from [`~/.pm3/pm3.env`](/docs/configuration/pm3-env/#app-defaults);
+2. the app defaults, the `env` block of [`~/.pm3/pm3.kdl`](/docs/configuration/pm3-env/#app-defaults);
 3. `PYTHONUNBUFFERED=1`, so Python output reaches the logs without delay;
 4. the variables of `--env-file`;
 5. the `--env` values.
@@ -45,7 +47,7 @@ nano ~/.pm3/processes/api/.env
 pm3 restart api
 ```
 
-For a process that comes from an [infra file](/docs/process-management/infra-file/#environments), change the project's env file and run `pm3 apply` instead: apply writes this file and replaces edits made to it.
+For an entity that comes from a [project file](/docs/process-management/infra-file/#environments), change the project's env file and run `pm3 up` instead: `pm3 up` writes this file and replaces edits made to it.
 
 ## Format
 
@@ -74,4 +76,4 @@ RAW='$NOT_EXPANDED'      # single quotes: literal
 
 ## Processes saved by older versions
 
-Definitions saved by 0.2 (`NAME.json`) and 0.1 (`NAME.proc`) can contain environment variables. When the daemon reads such a file, it moves the variables into the process's `.env`. See [Save and revive](/docs/process-management/save-and-revive/#older-saved-files).
+pm3 0.6.1 moved the variables of definitions saved by 0.2 (`NAME.json`) and 0.1 (`NAME.proc`) into each process's `.env`. pm3 0.7 no longer reads those files: update through 0.6.1 first. See [Updating](/docs/getting-started/updating/#updating-from-06-to-07).

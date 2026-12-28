@@ -5,11 +5,14 @@ pub mod describe;
 pub mod export;
 pub mod import;
 pub mod init;
+pub mod jobs;
 pub mod logs;
 pub mod metrics;
 pub mod monitor;
+pub mod project;
 pub mod start;
 pub mod status;
+pub mod update;
 
 use crate::ui;
 use crate::utils::config::Config;
@@ -103,7 +106,11 @@ fn command_name(cmd: &Command) -> &'static str {
         Command::Describe { .. } => "describe",
         Command::Dump => "save",
         Command::Revive => "revive",
-        Command::Apply(_) => "apply",
+        Command::Apply(_) => "up",
+        Command::Down { .. } => "down",
+        Command::Scale { .. } => "scale",
+        Command::Reload { .. } => "reload",
+        Command::Job { .. } => "job",
     }
 }
 
@@ -157,7 +164,10 @@ fn reply_timeout(cmd: &Command) -> Option<Duration> {
         | Command::Restart { .. }
         | Command::Delete { .. }
         | Command::Revive
-        | Command::Apply(_) => Some(Duration::from_secs(120)),
+        | Command::Down { .. }
+        | Command::Scale { .. } => Some(Duration::from_secs(120)),
+        // Waits for each layer, and each instance, to be ready.
+        Command::Apply(_) | Command::Reload { .. } => Some(Duration::from_secs(900)),
         _ => Some(Duration::from_secs(10)),
     }
 }

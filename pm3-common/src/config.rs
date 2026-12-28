@@ -1,5 +1,5 @@
-//! Process definition shared by the CLI (`pm3 start`, ecosystem files) and the
-//! daemon (`configs/<name>.json`).
+//! The definition of one entity (a process, a job or a cluster), shared by
+//! the CLI and the daemon. Saved as KDL in `~/.pm3/configs/NAME.kdl`.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -61,12 +61,12 @@ pub struct ProcessConfig {
     /// Grace period between SIGTERM and SIGKILL on stop/restart.
     #[serde(default = "default_kill_timeout")]
     pub kill_timeout_ms: u64,
-    /// The project's env file `pm3 apply` took the variables from. Only says
+    /// The project's env file `pm3 up` took the variables from. Only says
     /// where they came from: the process reads its own `.env`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_file: Option<PathBuf>,
     /// The `infra.pm3.kdl` (canonical path) this process belongs to.
-    /// `None`: started by hand, `pm3 apply` leaves it alone.
+    /// `None`: started by hand, `pm3 up` leaves it alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub infra_file: Option<PathBuf>,
     /// Exit codes that mean "done": the process is not restarted and shows
@@ -87,6 +87,275 @@ pub struct ProcessConfig {
     /// of `~/.pm3/processes/NAME`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_dir: Option<PathBuf>,
+    /// What it is: a process, a job run on a schedule, or a cluster of
+    /// instances.
+    #[serde(default, skip_serializing_if = "Kind::is_process")]
+    pub kind: Kind,
+    /// The project it belongs to (`pm3 up`); `None`: started by hand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// Instances of a cluster (1 for a process or a job).
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub instances: u32,
+    /// The port of the application (`PORT`); instance k of a cluster gets
+    /// `port + k`. pm3 does not listen on it: the application does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// How the daemon tells that the application works.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<Health>,
+    /// Entities of the same project that must be up first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
+    /// The schedule and run settings of a job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<JobSettings>,
+    /// Which instance of a cluster this copy runs (k = 0..N-1). Set by the
+    /// daemon at run time; never saved or sent.
+    #[serde(skip)]
+    pub instance: Option<u32>,
+}
+
+/// The kinds of entities.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Kind {
+    #[default]
+    Process,
+    Job,
+    Cluster,
+}
+
+impl Kind {
+    pub fn is_process(&self) -> bool {
+        *self == Kind::Process
+    }
+
+    /// The node name in KDL: `process`, `job`, `cluster`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Kind::Process => "process",
+            Kind::Job => "job",
+            Kind::Cluster => "cluster",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "process" => Kind::Process,
+            "job" => Kind::Job,
+            "cluster" => Kind::Cluster,
+            _ => return None,
+        })
+    }
+}
+
+impl std::fmt::Display for Kind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// What a health check does.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum HealthCheck {
+    /// `http://127.0.0.1:{port}/health`: an answer with an expected status.
+    Http { url: String },
+    /// `tcp:{port}` or `tcp:HOST:PORT`: a connection is accepted.
+    Tcp { target: String },
+    /// `cmd: ./check.sh`: the command exits with 0.
+    Cmd { argv: Vec<String> },
+    /// `notify`: the application sends `READY=1` (sd_notify).
+    Notify,
+}
+
+/// `health "..." { ... }`: every field has a default (see [`Health::new`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Health {
+    pub check: HealthCheck,
+    pub interval_ms: u64,
+    pub timeout_ms: u64,
+    /// Failures in a row that make it unhealthy.
+    pub retries: u32,
+    /// Successes in a row that make it healthy.
+    pub passes: u32,
+    /// Failures in this time after a start do not count.
+    pub start_period_ms: u64,
+    /// Checks are this often during the start period.
+    pub start_interval_ms: u64,
+    /// HTTP only.
+    pub method: String,
+    pub expect_status: (u16, u16),
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_regex: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<(String, String)>,
+    /// An answer slower than this counts as a failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_response_ms: Option<u64>,
+    /// Restart the application when it becomes unhealthy.
+    pub restart_unhealthy: bool,
+}
+
+pub const DEFAULT_HEALTH_INTERVAL_MS: u64 = 10_000;
+pub const DEFAULT_HEALTH_TIMEOUT_MS: u64 = 3_000;
+pub const DEFAULT_HEALTH_RETRIES: u32 = 3;
+pub const DEFAULT_HEALTH_PASSES: u32 = 1;
+pub const DEFAULT_HEALTH_START_PERIOD_MS: u64 = 30_000;
+pub const DEFAULT_HEALTH_START_INTERVAL_MS: u64 = 1_000;
+
+impl Health {
+    pub fn new(check: HealthCheck) -> Self {
+        Self {
+            check,
+            interval_ms: DEFAULT_HEALTH_INTERVAL_MS,
+            timeout_ms: DEFAULT_HEALTH_TIMEOUT_MS,
+            retries: DEFAULT_HEALTH_RETRIES,
+            passes: DEFAULT_HEALTH_PASSES,
+            start_period_ms: DEFAULT_HEALTH_START_PERIOD_MS,
+            start_interval_ms: DEFAULT_HEALTH_START_INTERVAL_MS,
+            method: "GET".into(),
+            expect_status: (200, 299),
+            body_regex: None,
+            headers: Vec::new(),
+            max_response_ms: None,
+            restart_unhealthy: true,
+        }
+    }
+
+    /// The check as written in KDL: `http://...`, `tcp:3000`, `cmd: ...`, `notify`.
+    pub fn spec(&self) -> String {
+        match &self.check {
+            HealthCheck::Http { url } => url.clone(),
+            HealthCheck::Tcp { target } => format!("tcp:{target}"),
+            HealthCheck::Cmd { argv } => format!("cmd: {}", crate::words::join(argv)),
+            HealthCheck::Notify => "notify".into(),
+        }
+    }
+
+    /// Reads the one-line form.
+    pub fn parse_spec(text: &str) -> Result<HealthCheck, String> {
+        let t = text.trim();
+        if t == "notify" {
+            return Ok(HealthCheck::Notify);
+        }
+        if let Some(rest) = t.strip_prefix("cmd:") {
+            let argv = crate::words::split(rest)?;
+            if argv.is_empty() {
+                return Err("'cmd:' needs a command: health \"cmd: ./check.sh\"".into());
+            }
+            return Ok(HealthCheck::Cmd { argv });
+        }
+        if let Some(rest) = t.strip_prefix("tcp:") {
+            let rest = rest.trim();
+            let port = rest.rsplit(':').next().unwrap_or(rest);
+            if port != "{port}" && port.parse::<u16>().map_or(true, |p| p == 0) {
+                return Err(format!(
+                    "'tcp:{rest}' needs a port: tcp:3000, tcp:127.0.0.1:3000 or tcp:{{port}}"
+                ));
+            }
+            return Ok(HealthCheck::Tcp {
+                target: rest.to_string(),
+            });
+        }
+        if t.starts_with("https://") {
+            return Err("https health checks are not supported; check the application over http on 127.0.0.1".into());
+        }
+        if let Some(rest) = t.strip_prefix("http://") {
+            if rest.is_empty() || rest.starts_with('/') {
+                return Err(format!(
+                    "'{t}' has no host: http://127.0.0.1:{{port}}/health"
+                ));
+            }
+            return Ok(HealthCheck::Http { url: t.to_string() });
+        }
+        Err(format!(
+            "unknown health check '{t}'; write one of: \"http://127.0.0.1:{{port}}/health\", \"tcp:{{port}}\", \"cmd: ./check.sh\", \"notify\""
+        ))
+    }
+
+    /// Whether the check needs a `port` to fill in `{port}`.
+    pub fn needs_port(&self) -> bool {
+        self.spec().contains("{port}")
+    }
+}
+
+/// What happens when a job is due while its previous run still goes on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Concurrency {
+    /// Skip the new run.
+    #[default]
+    Forbid,
+    /// Stop the running one, start the new one.
+    Replace,
+    /// Run both.
+    Allow,
+}
+
+impl Concurrency {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Concurrency::Forbid => "forbid",
+            Concurrency::Replace => "replace",
+            Concurrency::Allow => "allow",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        Some(match text {
+            "forbid" => Concurrency::Forbid,
+            "replace" => Concurrency::Replace,
+            "allow" => Concurrency::Allow,
+            _ => return None,
+        })
+    }
+}
+
+pub const DEFAULT_KEEP_RUNS: u32 = 50;
+pub const MAX_KEEP_RUNS: u32 = 10_000;
+pub const MAX_JOB_RETRIES: u32 = 100;
+pub const MAX_INSTANCES: u32 = 1024;
+
+/// `job "NAME" { schedule ... }`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobSettings {
+    /// Cron (5 or 6 fields), `@daily` and the like, or `@every 15m`.
+    pub schedule: String,
+    /// IANA zone (`Europe/Moscow`); `None`: the server's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    /// A run longer than this is stopped and counts as failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    /// Failed runs are tried again this many times.
+    #[serde(default)]
+    pub retries: u32,
+    #[serde(default)]
+    pub retry_delay_ms: u64,
+    #[serde(default)]
+    pub concurrency: Concurrency,
+    /// After the daemon was down over a due time, run once when it is back.
+    #[serde(default)]
+    pub catch_up: bool,
+    /// Runs kept in the history.
+    pub keep_runs: u32,
+}
+
+impl JobSettings {
+    pub fn new(schedule: String) -> Self {
+        Self {
+            schedule,
+            timezone: None,
+            timeout_ms: None,
+            retries: 0,
+            retry_delay_ms: 0,
+            concurrency: Concurrency::Forbid,
+            catch_up: false,
+            keep_runs: DEFAULT_KEEP_RUNS,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -120,6 +389,12 @@ impl Default for RestartPolicy {
 
 fn default_true() -> bool {
     true
+}
+fn one() -> u32 {
+    1
+}
+fn is_one(n: &u32) -> bool {
+    *n == 1
 }
 fn is_false(b: &bool) -> bool {
     !*b
@@ -162,7 +437,38 @@ impl ProcessConfig {
             cron: None,
             log_timestamps: false,
             log_dir: None,
+            kind: Kind::Process,
+            project: None,
+            instances: 1,
+            port: None,
+            health: None,
+            depends_on: Vec::new(),
+            job: None,
+            instance: None,
         }
+    }
+
+    /// The part of `~/.pm3/processes` that holds this copy's files: `NAME`,
+    /// or `NAME/instances/k` for instance k > 0 of a cluster (instance 0 keeps
+    /// the history of a process that became a cluster).
+    pub fn state_name(&self) -> String {
+        match self.instance {
+            Some(k) if k > 0 => format!("{}/instances/{k}", self.proc_name),
+            _ => self.proc_name.clone(),
+        }
+    }
+
+    /// `web` or `web:2`.
+    pub fn display_name(&self) -> String {
+        match self.instance {
+            Some(k) => format!("{}:{k}", self.proc_name),
+            None => self.proc_name.clone(),
+        }
+    }
+
+    /// The port of instance `k`.
+    pub fn instance_port(&self, k: u32) -> Option<u16> {
+        self.port.and_then(|p| u16::try_from(u32::from(p) + k).ok())
     }
 
     /// Checks everything the daemon relies on before starting or saving.
@@ -183,13 +489,13 @@ impl ProcessConfig {
             && !(1..=MAX_LOG_SIZE_MB).contains(&mb)
         {
             found.push(format!(
-                "max-log-size-mb must be 1 to {MAX_LOG_SIZE_MB}, not {mb}"
+                "max-log-size must be 1M to {MAX_LOG_SIZE_MB}M, not {mb}M"
             ));
         }
         if self.kill_timeout_ms > MAX_KILL_TIMEOUT_MS {
             found.push(format!(
-                "kill-timeout-ms must be at most {MAX_KILL_TIMEOUT_MS} (1 hour), not {}",
-                self.kill_timeout_ms
+                "kill-timeout must be at most 1h, not {}",
+                format_duration_ms(self.kill_timeout_ms)
             ));
         }
         if self.restart.max_restarts > MAX_RESTARTS_LIMIT {
@@ -200,14 +506,14 @@ impl ProcessConfig {
         }
         if self.restart.min_uptime_ms > MAX_MIN_UPTIME_MS {
             found.push(format!(
-                "min-uptime-ms must be at most {MAX_MIN_UPTIME_MS} (1 day), not {}",
-                self.restart.min_uptime_ms
+                "min-uptime must be at most 1d, not {}",
+                format_duration_ms(self.restart.min_uptime_ms)
             ));
         }
         if self.restart.delay_ms > MAX_RESTART_DELAY_MS {
             found.push(format!(
-                "delay-ms must be at most {MAX_RESTART_DELAY_MS} (1 hour), not {}",
-                self.restart.delay_ms
+                "restart-delay must be at most 1h, not {}",
+                format_duration_ms(self.restart.delay_ms)
             ));
         }
         found.extend(validate_stop_exit_codes(&self.stop_exit_codes).err());
@@ -235,6 +541,117 @@ impl ProcessConfig {
                 .iter()
                 .filter_map(|(k, v)| validate_env(k, v).err()),
         );
+        found.extend(self.kind_problems());
+        found
+    }
+
+    /// What does not fit the kind: `instances` outside a cluster, a job
+    /// without a schedule, ports out of range.
+    fn kind_problems(&self) -> Vec<String> {
+        let mut found = Vec::new();
+        if let Some(project) = &self.project {
+            found.extend(
+                validate_proc_name(project)
+                    .err()
+                    .map(|e| format!("project: {e}")),
+            );
+        }
+        for d in &self.depends_on {
+            found.extend(
+                validate_proc_name(d)
+                    .err()
+                    .map(|e| format!("depends-on: {e}")),
+            );
+        }
+        if self.depends_on.contains(&self.proc_name) {
+            found.push(format!(
+                "depends-on: {} cannot depend on itself",
+                self.proc_name
+            ));
+        }
+        match self.kind {
+            Kind::Cluster => {
+                if !(1..=MAX_INSTANCES).contains(&self.instances) {
+                    found.push(format!(
+                        "instances must be 1 to {MAX_INSTANCES}, not {}",
+                        self.instances
+                    ));
+                }
+            }
+            _ if self.instances != 1 => found.push(format!(
+                "instances: only a cluster has instances ({} has {})",
+                self.kind, self.instances
+            )),
+            _ => {}
+        }
+        if let Some(port) = self.port {
+            if port == 0 {
+                found.push("port must be 1 to 65535".into());
+            } else if self
+                .instance_port(self.instances.saturating_sub(1))
+                .is_none()
+            {
+                found.push(format!(
+                    "port: {port} + {} instances goes past 65535",
+                    self.instances
+                ));
+            }
+        }
+        if let Some(h) = &self.health {
+            if h.needs_port() && self.port.is_none() {
+                found.push(format!(
+                    "health: \"{}\" uses {{port}}, but there is no port setting",
+                    h.spec()
+                ));
+            }
+            if h.retries == 0 || h.passes == 0 {
+                found.push("health: retries and passes must be at least 1".into());
+            }
+            if h.interval_ms == 0 || h.timeout_ms == 0 || h.start_interval_ms == 0 {
+                found.push(
+                    "health: interval, timeout and start-interval must be longer than 0".into(),
+                );
+            }
+            if h.expect_status.0 > h.expect_status.1
+                || h.expect_status.0 < 100
+                || h.expect_status.1 > 599
+            {
+                found.push(
+                    "health: expect-status must be a range of HTTP codes like \"200-299\"".into(),
+                );
+            }
+        }
+        match (self.kind, &self.job) {
+            (Kind::Job, None) => found.push("a job needs a schedule".into()),
+            (Kind::Job, Some(job)) => {
+                if let Err(e) = crate::cron::Cron::parse(&job.schedule) {
+                    found.push(format!("schedule: {e}"));
+                }
+                if let Some(tz) = &job.timezone {
+                    found.extend(validate_zone_name(tz).err());
+                }
+                if job.retries > MAX_JOB_RETRIES {
+                    found.push(format!("retries must be at most {MAX_JOB_RETRIES}"));
+                }
+                if !(1..=MAX_KEEP_RUNS).contains(&job.keep_runs) {
+                    found.push(format!("keep-runs must be 1 to {MAX_KEEP_RUNS}"));
+                }
+                if job.timeout_ms == Some(0) {
+                    found.push("timeout must be longer than 0".into());
+                }
+                if self.cron.is_some() {
+                    found.push("cron: a job runs on its schedule; cron restarts a process".into());
+                }
+                if self.health.is_some() {
+                    found.push("health: a job has no health check".into());
+                }
+            }
+            (_, Some(_)) => found.push(format!(
+                "schedule: a {} has no schedule (that is a job)",
+                self.kind
+            )),
+            _ => {}
+        }
         found
     }
 
@@ -367,6 +784,91 @@ pub fn validate_proc_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// `Europe/Moscow`, `UTC`: a name under `/usr/share/zoneinfo`.
+pub fn validate_zone_name(name: &str) -> Result<(), String> {
+    let ok = !name.is_empty()
+        && !name.starts_with('/')
+        && name.split('/').all(|part| {
+            !part.is_empty()
+                && part != "."
+                && part != ".."
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+'))
+        });
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "timezone: '{name}' is not a time zone name like \"Europe/Moscow\""
+        ))
+    }
+}
+
+/// `500ms`, `5s`, `2m`, `1h`, `7d`, or several (`1h30m`): milliseconds.
+/// A bare number is refused: with no unit it is unclear what it means.
+pub fn parse_duration_ms(text: &str) -> Result<u64, String> {
+    let t = text.trim();
+    let bad = || format!("'{text}' is not a duration; write it like 500ms, 5s, 2m, 1h or 1h30m");
+    if t.is_empty() {
+        return Err(bad());
+    }
+    let mut rest = t;
+    let mut total = 0f64;
+    while !rest.is_empty() {
+        let num_len = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .ok_or_else(|| format!("'{text}' has no unit; write it like 5s or 500ms"))?;
+        let (num, tail) = rest.split_at(num_len);
+        let unit_len = tail
+            .find(|c: char| c.is_ascii_digit() || c == '.')
+            .unwrap_or(tail.len());
+        let (unit, tail) = tail.split_at(unit_len);
+        let n: f64 = num.parse().map_err(|_| bad())?;
+        let scale = match unit.trim() {
+            "ms" => 1.0,
+            "s" => 1_000.0,
+            "m" => 60_000.0,
+            "h" => 3_600_000.0,
+            "d" => 86_400_000.0,
+            _ => return Err(bad()),
+        };
+        total += n * scale;
+        rest = tail;
+    }
+    if !total.is_finite() || total < 0.0 || total > u64::MAX as f64 {
+        return Err(bad());
+    }
+    Ok(total.round() as u64)
+}
+
+/// The shortest exact form [`parse_duration_ms`] reads back: `5s`, `1h30m`, `250ms`.
+pub fn format_duration_ms(ms: u64) -> String {
+    if ms == 0 {
+        return "0s".into();
+    }
+    let mut out = String::new();
+    let mut rest = ms;
+    for (unit, size) in [
+        ("d", 86_400_000),
+        ("h", 3_600_000),
+        ("m", 60_000),
+        ("s", 1_000),
+    ] {
+        if rest >= size && (rest.is_multiple_of(size) || out.len() < 8) {
+            let n = rest / size;
+            if n > 0 {
+                out.push_str(&format!("{n}{unit}"));
+                rest -= n * size;
+            }
+        }
+    }
+    if rest > 0 {
+        out.push_str(&format!("{rest}ms"));
+    }
+    out
+}
+
 fn absolute(field: &str, p: &Path) -> Result<(), String> {
     if p.is_absolute() {
         Ok(())
@@ -487,7 +989,7 @@ mod tests {
             "stop-exit-codes: 300",
             "cron: a schedule has 5 fields",
             "log-dir must be",
-            "delay-ms must be",
+            "restart-delay must be",
         ] {
             assert!(
                 problems.iter().any(|p| p.starts_with(want)),

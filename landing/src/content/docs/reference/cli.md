@@ -8,23 +8,25 @@ order: 1
 
 `pm3` sends commands to the daemon of the account that runs it. Run `pm3 --help` or `pm3 COMMAND --help` for the same information in your terminal.
 
-In the commands below, `TARGET` is a process name, a process ID, or `all`.
+In the commands below, `TARGET` is a name or an ID, `@project` for every entity of a [project](/docs/process-management/projects/#addressing-a-project-and-its-entities), `project/name`, `name:k` or `ID:k` for one instance of a [cluster](/docs/process-management/clusters/#addressing-instances), or `all`.
 
 ## Processes
 
 | Command | Aliases | Description |
 | --- | --- | --- |
 | `pm3 start [OPTIONS] PROGRAM [ARGS...]` | | Start a program. See [Starting processes](/docs/process-management/start/). |
-| `pm3 stop TARGET...` | | Stop processes. |
-| `pm3 restart TARGET...` | `reload` | Restart processes, or start stopped and errored ones. |
-| `pm3 delete TARGET... [--yes]` | `remove`, `rm` | Stop processes and remove them from the list. `delete all` asks first; `-y`, `--yes` skips the question. |
-| `pm3 list` | `ls`, `status` | Show all processes. See [Listing processes](/docs/process-management/list/). |
+| `pm3 stop TARGET...` | | Stop processes. A job's schedule is turned off. |
+| `pm3 restart TARGET...` | | Restart processes, or start stopped and errored ones. |
+| `pm3 reload TARGET...` | | Restart one process or instance at a time, each after the one before is ready. See [Reload one at a time](/docs/process-management/clusters/#reload-one-at-a-time). |
+| `pm3 scale CLUSTER N` | | Run a cluster with `N` instances, or `+N` more, or `-N` fewer. See [Scale](/docs/process-management/clusters/#scale). |
+| `pm3 delete TARGET... [--yes]` | `remove`, `rm` | Stop processes and remove them from the list. `delete all` asks first; `-y`, `--yes` skips the question. One instance of a cluster cannot be deleted; use `pm3 scale`. |
+| `pm3 list [TARGET...]` | `ls`, `status` | Show every project, process, job and cluster as a tree. Options: `--flat`, `--compact`, `--projects`. See [Listing processes](/docs/process-management/list/). |
 | `pm3 describe TARGET` | `show` | Show the details of one process. See [below](#pm3-describe). |
 | `pm3 reset TARGET...` | | Set the restart counters back to zero. Starts and stops nothing. See [Reset](/docs/process-management/stop-and-restart/#reset). |
 
 ### pm3 start options
 
-pm3's own options, the ones below and the [global options](#global-options), are recognised anywhere before `--`, before or after the program; `--name=api` works too. Flags pm3 does not know go to the program, and everything after `--` goes to it unchanged: `pm3 start server.js --name api --port 3000` gives `--port 3000` to `server.js`, and `pm3 start app.js --name api -- --name x` gives it `--name x`.
+pm3's own options, the ones below and the [global options](#global-options), are recognised anywhere before `--`, before or after the program; `--name=api` works too. `-p`/`--port` is the exception: it is pm3's only before the program, and after it it goes to the program, as in earlier releases. Flags pm3 does not know go to the program, and everything after `--` goes to it unchanged: `pm3 start server.js --name api --verbose` gives `--verbose` to `server.js`, and `pm3 start app.js --name api -- --name x` gives it `--name x`.
 
 | Option | Description |
 | --- | --- |
@@ -43,13 +45,15 @@ pm3's own options, the ones below and the [global options](#global-options), are
 | `--max-memory SIZE` | Restart when the whole process tree stays above this memory for 3 samples in a row: `500M`, `1.5G`, `2GiB`. At least `1M`. |
 | `--cron SCHEDULE` | Restart a running process on this schedule, in server time: `"0 3 * * *"`, `@daily`. |
 | `--kill-timeout DURATION` | How long `pm3 stop` waits after `SIGTERM` before `SIGKILL`, such as `10s` or `500ms`. Default `5s`. |
+| `-i`, `--instances N` | Run `N` copies as a [cluster](/docs/process-management/clusters/), 1 to 1024. |
+| `-p`, `--port PORT` | The port it listens on: the process gets `PORT`, and instance k of a cluster `port + k`. Before the program only. |
 | `--no-wait` | Return at once instead of watching the first second for a crash. |
 
 See [Starting processes](/docs/process-management/start/#automatic-restarts) for restarts, the memory limit and schedules.
 
 ### Batch results
 
-`start`, `stop`, `restart`, `delete`, `flush`, `reset` and `revive` print one line per process, with the time it took or a note:
+`start`, `stop`, `restart`, `reload`, `scale`, `delete`, `flush`, `reset`, `revive`, `up` and `down` print one line per process, with the time it took or a note:
 
 ```text
 √ api (1) restarted in 412 ms
@@ -70,7 +74,7 @@ pm3 describe api
 pm3 show 3
 ```
 
-`pm3 describe` takes one process name or ID and prints its name, ID, status, PID, start time, restart count, last exit, the reason and time of the last restart, CPU and memory, user, command line, working directory, the names of its environment variables (not their values), the path of its `.env` file, its restart settings, stop exit codes, memory limit, schedule with its next run and kill timeout, and its log files with the rotation size.
+`pm3 describe` takes one name or ID, or one instance (`web:1`), and prints its name, ID, status, PID, start time, restart count, last exit, the reason and time of the last restart, CPU and memory, user, command line, working directory, the names of its environment variables (not their values), the path of its `.env` file, its restart settings, stop exit codes, memory limit, schedule with its next run and kill timeout, and its log files with the rotation size. For a project's entity it also shows the project and its file; with a [health check](/docs/process-management/health/#states), the check, its state and the last result; for a [job](/docs/process-management/jobs/#commands), its schedule and time zone, the last and the next run.
 
 CPU and memory are for the whole process tree; with more than one process the part of the first one is added:
 
@@ -88,13 +92,17 @@ A full example is under [Inspecting a process](/docs/process-management/start/#i
 
 ## Projects
 
-| Command | Description |
-| --- | --- |
-| `pm3 init [FILE]` | Write `infra.pm3.kdl` by answering questions, show the plan, then apply it. Options: `--add`, `-y`/`--yes`. See [Start with pm3 init](/docs/process-management/infra-file/#start-with-pm3-init). |
-| `pm3 apply [FILE] [OPTIONS]` | Make the processes match `infra.pm3.kdl`: show the plan, then carry it out. Options: `--dry-run`, `--env NAME`, `--prune`, `--restart`, `--adopt`, `--no-wait`. |
-| `pm3 export [FILE]` | Write `infra.pm3.kdl` from the processes pm3 has now; `-` prints it. Options: `--only NAME,...`, `--with-env`, `--force`. |
+| Command | Aliases | Description |
+| --- | --- | --- |
+| `pm3 init [FILE]` | | Write `infra.pm3.kdl` by answering five questions, show the plan, then start it. Options: `--add`, `-y`/`--yes`. See [Start with pm3 init](/docs/process-management/infra-file/#start-with-pm3-init). |
+| `pm3 up [FILE] [OPTIONS]` | `apply` | Bring a project up as `infra.pm3.kdl` says: show the plan, then carry it out. Options: `--dry-run`, `--env NAME`, `--prune`, `--restart`, `--adopt`, `--no-wait`. See [Projects and pm3 up](/docs/process-management/projects/). |
+| `pm3 down [PROJECT]` | | Stop a project, dependents first. `--delete` also forgets it; `-f`, `--file FILE` names it by its file. Default: the project of `./infra.pm3.kdl`. |
+| `pm3 job run JOB` | | Run a job now, outside its schedule. |
+| `pm3 job history JOB` | `pm3 job runs` | Show the runs a job keeps. |
+| `pm3 job cancel JOB` | | Stop the run in progress. |
+| `pm3 export [FILE]` | | Write `infra.pm3.kdl` from the processes pm3 has now; `-` prints it. Options: `--only NAME,...`, `--with-env`, `--force`, `--full`. |
 
-See [infra.pm3.kdl and pm3 apply](/docs/process-management/infra-file/).
+See [Projects and pm3 up](/docs/process-management/projects/), [Jobs](/docs/process-management/jobs/) and the [infra.pm3.kdl reference](/docs/process-management/infra-file/).
 
 ## Logs and monitoring
 
@@ -118,6 +126,7 @@ See [infra.pm3.kdl and pm3 apply](/docs/process-management/infra-file/).
 | `--since DURATION` | Search the files and their gzip archives for lines of the last `30s`, `15m`, `2h` or `7d`, print them and exit. |
 | `--grep TEXT` | Search for lines that contain `TEXT`, print them and exit. |
 | `-i`, `--ignore-case` | With `--grep`: ignore case. |
+| `--run RUN` | One run of a job: `last`, `-2`, or its number. See [One run of a job](/docs/monitoring/logs/#one-run-of-a-job). |
 
 ```sh
 pm3 logs api --since 2h --grep error
@@ -158,7 +167,7 @@ The daemon records one sample per second and keeps 24 hours of history in `~/.pm
 | --- | --- | --- |
 | `pm3 save` | `dump` | Save each process to `~/.pm3/configs/NAME.kdl`. |
 | `pm3 revive` | `resurrect` | Replace the current list with the saved one. Changes nothing if any file is invalid. |
-| `pm3 check [FILES...]` | | Check the saved files, or an `infra.pm3.kdl`, without the daemon. Default: every `~/.pm3/configs/*.kdl`. |
+| `pm3 check [FILES...]` | | Check the saved files, or an `infra.pm3.kdl`, without the daemon. Default: every `~/.pm3/configs/*.kdl`. `--effective [FILE]` prints a project file with every setting it will use. |
 
 See [Save and revive](/docs/process-management/save-and-revive/).
 
@@ -166,7 +175,7 @@ See [Save and revive](/docs/process-management/save-and-revive/).
 
 | Command | Description |
 | --- | --- |
-| `pm3 import [APPS...]` | Move PM2 apps to PM3 one at a time, with a rollback if an app does not start. Options: `--dry-run`, `--from FILE`, `--pm2 PATH`, `--delete-from-pm2`, `-y`/`--yes`. With `--to FILE` it only writes an [infra file](/docs/process-management/infra-file/); then also `--with-env` and `--force`. |
+| `pm3 import [APPS...]` | Move PM2 apps to PM3 one at a time, with a rollback if an app does not start. Options: `--dry-run`, `--from FILE`, `--pm2 PATH`, `--delete-from-pm2`, `-y`/`--yes`. With `--to FILE` it only writes a [project file](/docs/process-management/projects/); then also `--with-env` and `--force`. |
 
 See [Migrating from PM2](/docs/getting-started/migrating-from-pm2/).
 
@@ -175,6 +184,7 @@ See [Migrating from PM2](/docs/getting-started/migrating-from-pm2/).
 | Command | Description |
 | --- | --- |
 | `pm3 ping` | Check that the daemon is reachable. |
+| `pm3 update [TAG] [--check] [--dry-run] [--yes]` | Install the latest release (or `TAG`) with its own `install.sh`; see [Updating](/docs/getting-started/updating/). |
 
 The daemon itself is managed with systemd; see [systemd and multiple users](/docs/configuration/systemd/#managing-the-service).
 
@@ -205,20 +215,22 @@ These work with every command and go before or after the command name: `pm3 --js
 | --- | --- |
 | `--json` | Print machine-readable JSON instead of tables and text. |
 | `--no-color` | No colours. |
-| `--timeout DURATION` | Wait this long for the daemon's answer, such as `30s` or `2m`. Default 10 s, and 2 minutes for `stop`, `restart`, `delete`, `revive` and `apply`. |
+| `--timeout DURATION` | Wait this long for the daemon's answer, such as `30s` or `2m`. Default 10 s; 2 minutes for `stop`, `restart`, `delete`, `revive`, `down` and `scale`; 15 minutes for `up` and `reload`, which wait for each step to be ready. |
 | `-h`, `--help` | Print help. |
 | `-V`, `--version` | Print the version. |
 
 Colours are also turned off by `NO_COLOR=1`, by `TERM=dumb`, and when the output is not a terminal.
 
-A `stop` or `restart` waits up to `kill-timeout-ms` for each process, so with many slow processes raise `--timeout`.
+A `stop` or `restart` waits up to the kill timeout of each process, so with many slow processes raise `--timeout`.
 
 ### JSON output
 
-`--json` is supported by `list`, `describe`, `metrics`, `check`, `apply`, `export`, `import --dry-run`, the log search (`logs --since`/`--grep`) and the batch commands (`start`, `stop`, `restart`, `delete`, `flush`, `reset`, `revive`). The batch commands print `{"ok": ..., "action": ..., "results": [...]}` with one entry per target; `apply` adds the `plan`.
+`--json` is supported by `list`, `describe`, `metrics`, `check`, `up`, `export`, `import --dry-run`, `job history`, the log search (`logs --since`/`--grep`/`--run`) and the batch commands (`start`, `stop`, `restart`, `reload`, `scale`, `delete`, `flush`, `reset`, `revive`, `down`). The batch commands print `{"ok": ..., "action": ..., "results": [...]}` with one entry per target; `up` adds the `plan`.
+
+`pm3 list --json` prints `{"projects": [...], "entities": [...]}`; `pm3 list --flat --json` prints one object per process or instance, as 0.6 did. See [JSON output](/docs/process-management/list/#json-output).
 
 ```sh
-pm3 list --json | jq -r '.[] | select(.status != "running") | .name'
+pm3 list --flat --json | jq -r '.[] | select(.status != "running") | .name'
 ```
 
 Errors are JSON too, on standard output, with exit status 1:
@@ -237,7 +249,7 @@ The daemon is not running:
 × pm3: the pm3 daemon is not running
   address    127.0.0.1:41235
   cause      Connection refused (os error 111)
-  port from  /home/deploy/.pm3/config.proc (written 2h 4m ago)
+  port from  /home/deploy/.pm3/daemon.kdl (written 2h 4m ago)
   hint: start it: sudo systemctl start pm3-deploy
   hint: see why it stopped: systemctl status pm3-deploy  /  journalctl -u pm3-deploy -n 50
 ```
@@ -262,6 +274,7 @@ Other cases are explained the same way:
 - **The CLI and the daemon are different versions**: a hint to update; the installer replaces both together. `pm3 reset` sent to a daemon older than 0.6 says to restart the daemon.
 - **A schedule or size is invalid**: the reason, such as `hour 25 is out of range (0-23)` or `'lots' is not a size; write it like 500M or 1G`.
 - **A saved file is invalid**: the file, the line and what is wrong. See [Save and revive](/docs/process-management/save-and-revive/#what-counts-as-an-error).
+- **A project file is invalid**: every problem at once, each with its line, and nothing is changed. See [Mistakes are errors](/docs/process-management/projects/#mistakes-are-errors).
 
 ## Installer
 

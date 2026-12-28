@@ -140,47 +140,18 @@ before=$(readlink "$ROOT/opt/pm3/current")
 echo '{}' > "$ROOT/release.json"
 if chroot "$ROOT" /bin/env PATH=/bin /bin/sh /install.sh --yes --user ubuntu; then exit 1; fi
 test "$(readlink "$ROOT/opt/pm3/current")" = "$before"
-# Migration keeps ~/.pm3 in place and retires only that user's old manager unit.
-mkdir -p "$ROOT/etc/systemd/user" "$ROOT/run/user/1001" "$ROOT/usr/bin/pm3" "$ROOT/home/legacy/.pm3/configs"
+# A pm3 0.1 per-user unit is refused: such servers update through 0.6.1 first.
+mkdir -p "$ROOT/etc/systemd/user" "$ROOT/home/legacy/.pm3/configs"
 echo original > "$ROOT/etc/systemd/user/pm3.service"
 echo saved > "$ROOT/home/legacy/.pm3/configs/app.proc"
-cp "$ROOT/bundle/pm3" "$ROOT/usr/bin/pm3/pm3"
-echo 'legacy installer' > "$ROOT/usr/bin/pm3/install.sh"
-cat > "$ROOT/socket.c" <<'C'
-#include <sys/socket.h>
-#include <sys/un.h>
-#include <string.h>
-#include <unistd.h>
-int main(int argc, char **argv) {
-    struct sockaddr_un a = { .sun_family = AF_UNIX };
-    if (argc != 2 || strlen(argv[1]) >= sizeof a.sun_path) return 1;
-    strcpy(a.sun_path, argv[1]);
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof a)) return 1;
-    close(fd);
-    return 0;
-}
-C
-cc "$ROOT/socket.c" -o "$ROOT/socket"
-"$ROOT/socket" "$ROOT/run/user/1001/bus"
-touch "$ROOT/run/legacy-active-legacy" "$ROOT/run/legacy-enabled-legacy"
-# Failed migration must restore the old user unit and leave data untouched.
-cp "$ROOT/bundle/pm3" "$ROOT/cli.backup"
-sed -i 's/echo pong/[ "${TEST_USER:-}" != legacy ] || exit 1; echo pong/' "$ROOT/bundle/pm3"
-if run --user legacy; then exit 1; fi
-test -f "$ROOT/run/legacy-active-legacy"
+if run --user legacy 2> "$ROOT/legacy.err"; then exit 1; fi
+grep -q 'v0.6.1' "$ROOT/legacy.err"
 test ! -e "$ROOT/etc/systemd/system/pm3-legacy.service"
-test ! -L "$ROOT/home/legacy/.config/systemd/user/pm3.service"
-mv "$ROOT/cli.backup" "$ROOT/bundle/pm3"
-run --user legacy
-test "$(readlink "$ROOT/home/legacy/.config/systemd/user/pm3.service")" = /dev/null
-test ! -e "$ROOT/run/legacy-active-legacy"
 grep -q saved "$ROOT/home/legacy/.pm3/configs/app.proc"
-grep -q '^User=legacy$' "$ROOT/etc/systemd/system/pm3-legacy.service"
 grep -q original "$ROOT/etc/systemd/user/pm3.service"
-test "$(readlink "$ROOT/usr/bin/pm3/pm3")" = /usr/local/bin/pm3
-test -f "$ROOT/usr/bin/pm3/pm3.legacy"
-test "$(readlink "$ROOT/usr/bin/pm3/install.sh")" = /opt/pm3/current/install.sh
-grep -q 'legacy installer' "$ROOT/usr/bin/pm3/install.sh.legacy"
+# Once 0.6.1 has masked the old unit, this release installs.
+mkdir -p "$ROOT/home/legacy/.config/systemd/user"
+ln -s /dev/null "$ROOT/home/legacy/.config/systemd/user/pm3.service"
 run --user legacy
+grep -q '^User=legacy$' "$ROOT/etc/systemd/system/pm3-legacy.service"
 echo 'Per-user installer lifecycle tests passed'

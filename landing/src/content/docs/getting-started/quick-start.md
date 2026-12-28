@@ -36,17 +36,19 @@ pm3 list
 ```
 
 ```text
-┌────┬────────┬───────────┬─────┬──────┬─────────┬────────┬──────┬────────┐
-│ ID │ NAME   │ STATUS    │ RST │  CPU │     MEM │ UPTIME │  PID │ USER   │
-├────┼────────┼───────────┼─────┼──────┼─────────┼────────┼──────┼────────┤
-│  1 │ api    │ ● running │   0 │ 1.2% │ 48.3 MB │ 2m 10s │ 4121 │ deploy │
-│  2 │ worker │ ● running │   0 │ 0.3% │ 21.9 MB │ 1m 42s │ 4188 │ deploy │
-├────┴────────┴───────────┴─────┴──────┴─────────┴────────┴──────┴────────┤
-│ 2 running   CPU 1.5%   MEM 70.2 MB                                      │
-└─────────────────────────────────────────────────────────────────────────┘
+┌────┬───────────┬─────────┬───────────┬─────┬──────┬─────────┬────────┬──────┬──────┐
+│ ID │ NAME      │ TYPE    │ STATUS    │ RST │  CPU │     MEM │ UPTIME │ PORT │  PID │
+├────┴───────────┴─────────┴───────────┴─────┴──────┴─────────┴────────┴──────┴──────┤
+│ no project                                                                         │
+├────┬───────────┬─────────┬───────────┬─────┬──────┬─────────┬────────┬──────┬──────┤
+│ 1  │ ├─ api    │ process │ ● running │   0 │ 1.2% │ 48.3 MB │ 2m 10s │      │ 4121 │
+│ 2  │ └─ worker │ process │ ● running │   0 │ 0.3% │ 21.9 MB │ 1m 42s │      │ 4188 │
+├────┴───────────┴─────────┴───────────┴─────┴──────┴─────────┴────────┴──────┴──────┤
+│ 2 running                                                    CPU 1.5%  MEM 70.2 MB │
+└────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-The table shows each process's ID, name, status, restarts, CPU, memory, uptime, PID and user. CPU and memory include every process your app started. `pm3 describe api` shows the details of one process.
+The table shows each process's ID, name, type, status, restarts, CPU, memory, uptime, port and PID. CPU and memory include every process your app started. Processes started by hand are listed under `no project`; the processes of a [project](/docs/process-management/projects/) are grouped under its name. `pm3 describe api` shows the details of one process.
 
 ## 3. Read its logs
 
@@ -74,18 +76,32 @@ pm3 save
 
 ## 6. Or describe the whole project in one file
 
-Instead of `pm3 start` and `pm3 save`, a project can keep its processes in an [`infra.pm3.kdl`](/docs/process-management/infra-file/) in its repository. `pm3 init` writes it for you: it finds what can be run in the directory, asks about restarts, a memory limit and a restart schedule, shows the file and the plan, and applies it.
+Instead of `pm3 start` and `pm3 save`, a project can keep everything it runs in one short [`infra.pm3.kdl`](/docs/process-management/projects/) in its repository: processes, [clusters](/docs/process-management/clusters/) and [jobs](/docs/process-management/jobs/) on a schedule. `pm3 init` writes it for you. It finds what can be run in the directory and asks five questions: the project's name, what to run, whether it is a web application and on which port, how many instances, and whether to add a job on a schedule. Then it shows the file and the plan, and starts it.
 
 ```sh
 cd /srv/api
 pm3 init
 ```
 
-After that, a deploy is `git pull && pm3 apply`.
+Without its comments, the file it writes is a few lines long:
+
+```kdl
+project "api"
+
+process "api" {
+    run "node server.js"
+    port 3000
+    health "tcp:{port}"
+    env-file ".env"
+}
+```
+
+After that, a deploy is `git pull && pm3 up`, and `pm3 down` stops the project. `pm3 up --dry-run` shows what would change first.
 
 ## What next
 
 - [Starting processes](/docs/process-management/start/) covers interpreters, arguments, working directories, restart rules, memory limits, restart schedules and log settings.
+- [Projects and pm3 up](/docs/process-management/projects/) covers the project file, the plan, `depends-on` and `pm3 down`.
 - [Environment variables](/docs/configuration/environment/) explains how each app gets its own `.env` file.
 - [Migrating from PM2](/docs/getting-started/migrating-from-pm2/) moves your PM2 apps over with `pm3 import`.
 - [Shell completions](/docs/reference/cli/#shell-completions) for bash, zsh and fish.

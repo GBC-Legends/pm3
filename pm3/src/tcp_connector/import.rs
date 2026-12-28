@@ -9,9 +9,9 @@ use crate::ui;
 use crate::utils::start_helpers::search_in_path;
 use crossterm::style::Color;
 use pm3_common::config::{
-    MAX_KILL_TIMEOUT_MS, MAX_MIN_UPTIME_MS, MAX_RESTART_DELAY_MS, MAX_RESTARTS_LIMIT,
-    ProcessConfig, parse_size, validate_env, validate_max_memory, validate_proc_name,
-    validate_stop_exit_codes,
+    Kind, MAX_INSTANCES, MAX_KILL_TIMEOUT_MS, MAX_MIN_UPTIME_MS, MAX_RESTART_DELAY_MS,
+    MAX_RESTARTS_LIMIT, ProcessConfig, parse_size, validate_env, validate_max_memory,
+    validate_proc_name, validate_stop_exit_codes,
 };
 use pm3_common::protocol::{Command, ErrorReport};
 use serde_json::Value;
@@ -218,13 +218,23 @@ pub fn plan_app(item: &Value) -> std::result::Result<Plan, ErrorReport> {
     }
     cfg.env = vars;
 
-    let mode = env["exec_mode"].as_str().unwrap_or("fork_mode");
-    let instances = env["instances"].as_u64().unwrap_or(1);
-    if mode.starts_with("cluster") || instances > 1 {
-        warnings.push(format!(
-            "PM2 ran it in cluster mode ({instances} instance{}); pm3 runs one process",
-            if instances == 1 { "" } else { "s" }
-        ));
+    cluster(env, &mut cfg, &mut warnings);
+    if let Some(ns) = env["namespace"]
+        .as_str()
+        .filter(|ns| *ns != "default" && !ns.is_empty())
+    {
+        match validate_proc_name(ns) {
+            Ok(()) => cfg.project = Some(ns.to_string()),
+            Err(_) => warnings.push(format!("namespace '{ns}' is not a project name; left out")),
+        }
+    }
+    if env["wait_ready"].as_bool() == Some(true) {
+        warnings.push(
+            "wait_ready: pm3 does not hear process.send('ready'); it waits min-uptime. \
+             To wait for readiness, add a health check: health \"http://127.0.0.1:{port}/health\" \
+             or health \"notify\" with READY=1 (sd_notify)"
+                .into(),
+        );
     }
     if env["watch"].as_bool() == Some(true) || env["watch"].is_array() {
         warnings.push("watch mode is not supported; restart it with pm3 restart".into());
@@ -295,6 +305,55 @@ pub fn plan_app(item: &Value) -> std::result::Result<Plan, ErrorReport> {
         config: cfg,
         warnings,
     })
+}
+
+/// PM2's `instances` (`4`, `"max"`, `0` or `-1` for one per core, `-2`
+/// for all cores but two) and `increment_var` → a cluster and its port.
+fn cluster(env: &Value, cfg: &mut ProcessConfig, warnings: &mut Vec<String>) {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as i64;
+    let wanted = match &env["instances"] {
+        Value::Number(n) => n.as_i64().unwrap_or(1),
+        Value::String(s) if s == "max" => 0,
+        Value::String(s) => s.trim().parse().unwrap_or(1),
+        _ => 1,
+    };
+    let instances = if wanted <= 0 {
+        (cores + wanted).max(1)
+    } else {
+        wanted
+    } as u32;
+    let mode = env["exec_mode"].as_str().unwrap_or("fork_mode");
+    if instances <= 1 {
+        if mode.starts_with("cluster") {
+            warnings.push("PM2 ran one instance in cluster mode; pm3 runs it as a process".into());
+        }
+        return;
+    }
+    cfg.kind = Kind::Cluster;
+    cfg.instances = instances.min(MAX_INSTANCES);
+    let var = env["increment_var"].as_str().unwrap_or("PORT");
+    let base = cfg.env.get(var).and_then(|v| v.trim().parse::<u16>().ok());
+    match base {
+        Some(port) => {
+            cfg.port = Some(port);
+            // The cluster gives each instance PORT itself: port + instance.
+            cfg.env.remove(var);
+            if var != "PORT" {
+                warnings.push(format!(
+                    "increment_var {var}: pm3 counts up PORT (and PM3_INSTANCE_PORT); read one of those"
+                ));
+            }
+            if mode.starts_with("cluster") && env["increment_var"].is_null() {
+                warnings.push(format!(
+                    "PM2 shared port {port} among its {instances} instances; in pm3 each listens on its own: {port} to {}. Put a proxy (ferron, nginx) in front",
+                    u32::from(port) + instances - 1
+                ));
+            }
+        }
+        None => warnings.push(format!(
+            "a cluster of {instances}; no {var} to count up, so give each instance its port: port 3000 in the file"
+        )),
+    }
 }
 
 /// Finds `pm2` (pm2.cmd on Windows).
@@ -618,7 +677,7 @@ fn write_infra(
             // PM2 lists every instance of a cluster as an app of its own.
             Some(first) if first.exec_name == cfg.exec_name && first.exec_args == cfg.exec_args => {
                 eprintln!(
-                    "{} {name}: PM2 runs several instances; the file has one process",
+                    "{} {name}: PM2 lists each instance; the file has the cluster once",
                     ui::paint_err(ui::warn_mark(), Color::Yellow)
                 );
             }
@@ -633,7 +692,7 @@ fn write_infra(
     export::write(processes, target)?;
     if !ui::json() && target.file.as_os_str() != "-" {
         println!(
-            "{} stop the apps in PM2, then: pm3 apply",
+            "{} stop the apps in PM2, then: pm3 up",
             ui::paint("next:", Color::Cyan)
         );
     }
@@ -791,7 +850,7 @@ mod tests {
                 "pm_exec_path": "/srv/api/server.js", "pm_cwd": "/srv/api",
                 "exec_interpreter": node, "node_args": ["--max-old-space-size=256"],
                 "args": ["--port", "3000"], "status": "online",
-                "exec_mode": "cluster_mode", "instances": 2,
+                "exec_mode": "cluster_mode", "instances": 2, "namespace": "shop",
                 "autorestart": false, "max_restarts": 99999, "min_uptime": "5s", "kill_timeout": 3000,
                 "env": { "PORT": "3000", "DEBUG": 1, "PM2_HOME": "/root/.pm2", "pm_id": "3",
                          "api server": "{}", "NODE_APP_INSTANCE": "0", "unique_id": "x" }
@@ -811,14 +870,21 @@ mod tests {
             ]
         );
         assert_eq!(c.exec_dir, PathBuf::from("/srv/api"));
+        assert_eq!(c.project.as_deref(), Some("shop"));
         assert!(!c.restart.autorestart);
         assert_eq!(c.restart.max_restarts as u64, MAX_RESTARTS_LIMIT as u64);
         assert_eq!(c.restart.min_uptime_ms, 5000);
         assert_eq!(c.kill_timeout_ms, 3000);
-        assert_eq!(c.env.keys().collect::<Vec<_>>(), ["DEBUG", "PORT"]);
+        assert_eq!(c.env.keys().collect::<Vec<_>>(), ["DEBUG"]);
+        assert_eq!(
+            (c.kind, c.instances, c.port),
+            (Kind::Cluster, 2, Some(3000))
+        );
         assert!(plan.online && plan.pm2_id == Some(3));
         assert!(
-            plan.warnings.iter().any(|w| w.contains("cluster mode")),
+            plan.warnings
+                .iter()
+                .any(|w| w.contains("each listens on its own: 3000 to 3001")),
             "{:?}",
             plan.warnings
         );

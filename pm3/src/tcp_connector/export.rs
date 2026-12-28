@@ -1,9 +1,10 @@
-//! `pm3 export`: writes `infra.pm3.kdl` from what pm3 runs now. The writer is
-//! shared with `pm3 import --to`, which does the same from PM2.
+//! `pm3 export`: writes `infra.pm3.kdl` from what pm3 runs now, leaving out
+//! settings that have their default (all of them with `--full`). The writer
+//! is shared with `pm3 import --to`, which does the same from PM2.
 //!
 //! Values of variables never go into the infra file. A process that has its
 //! own gets `env-file "./.env.NAME"`; that file is written only with
-//! `--with-env`. Without it `pm3 apply` refuses to run until it exists, so
+//! `--with-env`. Without it `pm3 up` refuses to run until it exists, so
 //! variables cannot get lost unnoticed.
 
 use crate::tcp_connector::apply::canonical;
@@ -24,6 +25,8 @@ pub struct Target {
     pub file: PathBuf,
     pub with_env: bool,
     pub force: bool,
+    /// Write every setting, defaults included.
+    pub full: bool,
 }
 
 pub struct ExportOptions {
@@ -49,7 +52,13 @@ fn inside(dir: &Path, path: &Path) -> Option<PathBuf> {
 
 fn relative(cfg: &mut ProcessConfig, dir: &Path) {
     let cwd = canonical(&cfg.exec_dir).unwrap_or_else(|_| cfg.exec_dir.clone());
-    for arg in &mut cfg.exec_args {
+    // Arguments of a project's entity are as its file wrote them.
+    let args: &mut [String] = if cfg.infra_file.is_some() {
+        &mut []
+    } else {
+        &mut cfg.exec_args
+    };
+    for arg in args {
         // Script paths: `pm3 start` made them absolute.
         let path = Path::new(arg.as_str());
         if path.is_absolute()
@@ -147,7 +156,14 @@ pub fn write(mut processes: Vec<ProcessConfig>, target: &Target) -> Result<()> {
             }
         };
     }
-    let text = infra::render(&processes);
+    // One project when they all have the same; otherwise the directory's name.
+    let project = processes
+        .first()
+        .and_then(|p| p.project.clone())
+        .filter(|name| processes.iter().all(|p| p.project.as_ref() == Some(name)))
+        .or_else(|| infra::default_project(&dir.join(infra::FILE_NAME)))
+        .unwrap_or_else(|| "app".into());
+    let text = infra::render_with(Some(&project), None, &processes, target.full);
     if stdout {
         print!("{text}");
         return Ok(());
@@ -228,7 +244,7 @@ pub fn write(mut processes: Vec<ProcessConfig>, target: &Target) -> Result<()> {
     }
     if !missing.is_empty() {
         println!(
-            "  pm3 apply needs these files; --with-env --force writes them with the current values"
+            "  pm3 up needs these files; --with-env --force writes them with the current values"
         );
     }
     Ok(())
@@ -242,7 +258,14 @@ pub fn run(opts: ExportOptions) -> Result<()> {
     }
     // An unknown name gets the daemon's explanation.
     let names: Vec<String> = if opts.only.is_empty() {
-        all.into_iter().map(|p| p.name).collect()
+        let mut names: Vec<String> = Vec::new();
+        for p in all {
+            // A cluster is listed once per instance.
+            if !names.contains(&p.name) {
+                names.push(p.name);
+            }
+        }
+        names
     } else {
         opts.only
     };
@@ -283,12 +306,12 @@ pub fn run(opts: ExportOptions) -> Result<()> {
         if file.is_some() && owners.iter().all(|o| o.as_ref() == file.as_ref()) {
             // Rewritten in place, e.g. in the newest format: nothing should change.
             println!(
-                "{} pm3 apply --dry-run   shows that the processes already match the file",
+                "{} pm3 up --dry-run   shows that the processes already match the file",
                 ui::paint("next:", Color::Cyan)
             );
         } else {
             println!(
-                "{} pm3 apply --adopt --dry-run   shows what changes when the file takes these processes over",
+                "{} pm3 up --adopt --dry-run   shows what changes when the file takes these processes over",
                 ui::paint("next:", Color::Cyan)
             );
         }

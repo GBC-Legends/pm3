@@ -1,9 +1,13 @@
-//! Wire protocol v3 between `pm3` and `pm3-daemon`.
+//! Wire protocol v4 between `pm3` and `pm3-daemon`.
 //!
 //! Each request is one line `ENC <token>\n`, where the token is a JSON
 //! [`Request`] encrypted with [`AAD_REQUEST`]. Replies are lines encrypted with
 //! [`AAD_REPLY`] (bodies: `OK ...`, `ERR <ErrorReport JSON>`, `LOG ...`).
 //! Separate AADs mean a captured reply can never be replayed as a request.
+//!
+//! v4 (pm3 0.7): jobs and clusters (`ProcessConfig` has new fields),
+//! targets like `@project`, `project/name` and `web:2`, and `up`, `down`,
+//! `scale`, `reload` and `job` commands.
 //!
 //! v3 (pm3 0.4): errors are [`ErrorReport`]s, `start`/`stop`/`restart`/
 //! `delete`/`flush` reply with a [`BatchReply`], and `logs` can stop after
@@ -21,13 +25,13 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const PROTOCOL_VERSION: u8 = 3;
-pub const AAD_REQUEST: &[u8] = b"pm3:v3:c2s";
-pub const AAD_REPLY: &[u8] = b"pm3:v3:s2c";
-/// Requests of older CLIs (0.2/0.3 and 0.1), recognised only to tell them to update.
-pub const OLDER_REQUEST_AADS: &[&[u8]] = &[b"pm3:v2:c2s", b"pm3:tcp:v1"];
+pub const PROTOCOL_VERSION: u8 = 4;
+pub const AAD_REQUEST: &[u8] = b"pm3:v4:c2s";
+pub const AAD_REPLY: &[u8] = b"pm3:v4:s2c";
+/// Requests of older CLIs (0.4-0.6, 0.2/0.3 and 0.1), recognised only to tell them to update.
+pub const OLDER_REQUEST_AADS: &[&[u8]] = &[b"pm3:v3:c2s", b"pm3:v2:c2s", b"pm3:tcp:v1"];
 /// Reply AAD matching each of [`OLDER_REQUEST_AADS`].
-pub const OLDER_REPLY_AADS: &[&[u8]] = &[b"pm3:v2:s2c", b"pm3:tcp:v1"];
+pub const OLDER_REPLY_AADS: &[&[u8]] = &[b"pm3:v3:s2c", b"pm3:v2:s2c", b"pm3:tcp:v1"];
 /// Requests older (or further in the future) than this are rejected.
 pub const MAX_CLOCK_SKEW_SECS: u64 = 30;
 /// Longest request line the daemon reads; a `start` config is far smaller.
@@ -91,8 +95,38 @@ pub enum Command {
     },
     Dump,
     Revive,
-    /// Make the processes of one infra file match it: `OK <ApplyReply>`.
+    /// Make the entities of one project file match it: `OK <ApplyReply>`.
     Apply(ApplyRequest),
+    /// Stop a project, dependents first: `OK <BatchReply>`.
+    Down {
+        project: String,
+        /// Also forget its entities and the project.
+        delete: bool,
+    },
+    /// Change the number of instances of a cluster: `OK <BatchReply>`.
+    Scale {
+        target: String,
+        /// `6`, `+2` or `-1`.
+        count: String,
+    },
+    /// Restart one instance at a time, each waiting for the one before to be
+    /// healthy (or up for min-uptime): `OK <BatchReply>`.
+    Reload {
+        targets: Vec<String>,
+    },
+    /// Jobs: run now, stop the run, or show the history.
+    Job {
+        action: JobAction,
+        target: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum JobAction {
+    Run,
+    Cancel,
+    History,
 }
 
 fn yes() -> bool {
@@ -194,10 +228,13 @@ pub struct BatchReply {
     pub results: Vec<TargetOutcome>,
 }
 
-/// `pm3 apply`: a whole infra file, already checked and with absolute paths.
+/// `pm3 up` and `pm3 apply`: a whole project file, already checked and
+/// with absolute paths.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApplyRequest {
-    /// Canonical path of the file: the owner of its processes.
+    /// The project: with the file, the owner of its entities.
+    pub project: String,
+    /// Canonical path of the file.
     pub infra_file: PathBuf,
     /// Every process in it; `env` holds the variables of its env file.
     pub processes: Vec<ProcessConfig>,
@@ -255,6 +292,9 @@ pub struct PlanEntry {
     pub name: String,
     /// `None` for a process that does not exist yet.
     pub id: Option<u64>,
+    /// process, job or cluster.
+    #[serde(default)]
+    pub kind: crate::config::Kind,
     pub change: PlanChange,
     /// Whether the application is started or restarted.
     pub restart: bool,
@@ -415,6 +455,7 @@ mod tests {
         cfg.env_file = Some(root.into());
         cfg.env.insert("K".into(), "v".into());
         let req = Request::new(Command::Apply(ApplyRequest {
+            project: "shop".into(),
             infra_file: root.into(),
             processes: vec![cfg],
             prune: true,
@@ -469,10 +510,10 @@ mod tests {
 
     #[test]
     fn other_versions_get_a_clear_error() {
-        let token = encrypt_reply_to_token(&KEY, br#"{"v":1}"#, AAD_REQUEST);
+        let token = encrypt_reply_to_token(&KEY, br#"{"v":3}"#, AAD_REQUEST);
         assert!(matches!(
             decode_request(&KEY, &format!("ENC {token}"), 0),
-            Err(RequestError::Version(1))
+            Err(RequestError::Version(3))
         ));
         let plain_v1 = "ping";
         assert!(decode_request(&KEY, plain_v1, 0).is_err());

@@ -183,13 +183,17 @@ impl LoggingService {
     }
 
     /// The directory of a process's logs: its `log-dir`, or
-    /// `~/.pm3/processes/NAME`.
+    /// `~/.pm3/processes/NAME`; instance k > 0 of a cluster uses
+    /// `instances/k` inside it.
     pub fn log_dir(cfg: &PmProcessConfig) -> PathBuf {
-        cfg.log_dir.clone().unwrap_or_else(|| {
-            pm3_safe_dir::pm3_home_dir_safe()
+        let k = cfg.instance.filter(|k| *k > 0);
+        match (&cfg.log_dir, k) {
+            (Some(dir), None) => dir.clone(),
+            (Some(dir), Some(k)) => dir.join("instances").join(k.to_string()),
+            (None, _) => pm3_safe_dir::pm3_home_dir_safe()
                 .join("processes")
-                .join(&cfg.proc_name)
-        })
+                .join(cfg.state_name()),
+        }
     }
 
     /// Where a process's current stdout and stderr logs are.

@@ -7,7 +7,7 @@
 //! with a base taken from the daemon's environment: PATH, HOME, locale and
 //! the like, the app defaults of `pm3.env`, `PYTHONUNBUFFERED=1`, then the
 //! `--env` values. After that it belongs to the user, except for processes
-//! of an infra file: `pm3 apply` writes theirs from the project's env file.
+//! of an infra file: `pm3 up` writes theirs from the project's env file.
 //!
 //! Format: `KEY=value` lines, optional `export `, `#` comments, values in
 //! double quotes (with `\n`, `\t`, `\"`, `\\`, `\$` escapes) or single quotes
@@ -99,7 +99,7 @@ pub fn stage(
 ) -> io::Result<Staged> {
     let mut text = String::from(
         "# Environment of this process, and all of it: nothing else is inherited.\n\
-         # Written by `pm3 apply`, which replaces this file: change the project's env file.\n",
+         # Written by `pm3 up`, which replaces this file: change the project's env file.\n",
     );
     if let Some(source) = source {
         text.push_str(&format!("# Variables from: {:?}\n", source));

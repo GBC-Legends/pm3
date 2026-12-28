@@ -75,12 +75,60 @@ while True: time.sleep(.05)
 WORKER = r'''
 import json, os, signal, sys, time
 with open(f'runs-{sys.argv[1]}', 'a') as f:
-    f.write(json.dumps({'pid': os.getpid(), 'args': sys.argv[2:], 'env': dict(os.environ)}) + '\n')
+    f.write(json.dumps({'pid': os.getpid(), 'args': sys.argv[2:], 'env': dict(os.environ), 't': time.time()}) + '\n')
 if 'crash' in sys.argv: sys.exit('worker crashed on purpose')
 if 'once' in sys.argv: sys.exit(0)
 if 'slow' in sys.argv: signal.signal(signal.SIGTERM, lambda *_: (time.sleep(.3), sys.exit(0)))
 while True: time.sleep(.05)
 '''
+
+# Answers /health with 200, or 503 while the file sick-PORT exists.
+SERVER = r'''
+import http.server, os, socket, sys, time
+port = int(os.environ['PORT'])
+with open(f'runs-srv-{port}', 'a') as f:
+    f.write(f'{time.time()}\n')
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(503 if os.path.exists(f'sick-{port}') else 200)
+        self.end_headers()
+        self.wfile.write(b'ok')
+    def log_message(self, *a): pass
+http.server.HTTPServer(('127.0.0.1', port), H).serve_forever()
+'''
+
+# Says READY=1 on NOTIFY_SOCKET after a second, then waits.
+NOTIFIER = r'''
+import os, socket, time
+time.sleep(1)
+addr = os.environ['NOTIFY_SOCKET']
+if addr.startswith('@'):
+    addr = '\0' + addr[1:]
+with open('ready-at', 'w') as f:
+    f.write(str(time.time()))
+socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM).sendto(b'READY=1', addr)
+while True: time.sleep(1)
+'''
+
+
+def free_ports(count):
+    """A base port with `count` free ports from it."""
+    import random
+    for _ in range(100):
+        base = random.randint(20000, 40000)
+        try:
+            held = []
+            for p in range(base, base + count):
+                s = socket.socket()
+                s.bind(('127.0.0.1', p))
+                held.append(s)
+            for s in held:
+                s.close()
+            return base
+        except OSError:
+            for s in held:
+                s.close()
+    raise RuntimeError('no free ports')
 
 
 class Lifecycle(unittest.TestCase):
@@ -102,13 +150,13 @@ class Lifecycle(unittest.TestCase):
     def start_daemon(self):
         self.daemon = subprocess.Popen([DAEMON], cwd=self.home, env=self.env,
                                        stdout=self.output, stderr=subprocess.STDOUT)
-        self.wait_for(lambda: (self.home/'.pm3/config.proc').exists())
+        self.wait_for(lambda: (self.home/'.pm3/daemon.kdl').exists())
         self.wait_for(lambda: self.run_cli('ping').returncode == 0)
 
     def stop_daemon(self):
         self.daemon.send_signal(signal.SIGTERM)
         self.assertEqual(self.daemon.wait(timeout=25), 0, self.daemon_log())
-        (self.home/'.pm3/config.proc').unlink(missing_ok=True)
+        (self.home/'.pm3/daemon.kdl').unlink(missing_ok=True)
 
     def cleanup(self):
         if self.daemon and self.daemon.poll() is None:
@@ -166,7 +214,7 @@ class Lifecycle(unittest.TestCase):
         return int(p.read_text()) if p.exists() else 0
 
     def proc(self, name='probe'):
-        return next(p for p in json.loads(self.cli('list', '--json')) if p['name'] == name)
+        return next(p for p in json.loads(self.cli('list', '--flat', '--json')) if p['name'] == name)
 
     def status(self):
         return self.proc()['status']
@@ -213,7 +261,8 @@ class Lifecycle(unittest.TestCase):
         lines = table.splitlines()
         self.assertTrue(lines[0].startswith('┌─') and lines[-1].startswith('└─'), table)
         self.assertEqual({len(l) for l in lines}, {len(lines[0])}, table)
-        self.assertRegex(table, r'│ ID │ NAME +│ STATUS +│ RST │')
+        self.assertRegex(table, r'│ ID │ NAME +│ TYPE +│ STATUS +│ RST │')
+        self.assertRegex(self.cli('list', '--flat'), r'│ ID │ NAME +│ STATUS +│ RST │')
         # Plain ASCII where the locale is not UTF-8 or the terminal is dumb.
         for env in ({'LANG': 'C', 'LC_ALL': ''}, {'TERM': 'dumb'}):
             plain = subprocess.run([CLI, 'list'], env={**self.env, **env}, cwd=self.home,
@@ -229,7 +278,7 @@ class Lifecycle(unittest.TestCase):
         saved = (self.home/'.pm3/configs/probe.kdl').read_text()
         self.assertIn('process "probe"', saved)
         self.assertIn('active #true', saved)
-        self.assertIn(f'args "-u" "{self.app}" "normal"', saved)
+        self.assertIn(f'run "{os.path.realpath(sys.executable)}" "-u" "{self.app}" "normal"', saved)
 
         self.stop_daemon()
         self.start_daemon()
@@ -254,8 +303,8 @@ class Lifecycle(unittest.TestCase):
 
 
     def port(self):
-        text = (self.home/'.pm3/config.proc').read_text()
-        return int(next(l for l in text.splitlines() if l.startswith('port='))[5:])
+        text = (self.home/'.pm3/daemon.kdl').read_text()
+        return int(next(l for l in text.splitlines() if l.startswith('port '))[5:])
 
     def closed_by_daemon(self, sock, timeout=5):
         sock.settimeout(timeout)
@@ -333,7 +382,7 @@ class Lifecycle(unittest.TestCase):
         self.start_daemon()
         self.wait_for(lambda: self.runs() == 2)
         self.assertEqual(self.describe()['id'], probe_id)
-        self.assertIn(f'process "probe" format=4 id={probe_id} {{', (self.home/'.pm3/configs/probe.kdl').read_text())
+        self.assertIn(f'process "probe" id={probe_id} {{', (self.home/'.pm3/configs/probe.kdl').read_text())
         self.cli('start', '/bin/sleep', '--name', 'later', '--', '1000')
         self.assertGreater(int(self.describe('later')['id']), int(probe_id))
         self.cli('delete', 'later')
@@ -375,22 +424,21 @@ class Lifecycle(unittest.TestCase):
         out = self.run_cli('restart', 'probe')
         self.assertIn('line 2', out.stdout+out.stderr+self.daemon_log())
 
-    def test_older_configs_migrate_to_kdl_and_env_files(self):
+    def test_definitions_of_0_1_and_0_2_are_refused_with_a_hint(self):
         self.stop_daemon()
         configs = self.home/'.pm3/configs'
+        configs.mkdir(parents=True, exist_ok=True)
         (configs/'probe.json').write_text(json.dumps({
             'proc_name': 'probe', 'id': 7, 'exec_dir': str(self.home), 'exec_name': sys.executable,
-            'exec_args': ['-u', str(self.app), 'normal'], 'env': {'GREETING': 'from json'},
-            'active': True}))
-        (self.home/'.pm3/metrics.db').write_text('old sqlite file')
+            'exec_args': ['-u', str(self.app), 'normal'], 'env': {'GREETING': 'from json'}, 'active': True}))
+        check = self.run_cli('check')
+        self.assertEqual(check.returncode, 1, check.stdout)
+        self.assertIn('pm3 0.6.1', check.stdout)
         self.start_daemon()
-        self.wait_for(lambda: (self.home/'env.json').exists())
-        self.assertEqual(json.loads((self.home/'env.json').read_text())['greeting'], 'from json')
-        self.assertFalse((configs/'probe.json').exists())
-        self.assertIn('process "probe" format=4 id=7 {', (configs/'probe.kdl').read_text())
-        self.assertNotIn('GREETING', (configs/'probe.kdl').read_text())
-        self.assertFalse((self.home/'.pm3/metrics.db').exists())
-        self.assertEqual(self.describe()['id'], '7')
+        time.sleep(1)
+        self.assertFalse((self.home/'env.json').exists())
+        self.assertIn('pm3 0.6.1', self.daemon_log())
+        self.assertTrue((configs/'probe.json').exists())
 
     def test_files_written_by_0_3_still_load_and_are_upgraded(self):
         self.stop_daemon()
@@ -401,12 +449,12 @@ class Lifecycle(unittest.TestCase):
             f'process "probe" id=9 {{\n    exec "{sys.executable}"\n'
             f'    args "-u" "{self.app}" "normal"\n    cwd "{self.home}"\n    active #true\n'
             '    restart autorestart=#true max-restarts=15 min-uptime-ms=1000\n    kill-timeout-ms 5000\n}\n')
-        self.assertIn('0.3 format', self.cli('check'))
+        self.assertIn('written by an older pm3', self.cli('check'))
         self.start_daemon()
         self.wait_for(lambda: (self.home/'pid').exists())
         upgraded = (configs/'probe.kdl').read_text()
-        self.assertIn('process "probe" format=4 id=9 {', upgraded)
-        self.assertIn('max-log-size-mb 10', upgraded)
+        self.assertIn('process "probe" id=9 {', upgraded)
+        self.assertIn('max-log-size "10M"', upgraded)
         self.assertEqual(self.describe()['id'], '9')
 
     def test_delete_ends_log_readers_and_drops_metrics(self):
@@ -527,21 +575,21 @@ class Lifecycle(unittest.TestCase):
         self.cli('save')
         configs = self.home/'.pm3/configs'
         good = (configs/'probe.kdl').read_text()
-        for key in ('exec', 'args', 'cwd', 'active', 'restart', 'kill-timeout-ms', 'max-log-size-mb'):
-            self.assertIn(f'\n    {key}', good)
+        for key in ('run', 'cwd', 'active', 'restart', 'kill-timeout', 'max-log-size'):
+            self.assertIn(f'\n    {key} ', good)
         self.assertIn('√ probe.kdl', self.cli('check'))
 
-        # A lost line is an error, not a default.
-        (configs/'probe.kdl').write_text(''.join(l for l in good.splitlines(True) if 'kill-timeout-ms' not in l))
+        # A misspelled setting is an error, with the line and the right name.
+        (configs/'probe.kdl').write_text(good.replace('kill-timeout ', 'kill-timout '))
         out = self.run_cli('revive')
         self.assertEqual(out.returncode, 1, out.stdout)
         self.assertIn('nothing was changed', out.stderr)
-        self.assertIn("missing 'kill-timeout-ms'", out.stderr)
+        self.assertIn("did you mean 'kill-timeout'", out.stderr)
         self.assertEqual(self.runs(), 1)  # still the first run
         self.assertEqual(self.status(), 'running')
         check = self.run_cli('check')
         self.assertEqual(check.returncode, 1)
-        self.assertIn("missing 'kill-timeout-ms'", check.stdout)
+        self.assertIn("did you mean 'kill-timeout'", check.stdout)
 
         # One process per file, named after it.
         (configs/'probe.kdl').unlink()
@@ -577,7 +625,7 @@ else:
 """)
         fake.chmod(0o755)
         plan = self.cli('import', '--pm2', str(fake), '--dry-run')
-        self.assertIn('exec "', plan)
+        self.assertIn('run "', plan)
         self.assertIn('GREETING', plan)
         self.assertFalse(calls.exists())
 
@@ -592,9 +640,9 @@ else:
         self.wait_for(lambda: (self.home/'pid').exists())
         self.assertEqual(json.loads((self.home/'env.json').read_text())['greeting'], 'from pm2')
         self.assertEqual(json.loads((self.home/'argv.json').read_text()), ['a b'])
-        names = [p['name'] for p in json.loads(self.cli('list', '--json'))]
+        names = [p['name'] for p in json.loads(self.cli('list', '--flat', '--json'))]
         self.assertEqual(names, ['web'])
-        self.assertIn('kill-timeout-ms 3000', (self.home/'.pm3/configs/web.kdl').read_text())
+        self.assertIn('kill-timeout "3s"', (self.home/'.pm3/configs/web.kdl').read_text())
         env = (self.home/'.pm3/processes/web/.env').read_text()
         self.assertNotIn('PM2_HOME', env)
 
@@ -611,7 +659,15 @@ else:
         self.addCleanup(self.run_cli, 'delete', 'all', '--yes')
         return project
 
-    def block(self, name, args='', format=4, **settings):
+    def block(self, name, args='', kind='process', **settings):
+        """An entity of a project file, in the current minimal form."""
+        lines = {'run': f'"{sys.executable}" "-u" "worker.py" "{name}" {args}'.rstrip(), 'env-file': '".env"'}
+        lines.update({k.replace('_', '-'): v for k, v in settings.items()})
+        return (f'{kind} "{name}" {{\n'
+                + ''.join(f'    {k} {v}\n' for k, v in lines.items() if v is not None) + '}\n')
+
+    def old_block(self, name, args='', format=4, **settings):
+        """A block as pm3 0.5 (format=3) and 0.6.1 (format=4) wrote them."""
         lines = {'exec': f'"{sys.executable}"', 'args': f'"-u" "worker.py" "{name}" {args}'.rstrip(), 'cwd': '"."',
                  'active': '#true', 'restart': 'autorestart=#true max-restarts=15 min-uptime-ms=1000 delay-ms=0',
                  'stop-exit-codes': '#null', 'kill-timeout-ms': '5000', 'max-memory': '#null', 'cron': '#null',
@@ -628,7 +684,7 @@ else:
         (project/'infra.pm3.kdl').write_text(''.join(blocks))
 
     def apply(self, project, *args):
-        return self.run_cli('apply', str(project/'infra.pm3.kdl'), *args)
+        return self.run_cli('up', str(project/'infra.pm3.kdl'), *args)
 
     def apply_json(self, project, *args):
         result = self.apply(project, '--json', *args)
@@ -653,7 +709,7 @@ else:
         """Everything apply may change: processes, saved files, .env files."""
         files = {str(p): p.read_text() for pattern in ('configs/*', 'processes/*/.env')
                  for p in (self.home/'.pm3').glob(pattern)}
-        return [(p['id'], p['name'], p['pid']) for p in json.loads(self.cli('list', '--json'))], files
+        return [(p['id'], p['name'], p['pid']) for p in json.loads(self.cli('list', '--flat', '--json'))], files
 
     def test_apply_creates_then_changes_nothing(self):
         project = self.project()
@@ -685,7 +741,7 @@ else:
             self.assertEqual(reply['results'], [])
         self.assertIn('nothing to do', self.apply(project).stdout)
         # From the project directory, without naming the file.
-        here = subprocess.run([CLI, 'apply'], env=self.env, cwd=project, text=True, capture_output=True, timeout=30)
+        here = subprocess.run([CLI, 'up'], env=self.env, cwd=project, text=True, capture_output=True, timeout=30)
         self.assertEqual(here.returncode, 0, here.stderr)
         self.assertEqual(self.state(), before)
         self.assertEqual(len(self.worker_runs(project, 'api')), 1)
@@ -704,7 +760,7 @@ else:
         self.assertIn('dry run: nothing was changed', out.stdout)
         self.assertEqual(self.state(), before)
         self.apply_json(project)
-        self.write_infra(project, self.block('api', kill_timeout_ms='1234'))
+        self.write_infra(project, self.block('api', kill_timeout='"1234ms"'))
         before = self.state()
         reply = self.apply_json(project, '--dry-run', '--prune', '--restart')
         self.assertEqual(self.changes(reply), {'api': 'update'})
@@ -719,16 +775,17 @@ else:
         self.wait_runs(project, 'api', 1)
         web = self.proc('web')
         api_id = self.proc('api')['id']
-        self.write_infra(project, self.block('api', '"--port" "3000"', kill_timeout_ms='7000'), self.block('web'))
+        self.write_infra(project, self.block('api', '"--port" "3000"', kill_timeout='"7s"'), self.block('web'))
         out = self.apply(project)
         self.assertEqual(out.returncode, 0, out.stdout+out.stderr)
         self.assertRegex(out.stdout, r'~ │ api \(\d+\) +│ changed, restarts')
-        self.assertRegex(out.stdout, r'args +"-u" "worker.py" "api" → "-u" "worker.py" "api" "--port" "3000"')
-        self.assertRegex(out.stdout, r'kill-timeout-ms +5000 → 7000')
+        self.assertRegex(out.stdout, r'│ +run +"')
+        self.assertRegex(out.stdout, r'"api"[\s│]*"--port" "3000"')
+        self.assertRegex(out.stdout, r'kill-timeout +"5s" → "7s"')
         self.assertRegex(out.stdout, r'= │ web \(\d+\) +│ unchanged')
         self.assertEqual(self.wait_runs(project, 'api', 2)['args'], ['--port', '3000'])
         self.assertEqual((self.proc('web')['pid'], self.proc('api')['id']), (web['pid'], api_id))
-        self.assertIn('kill-timeout-ms 7000', (self.home/'.pm3/configs/api.kdl').read_text())
+        self.assertIn('kill-timeout "7s"', (self.home/'.pm3/configs/api.kdl').read_text())
         # The file is the truth about running and stopped, too.
         self.cli('stop', 'web')
         out = self.apply(project).stdout
@@ -744,15 +801,15 @@ else:
         self.apply_json(project)
         before = self.state()
         self.write_infra(project,
-                         self.block('api', kill_timeout_ms=None),
+                         self.block('api', kill_timout='"1s"'),
                          self.block('new', cwd='"nowhere"', env_file='".env.missing"'),
                          self.block('fine'))
         for args in ([], ['--dry-run'], ['--prune']):
             out = self.apply(project, *args)
             self.assertEqual(out.returncode, 1)
             self.assertIn("(3 problems); nothing was changed", out.stderr)
-            self.assertIn('line 1 ', out.stderr)
-            self.assertIn("missing 'kill-timeout-ms'", out.stderr)
+            self.assertIn('line 4 ', out.stderr)
+            self.assertIn("did you mean 'kill-timeout'", out.stderr)
             self.assertIn("new: 'cwd' is not a directory", out.stderr)
             self.assertIn('.env.missing does not exist', out.stderr)
         self.assertEqual(len(json.loads(self.apply(project, '--json').stdout)['error']['details']), 3)
@@ -762,7 +819,7 @@ else:
         (project/'infra.pm3.kdl').write_text(whole[:len(whole)//2])
         self.assertEqual(self.apply(project).returncode, 1)
         self.assertEqual(self.state(), before)
-        self.assertEqual(self.run_cli('apply', 'nothing-here.kdl').returncode, 1)
+        self.assertEqual(self.run_cli('up', 'nothing-here.kdl').returncode, 1)
 
     def test_apply_prunes_only_its_own_processes(self):
         shop, blog = self.project('shop'), self.project('blog')
@@ -781,7 +838,7 @@ else:
         old = self.worker_runs(shop, 'old')[-1]['pid']
         reply = self.apply_json(shop, '--prune')
         self.assertEqual(self.changes(reply), {'api': 'unchanged', 'old': 'remove'})
-        names = [p['name'] for p in json.loads(self.cli('list', '--json'))]
+        names = [p['name'] for p in json.loads(self.cli('list', '--flat', '--json'))]
         self.assertEqual(sorted(names), ['api', 'blog', 'probe'])
         self.assertEqual([self.proc(n)['pid'] for n in ('probe', 'blog', 'api')], others)
         self.assertFalse(Path(f'/proc/{old}').exists())
@@ -797,10 +854,10 @@ else:
         before = self.state()
         out = self.apply(shop)
         self.assertEqual(out.returncode, 1)
-        self.assertIn('2 process names are already taken; nothing was changed', out.stderr)
+        self.assertIn('2 names are already taken; nothing was changed', out.stderr)
         self.assertIn('it was started by hand', out.stderr)
-        self.assertIn(f'it belongs to {blog}/infra.pm3.kdl', out.stderr)
-        self.assertIn('pm3 apply --adopt', out.stderr)
+        self.assertIn(f'it belongs to project blog ({blog}/infra.pm3.kdl)', out.stderr)
+        self.assertIn('pm3 up --adopt', out.stderr)
         self.assertEqual(self.state(), before)
         reply = self.apply_json(shop, '--adopt')
         self.assertEqual(self.changes(reply), {'probe': 'update', 'web': 'update', 'api': 'create'})
@@ -846,7 +903,7 @@ else:
         self.stop_daemon()
         self.start_daemon()
         self.wait_runs(project, 'api', 2)
-        self.assertEqual({p['name']: p['id'] for p in json.loads(self.cli('list', '--json'))}, ids)
+        self.assertEqual({p['name']: p['id'] for p in json.loads(self.cli('list', '--flat', '--json'))}, ids)
         self.assertEqual(self.proc('jobs')['status'], 'stopped')
         self.assertEqual(set(self.changes(self.apply_json(project)).values()), {'unchanged'})
         self.assertEqual(len(self.worker_runs(project, 'api')), 2)
@@ -859,28 +916,27 @@ else:
 
     def test_apply_reports_crashes_and_starts_them_again(self):
         project = self.project()
-        never = 'autorestart=#false max-restarts=0 min-uptime-ms=0 delay-ms=0'
-        self.write_infra(project, self.block('bad', '"crash"', restart='autorestart=#true max-restarts=0 min-uptime-ms=1000 delay-ms=0'),
-                         self.block('job', '"once"', restart=never), self.block('api'))
+        self.write_infra(project, self.block('bad', '"crash"', max_restarts='0'),
+                         self.block('once', '"once"', restart='"never"', min_uptime='"0s"'), self.block('api'))
         out = self.apply(project)
         self.assertEqual(out.returncode, 1, out.stdout)
         self.assertIn('× bad', out.stdout)
         self.assertIn('worker crashed on purpose', out.stdout)
-        self.assertIn('√ job', out.stdout)  # ran to its end, as it should
+        self.assertIn('√ once', out.stdout)  # ran to its end, as it should
         self.assertIn('√ api', out.stdout)
         # Not running is not "nothing to do"; a finished job is.
         reply = self.apply_json(project)
         self.assertFalse(reply['ok'])
         self.assertEqual([r['name'] for r in reply['results']], ['bad'])
         self.assertEqual(len(self.worker_runs(project, 'bad')), 2)
-        self.assertEqual(len(self.worker_runs(project, 'job')), 1)
+        self.assertEqual(len(self.worker_runs(project, 'once')), 1)
 
     def test_apply_changes_nothing_when_a_file_cannot_be_written(self):
         project = self.project()
         self.write_infra(project, self.block('api'), self.block('web'))
         self.apply_json(project)
         before = self.state()
-        self.write_infra(project, self.block('api', kill_timeout_ms='1'), self.block('web', kill_timeout_ms='1'),
+        self.write_infra(project, self.block('api', kill_timeout='"1ms"'), self.block('web', kill_timeout='"1ms"'),
                          self.block('new'))
         # The second definition cannot be written: its temporary name is a directory.
         blocker = self.home/'.pm3/configs/.web.kdl.tmp'
@@ -897,7 +953,7 @@ else:
         project = self.project()
         self.write_infra(project, self.block('api', '"slow"'))
         self.apply_json(project)
-        both = [subprocess.Popen([CLI, 'apply', str(project/'infra.pm3.kdl'), '--restart', '--no-wait'], env=self.env,
+        both = [subprocess.Popen([CLI, 'up', str(project/'infra.pm3.kdl'), '--restart', '--no-wait'], env=self.env,
                                  cwd=self.home, stdout=subprocess.DEVNULL) for _ in range(4)]
         self.assertEqual([p.wait(timeout=30) for p in both], [0]*4)
         pid = self.proc('api')['pid']
@@ -906,27 +962,29 @@ else:
         alive = [r['pid'] for r in self.worker_runs(project, 'api') if Path(f"/proc/{r['pid']}").exists()]
         self.assertEqual(alive, [pid])
 
-    def test_files_of_0_4_and_0_5_work_and_are_kept_until_saved(self):
+    def test_saved_files_of_0_4_to_0_6_load_and_are_rewritten(self):
         self.start_app()
         self.cli('save')
         saved = self.home/'.pm3/configs/probe.kdl'
         now = saved.read_text()
-        self.assertIn('format=4', now)
-        self.assertIn('infra-file #null', now)
-        new_lines = ('stop-exit-codes', 'max-memory', 'cron', 'log-timestamps', 'log-dir')
-        for format, gone in [(3, new_lines), (2, new_lines + ('env-file', 'infra-file'))]:
-            with self.subTest(format=format):
+        self.assertNotIn('format=', now)
+        id_ = self.proc()['id']
+        old4 = (f'process "probe" format=4 id={id_} {{\n    exec "{os.path.realpath(sys.executable)}"\n'
+                f'    args "-u" "{self.app}" "normal"\n    cwd "{self.home}"\n    active #true\n'
+                '    restart autorestart=#true max-restarts=15 min-uptime-ms=1000 delay-ms=0\n'
+                '    stop-exit-codes #null\n    kill-timeout-ms 5000\n    max-memory #null\n    cron #null\n'
+                '    max-log-size-mb 10\n    log-timestamps #false\n    log-dir #null\n    env-file #null\n'
+                '    infra-file #null\n}\n')
+        old3 = old4.replace('format=4', 'format=3').replace(' delay-ms=0', '')
+        old3 = ''.join(l for l in old3.splitlines(True) if not l.strip().startswith(
+            ('stop-exit-codes', 'max-memory', 'cron', 'log-timestamps', 'log-dir')))
+        for old in (old4, old3):
+            with self.subTest(old=old[:30]):
                 self.stop_daemon()
-                old = ''.join(l for l in now.replace('format=4', f'format={format}')
-                              .replace(' delay-ms=0', '').splitlines(True)
-                              if not l.strip().startswith(gone))
                 saved.write_text(old)
                 self.assertIn('√ probe.kdl', self.cli('check'))
                 self.start_daemon()
-                self.assertEqual(self.proc()['status'], 'running')
-                # The installer may roll back, and older releases cannot read format 4.
-                self.assertEqual(saved.read_text(), old)
-                self.cli('save')
+                self.wait_for(lambda: self.proc()['status'] == 'running')
                 self.assertEqual(saved.read_text(), now)
 
     def test_export_and_adopt_keep_the_processes_as_they_are(self):
@@ -940,10 +998,11 @@ else:
         self.assertIn('.env.api does not exist yet; it needs: TOKEN', out)
         text = file.read_text()
         self.assertNotIn('secret', text+out)
-        self.assertIn('cwd "."', text)
-        self.assertIn('args "-u" "./worker.py" "api"', text)
+        self.assertNotIn('cwd', text)  # the project's directory: the default
+        self.assertRegex(text, r'run "python3[.\d]* -u \./worker\.py api"')
         self.assertIn('env-file "./.env.api"', text)
-        self.assertIn('env-file #null', text)  # 'other' has only what every process gets
+        self.assertEqual(text.count('env-file'), 1)  # 'other' has only what every process gets
+        self.assertIn('project "shop"', text)
         # The variables cannot get lost: apply insists on the file.
         self.assertIn('.env.api does not exist', self.apply(project, '--adopt').stderr)
         again = self.run_cli('export', str(file), '--with-env')
@@ -974,9 +1033,9 @@ else:
         file = project/'infra.pm3.kdl'
         out = self.cli('import', '--from', str(dump), '--to', str(file), '--with-env')
         self.assertNotIn('secret', out+file.read_text())
-        self.assertIn('args "./worker.py" "api"', file.read_text())
+        self.assertIn('./worker.py api"', file.read_text())
         self.assertEqual((project/'.env.api').read_text().splitlines()[1:], ['TOKEN=pm2-secret'])
-        self.assertEqual(json.loads(self.cli('list', '--json')), [])
+        self.assertEqual(json.loads(self.cli('list', '--flat', '--json')), [])
         self.assertFalse((project/'runs-api').exists())
         self.apply_json(project)
         self.assertEqual(self.wait_runs(project, 'api', 1)['env']['TOKEN'], 'pm2-secret')
@@ -1124,33 +1183,30 @@ else:
         self.assertIn('second line', rough.stdout)
         self.assertIn('approximate', rough.stderr)
 
-    def test_infra_files_of_0_5_apply_and_export_upgrades_them(self):
+    def test_project_files_of_0_5_and_0_6_are_brought_up_and_rewritten(self):
         project = self.project()
-        self.write_infra(project, self.block('api', format=3))
+        file = project/'infra.pm3.kdl'
+        old = self.old_block('api', format=3) + self.old_block('web', format=4)
+        file.write_text(old)
+        dry = self.apply(project, '--dry-run')
+        self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
+        self.assertIn('written for pm3 0.5 to 0.6.1', dry.stdout)
+        self.assertEqual(file.read_text(), old)
         out = self.apply(project)
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        self.assertIn('format=3', out.stdout + out.stderr)
-        self.assertIn('pm3 export', out.stdout + out.stderr)
+        self.assertIn('rewrote', out.stdout)
         self.wait_runs(project, 'api', 1)
-        self.cli('export', str(project/'infra.pm3.kdl'), '--only', 'api', '--force')
-        text = (project/'infra.pm3.kdl').read_text()
-        self.assertIn('process "api" format=4', text)
-        for line in ('stop-exit-codes #null', 'max-memory #null', 'cron #null', 'log-timestamps #false',
-                     'log-dir #null', 'delay-ms=0'):
-            self.assertIn(line, text)
-        self.assertEqual(self.changes(self.apply_json(project, '--dry-run')), {'api': 'unchanged'})
-        # Format 4 insists on every new line.
-        self.write_infra(project, self.block('api', cron=None))
-        out = self.apply(project)
-        self.assertEqual(out.returncode, 1)
-        self.assertIn('cron', out.stderr)
-        self.assertIn('line', out.stderr)
+        text = file.read_text()
+        self.assertNotIn('format=', text)
+        self.assertIn('process "web" {', text)
+        self.assertEqual((project/'infra.pm3.kdl.old').read_text(), old)
+        self.assertEqual(self.changes(self.apply_json(project, '--dry-run')), {'api': 'unchanged', 'web': 'unchanged'})
 
     def test_apply_sets_the_new_settings(self):
         project = self.project()
         self.write_infra(project, self.block('api', stop_exit_codes='0 2', max_memory='"500M"',
                                              cron='"0 3 * * *"', log_timestamps='#true', log_dir='"logs"',
-                                             restart='autorestart=#true max-restarts=15 min-uptime-ms=1000 delay-ms=2000'))
+                                             restart_delay='"2s"'))
         (project/'logs').mkdir()
         self.apply_json(project)
         self.wait_runs(project, 'api', 1)
@@ -1163,6 +1219,251 @@ else:
         exported = self.cli('export', '-')
         self.assertIn('log-dir "./shop/logs"', exported)
         self.assertIn('max-memory "500M"', exported)
+
+
+    # --- 0.7: projects, clusters ------------------------------------------
+
+    def test_cluster_instances_get_their_ports_and_addresses(self):
+        project = self.project()
+        self.write_infra(project, 'project "shop"\n', self.block('web', kind='cluster', instances='3', port='4100'))
+        self.apply_json(project)
+        self.wait_for(lambda: len(self.worker_runs(project, 'web')) >= 3)
+        runs = self.worker_runs(project, 'web')
+        seen = sorted((r['env']['PM3_INSTANCE'], r['env']['PORT'], r['env']['PM3_INSTANCE_PORT']) for r in runs)
+        self.assertEqual(seen, [('0', '4100', '4100'), ('1', '4101', '4101'), ('2', '4102', '4102')])
+        self.assertTrue(all(r['env']['PM3_INSTANCES'] == '3' for r in runs))
+        copies = [p for p in json.loads(self.cli('list', '--flat', '--json')) if p['name'] == 'web']
+        self.assertEqual([c['instance'] for c in copies], [0, 1, 2])
+        id_ = copies[0]['id']
+        self.assertEqual({c['id'] for c in copies}, {id_})
+        tree = self.cli('ls')
+        self.assertIn('3/3 running', tree)
+        self.assertIn(f'{id_}:2', tree)
+        self.assertIn('4100-4102', tree)
+        # One instance by name:k or id:k; the whole cluster by its name.
+        self.cli('stop', 'web:1')
+        states = {c['instance']: c['status'] for c in json.loads(self.cli('list', '--flat', '--json')) if c['name'] == 'web'}
+        self.assertEqual(states, {0: 'running', 1: 'stopped', 2: 'running'})
+        self.cli('start', f'{id_}:1')
+        out = self.run_cli('delete', 'web:1')
+        self.assertEqual(out.returncode, 1)
+        self.assertIn('pm3 scale web -1', out.stdout + out.stderr)
+        out = self.run_cli('stop', 'web:7')
+        self.assertIn('web has no instance 7', out.stdout + out.stderr)
+        # Scaling: the new instance gets the next port; the file still says 3.
+        self.cli('scale', 'web', '+1')
+        self.wait_for(lambda: any(r['env']['PM3_INSTANCE'] == '3' for r in self.worker_runs(project, 'web')))
+        self.assertEqual(next(r for r in self.worker_runs(project, 'web') if r['env']['PM3_INSTANCE'] == '3')['env']['PORT'], '4103')
+        self.assertIn('4/3*', self.cli('ls'))
+        reply = self.apply_json(project, '--dry-run')
+        self.assertEqual(reply['plan'][0]['settings'][0]['setting'], 'instances')
+        before = {c['instance']: c['pid'] for c in json.loads(self.cli('list', '--flat', '--json')) if c['name'] == 'web'}
+        self.apply_json(project)
+        after = {c['instance']: c['pid'] for c in json.loads(self.cli('list', '--flat', '--json')) if c['name'] == 'web'}
+        self.assertEqual(after, {k: before[k] for k in (0, 1, 2)})  # going back to 3 restarts none
+        # A rolling reload: one at a time, every pid new.
+        self.cli('reload', 'web')
+        again = {c['instance']: c['pid'] for c in json.loads(self.cli('list', '--flat', '--json')) if c['name'] == 'web'}
+        self.assertTrue(all(again[k] != after[k] for k in after), (after, again))
+
+    def test_projects_start_in_dependency_order_and_come_down(self):
+        project = self.project()
+        self.write_infra(project, 'project "shop"\n',
+                         self.block('api', depends_on='"db"'),
+                         self.block('db', min_uptime='"1s"'))
+        self.apply_json(project)
+        api = self.wait_runs(project, 'api', 1)
+        db = self.worker_runs(project, 'db')[0]
+        self.assertGreaterEqual(api['t'] - db['t'], 0.9)  # db was up for its min-uptime first
+        self.assertIn('shop', self.cli('ls', '--projects'))
+        self.assertEqual({p['name'] for p in json.loads(self.cli('ls', '@shop', '--json'))['projects'][0]['entities']}, {'api', 'db'})
+        self.assertIn('db', self.cli('ls', 'shop/db'))
+        # From the project's directory, without naming it.
+        down = subprocess.run([CLI, 'down'], env=self.env, cwd=project, text=True, capture_output=True, timeout=30)
+        self.assertEqual(down.returncode, 0, down.stdout + down.stderr)
+        self.assertEqual({self.proc('api')['status'], self.proc('db')['status']}, {'stopped'})
+        # Down stays down after a restart of the daemon.
+        self.stop_daemon()
+        self.start_daemon()
+        time.sleep(1)
+        self.assertEqual({self.proc('api')['status'], self.proc('db')['status']}, {'stopped'})
+        self.apply_json(project)
+        self.wait_runs(project, 'api', 2)
+        self.assertTrue((self.home/'.pm3/projects/shop.kdl').exists())
+        self.cli('down', 'shop', '--delete')
+        self.assertEqual(json.loads(self.cli('list', '--flat', '--json')), [])
+        self.assertFalse((self.home/'.pm3/projects/shop.kdl').exists())
+        out = self.run_cli('down', 'nope')
+        self.assertIn("no project named 'nope'", out.stdout + out.stderr)
+
+    def test_a_port_in_use_is_named_before_the_start(self):
+        held = socket.socket()
+        held.bind(('127.0.0.1', 0))
+        held.listen()
+        port = held.getsockname()[1]
+        self.addCleanup(held.close)
+        out = self.run_cli('start', '--port', str(port), sys.executable, '--name', 'web', '--', '-u', str(self.app))
+        self.assertEqual(out.returncode, 1, out.stdout)
+        self.assertIn(f'port {port} is already in use', out.stdout + out.stderr)
+        self.assertIn('python', out.stdout + out.stderr)  # its owner, from /proc
+
+    def test_check_effective_and_minimal_export(self):
+        project = self.project()
+        self.write_infra(project, self.block('api'))
+        eff = subprocess.run([CLI, 'check', '--effective'], env=self.env, cwd=project, text=True, capture_output=True, timeout=30)
+        self.assertEqual(eff.returncode, 0, eff.stderr)
+        for line in ('kill-timeout "5s"', 'max-restarts 15', 'restart "always"'):
+            self.assertIn(line, eff.stdout)
+        self.assertNotIn('dev-secret', eff.stdout)
+        self.apply_json(project)
+        full = self.cli('export', '-', '--full')
+        self.assertIn('kill-timeout "5s"', full)
+        self.assertNotIn('kill-timeout', self.cli('export', '-'))
+
+    # --- 0.7: jobs and the scheduler ---------------------------------------
+
+    def job(self, project, name, command, **settings):
+        lines = {'run': json.dumps(command)}
+        lines.update({k.replace('_', '-'): v for k, v in settings.items()})
+        return (f'job "{name}" {{\n'
+                + ''.join(f'    {k} {v}\n' for k, v in lines.items()) + '}\n')
+
+    def history(self, name):
+        return json.loads(self.cli('job', 'history', name, '--json'))['runs']
+
+    def test_jobs_run_on_their_schedule_and_keep_a_history(self):
+        project = self.project()
+        self.write_infra(project, 'project "shop"\n',
+                         self.job(project, 'tick', 'sh -c "echo tick $PM3_JOB_RUN"', schedule='"* * * * * *"'))
+        self.apply_json(project)
+        self.wait_for(lambda: len([r for r in self.history('tick') if r['result'] == 'succeeded']) >= 3, timeout=10)
+        runs = self.history('tick')
+        self.assertTrue(all(r['trigger'] == 'schedule' and r['code'] == 0 for r in runs[:3]), runs)
+        # The end is noticed when the command exits, not at the next tick.
+        self.assertTrue(all(r['end'] - r['start'] < 300 for r in runs[:3]), runs)
+        # Each run on its second: the delay from the planned time is small.
+        delays = [r['start'] - r['due'] for r in runs if r.get('due')]
+        self.assertTrue(all(0 <= d < 200 for d in delays), delays)
+        out = self.cli('logs', 'tick', '--run', 'last', '--raw')
+        n = [r for r in runs if r['result'] == 'succeeded'][-1]['run']
+        self.assertIn(f'[pm3] ── run #{n} ·', self.cli('logs', 'tick', '--run', str(n), '--raw'))
+        self.assertIn('tick', out)
+        log = self.log_text('tick')
+        self.assertIn('\n' * 6 + '[pm3] ── run #', log)  # five blank lines
+        self.assertRegex(log, r'\[pm3\] ── run #\d+ succeeded · \d+ms · exit 0 ──')
+        tree = self.cli('ls')
+        self.assertIn('job', tree)
+        self.assertRegex(tree, r'ok \d\d:\d\d')
+        self.assertIn('next', tree)
+        # Stopped: the schedule stops too.
+        self.cli('stop', 'tick')
+        time.sleep(.3)
+        count = len(self.history('tick'))
+        time.sleep(2.2)
+        self.assertEqual(len(self.history('tick')), count)
+        self.assertIn('not scheduled', self.cli('job', 'history', 'tick'))
+        # By hand, even while stopped.
+        reply = json.loads(self.cli('job', 'run', 'tick', '--json'))
+        self.wait_for(lambda: self.history('tick')[-1]['result'] == 'succeeded')
+        self.assertEqual(self.history('tick')[-1]['run'], reply['run'])
+        self.assertEqual(self.history('tick')[-1]['trigger'], 'pm3 job run')
+        self.assertTrue((self.home/'.pm3/jobs/tick/runs.kdl').exists())
+
+    def test_job_retries_timeouts_concurrency_and_cancel(self):
+        project = self.project()
+        self.write_infra(project, 'project "shop"\n',
+                         self.job(project, 'flaky', 'sh -c "exit 3"', schedule='"@daily"', retries='2', retry_delay='"100ms"'),
+                         self.job(project, 'slow', 'sleep 30', schedule='"@daily"', timeout='"500ms"'),
+                         self.job(project, 'long', 'sleep 30', schedule='"@daily"'))
+        self.apply_json(project)
+        self.cli('job', 'run', 'flaky')
+        self.wait_for(lambda: [r['result'] for r in self.history('flaky')] == ['failed'] * 3, timeout=10)
+        runs = self.history('flaky')
+        self.assertEqual([r['trigger'] for r in runs], ['pm3 job run', 'retry 1', 'retry 2'])
+        self.assertEqual({(r['result'], r['code']) for r in runs}, {('failed', 3)})
+        time.sleep(.5)
+        self.assertEqual(len(self.history('flaky')), 3)
+        self.assertIn('failed', self.cli('ls'))
+
+        self.cli('job', 'run', 'slow')
+        self.wait_for(lambda: self.history('slow')[-1]['result'] == 'timeout', timeout=10)
+
+        self.cli('job', 'run', 'long')
+        self.wait_for(lambda: self.proc('long')['status'] == 'running')
+        again = self.run_cli('job', 'run', 'long')
+        self.assertEqual(again.returncode, 1)
+        self.assertIn('concurrency forbid', again.stdout + again.stderr)
+        self.assertEqual(self.history('long')[-1]['result'], 'skipped')
+        self.cli('job', 'cancel', 'long')
+        self.wait_for(lambda: self.history('long')[-2]['result'] == 'cancelled'
+                      if len(self.history('long')) > 1 else False)
+        self.assertEqual(self.run_cli('job', 'cancel', 'long').returncode, 1)
+        self.assertEqual(self.run_cli('job', 'run', 'api').returncode, 1)
+
+    def test_scheduler_is_accurate(self):
+        """100 runs of a job every second: the delay from the planned time to
+        the start (median ≤ 5 ms, p99 ≤ 20 ms), and to the first line the
+        command itself writes (reported, not checked: it includes fork/exec)."""
+        project = self.project()
+        self.write_infra(project, 'project "shop"\n',
+                         self.job(project, 'tick', 'sh -c "echo $PM3_JOB_RUN $(date +%s%N) >> stamps"',
+                                  schedule='"* * * * * *"', keep_runs='200'))
+        self.apply_json(project)
+        self.wait_for(lambda: len([r for r in self.history('tick') if r['result'] == 'succeeded']) >= 101,
+                      timeout=130)
+        self.cli('stop', 'tick')
+        runs = [r for r in self.history('tick') if r['trigger'] == 'schedule' and r.get('due')][1:101]
+        delays = sorted(r['start'] - r['due'] for r in runs)
+        seen = {}
+        for line in (project/'stamps').read_text().split('\n'):
+            if line.strip():
+                n, ns = line.split()
+                seen[int(n)] = int(ns) / 1e6
+        child = sorted(seen[r['run']] - r['due'] for r in runs if r['run'] in seen)
+        pick = lambda xs, q: xs[min(len(xs) - 1, int(q * len(xs)))]
+        print(f'\nscheduler: {len(delays)} runs, start - due: median {pick(delays, .5)} ms, '
+              f'p99 {pick(delays, .99)} ms, max {delays[-1]} ms; '
+              f'first line of the command: median {pick(child, .5):.1f} ms, p99 {pick(child, .99):.1f} ms',
+              file=sys.stderr)
+        self.assertEqual(len(delays), 100)
+        self.assertTrue(all(d >= 0 for d in delays), delays)
+        self.assertLessEqual(pick(delays, .5), 5, delays)
+        self.assertLessEqual(pick(delays, .99), 20, delays)
+
+    # --- 0.7: health checks -------------------------------------------------
+
+    def test_health_checks_show_and_restart_the_unhealthy_instance(self):
+        project = self.project()
+        (project/'srv.py').write_text(SERVER)
+        base = free_ports(2)
+        self.write_infra(project, 'project "shop"\n',
+                         f'cluster "web" {{\n    run "{sys.executable} -u srv.py"\n    instances 2\n    port {base}\n'
+                         '    health "http://127.0.0.1:{port}/health" {\n        interval "300ms"\n        retries 2\n'
+                         '        start-interval "100ms"\n    }\n}\n')
+        self.apply_json(project)
+        copies = lambda: [p for p in json.loads(self.cli('list', '--flat', '--json')) if p['name'] == 'web']
+        self.wait_for(lambda: [c['health'] for c in copies()] == ['healthy', 'healthy'], timeout=15)
+        self.assertIn('2/2 healthy', self.cli('ls'))
+        (project/f'sick-{base + 1}').write_text('')
+        self.wait_for(lambda: copies()[1]['restarts'] >= 1, timeout=15)
+        (project/f'sick-{base + 1}').unlink()
+        info = json.loads(self.cli('describe', 'web:1', '--json'))
+        self.assertIn('unhealthy: GET /health → 503 ×2', json.dumps(info, ensure_ascii=False))
+        self.wait_for(lambda: [c['health'] for c in copies()] == ['healthy', 'healthy'], timeout=15)
+        self.assertEqual(copies()[0]['restarts'], 0)
+
+    def test_notify_readiness_orders_dependents(self):
+        project = self.project()
+        (project/'notifier.py').write_text(NOTIFIER)
+        self.write_infra(project, 'project "shop"\n',
+                         self.block('api', depends_on='"db"'),
+                         f'process "db" {{\n    run "{sys.executable} -u notifier.py"\n    health "notify" {{\n'
+                         '        start-interval "100ms"\n    }\n}\n')
+        self.apply_json(project)
+        api = self.wait_runs(project, 'api', 1)
+        ready = float((project/'ready-at').read_text())
+        self.assertGreaterEqual(api['t'], ready)
+        self.assertEqual(self.proc('db')['health'], 'healthy')
 
 
 if __name__ == '__main__':
