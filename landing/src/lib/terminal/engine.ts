@@ -114,11 +114,13 @@ type GridCell = { text: string; tone?: Tone };
 type GridColumn = { head: string; right?: boolean };
 /** A line across all columns: `left` at the start, `right` at the end (a project in pm3 ls). */
 type Section = { left: Seg[]; right: Seg[] };
-type GridRow = GridCell[] | Section;
+/** A line between two groups of rows, the columns going on through it. */
+const RULE = 'rule' as const;
+type GridRow = GridCell[] | Section | typeof RULE;
 /** Text under the rows: lines, and parts kept to the right of the first one. */
 type Foot = { lines: Seg[][]; right?: Seg[] };
 
-const isSection = (r: GridRow): r is Section => !Array.isArray(r);
+const isSection = (r: GridRow): r is Section => typeof r === 'object' && !Array.isArray(r);
 
 function footWidth(f: Foot) {
 	const right = f.right ? width(f.right) : 0;
@@ -162,7 +164,7 @@ function grid(columns: GridColumn[], rows: GridRow[], footer?: Foot | Seg[][], h
 	const widths = columns.map((c, i) =>
 		Math.max(
 			header ? c.head.length : 0,
-			...rows.flatMap((r) => (isSection(r) ? [0] : r[i].text.split('\n').map((l) => l.length)))
+			...rows.flatMap((r) => (Array.isArray(r) ? r[i].text.split('\n').map((l) => l.length) : [0]))
 		)
 	);
 	const outer = () => widths.reduce((a, w) => a + w, 0) + 3 * widths.length + 1;
@@ -206,6 +208,14 @@ function grid(columns: GridColumn[], rows: GridRow[], footer?: Foot | Seg[][], h
 		above = true;
 	}
 	rows.forEach((r, i) => {
+		if (r === RULE) {
+			// Only between something and rows of cells, which then follow it.
+			if (above !== undefined) {
+				out.push(between(above, true));
+				above = true;
+			}
+			return;
+		}
 		const here = !isSection(r);
 		if (above !== undefined && (!above || !here || (header && i === 0))) out.push(between(above, here));
 		out.push(...(isSection(r) ? text({ lines: [r.left], right: r.right }) : cells(r)));
@@ -1089,7 +1099,7 @@ export class Pm3Sim {
 		}
 		const rest = all.slice(i);
 
-		if (rest[0] === '--version' || rest[0] === '-V') return [line('pm3 0.7.1')];
+		if (rest[0] === '--version' || rest[0] === '-V') return [line('pm3 0.7.2')];
 		if (rest.length === 0 || rest[0] === '--help' || rest[0] === '-h' || rest[0] === 'help') {
 			const sub = rest[0] === 'help' ? rest[1] : undefined;
 			const spec = sub ? findCommand(sub) : undefined;
@@ -2057,7 +2067,30 @@ export class Pm3Sim {
 		const sum = (ps: Proc[], f: (p: Proc) => number) => ps.filter((p) => p.running).reduce((a, p) => a + f(p), 0);
 		const rows: GridRow[] = [];
 		const notes: Seg[][] = [];
-		for (const g of groups) {
+		// A process, job or cluster with its instances, after `branch`.
+		const entityRows = (e: Proc[], branch: string, indent: string) => {
+			const head = e[0];
+			if (head.kind === 'job') rows.push(cells(jobRow(head, branch)));
+			else if (head.kind === 'process') rows.push(cells(copyRow(head, branch, false)));
+			else {
+				rows.push(cells(clusterRow(e, branch)));
+				const shown = e.filter((p) => !compact || !p.running);
+				shown.forEach((p, k) => rows.push(cells(copyRow(p, indent + (k === shown.length - 1 ? '└─ ' : '├─ '), true))));
+				const declared = this.declared(head);
+				if (declared !== undefined) {
+					notes.push([
+						t(
+							`* ${head.name} runs ${e.length} instances; its file says ${declared} (pm3 up goes back to ${declared}; or write instances ${e.length} in the file)`,
+							'warn'
+						)
+					]);
+				}
+			}
+		};
+		// tree.rs: only a project of two or more entities gets a header; the
+		// rest are plain rows after it, `project/name` when the names differ.
+		const headed = (g: (typeof groups)[number]) => g.name !== undefined && g.entities.length > 1;
+		for (const g of groups.filter(headed)) {
 			const copies = g.entities.filter((e) => e[0].kind !== 'job').flat();
 			const all = g.entities.flat();
 			const up = copies.filter((p) => p.running).length;
@@ -2081,27 +2114,16 @@ export class Pm3Sim {
 			rows.push({ left, right });
 			g.entities.forEach((e, i) => {
 				const last = i === g.entities.length - 1;
-				const branch = last ? '└─ ' : '├─ ';
-				const head = e[0];
-				if (head.kind === 'job') rows.push(cells(jobRow(head, branch)));
-				else if (head.kind === 'process') rows.push(cells(copyRow(head, branch, false)));
-				else {
-					rows.push(cells(clusterRow(e, branch)));
-					const shown = e.filter((p) => !compact || !p.running);
-					const indent = last ? '   ' : '│  ';
-					shown.forEach((p, k) => rows.push(cells(copyRow(p, indent + (k === shown.length - 1 ? '└─ ' : '├─ '), true))));
-					const declared = this.declared(head);
-					if (declared !== undefined) {
-						notes.push([
-							t(
-								`* ${head.name} runs ${e.length} instances; its file says ${declared} (pm3 up goes back to ${declared}; or write instances ${e.length} in the file)`,
-								'warn'
-							)
-						]);
-					}
-				}
+				entityRows(e, last ? '└─ ' : '├─ ', last ? '   ' : '│  ');
 			});
 		}
+		const plain = groups
+			.filter((g) => !headed(g))
+			.flatMap((g) => g.entities.map((e) => ({ e, label: g.name && g.name !== e[0].name ? `${g.name}/` : '' })))
+			.map((x) => ({ ...x, key: x.label + x.e[0].name }))
+			.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+		if (rows.length && plain.length) rows.push(RULE);
+		for (const { e, label } of plain) entityRows(e, label, '');
 		const everything = groups.flatMap((g) => g.entities.flat());
 		const copies = groups.flatMap((g) => g.entities.filter((e) => e[0].kind !== 'job').flat());
 		const named = groups.filter((g) => g.name).length;
@@ -3245,18 +3267,18 @@ export class Pm3Sim {
 			const [major, minor, patch] = m ? [+m[1], +m[2], +(m[3] ?? 0)] : [-1, -1, -1];
 			if (major === 0 && minor < 7) {
 				return this.error(
-					report(`pm3 ${major}.${minor}.${patch} cannot read the files pm3 0.7.1 wrote`, [], [
+					report(`pm3 ${major}.${minor}.${patch} cannot read the files pm3 0.7.2 wrote`, [], [
 						'go back to 0.6 only from a backup of ~/.pm3 taken before the update'
 					])
 				);
 			}
-			if (!(major === 0 && minor === 7 && patch <= 1)) {
+			if (!(major === 0 && minor === 7 && patch <= 2)) {
 				return this.error(report(`there is no release ${tag}`, [], ['the releases: https://github.com/StegailoDev/pm3/releases']));
 			}
 		}
-		const url = 'https://github.com/StegailoDev/pm3/releases/tag/v0.7.1';
+		const url = 'https://github.com/StegailoDev/pm3/releases/tag/v0.7.2';
 		if (this.json) {
-			return [line(JSON.stringify({ current: '0.7.1', latest: '0.7.1', newer: false, tag: 'v0.7.1', url }))];
+			return [line(JSON.stringify({ current: '0.7.2', latest: '0.7.2', newer: false, tag: 'v0.7.2', url }))];
 		}
 		if (tag !== undefined && !opts['--check']) {
 			return [
@@ -3264,7 +3286,7 @@ export class Pm3Sim {
 				line(t('the demo has no server to install on. See ', 'dim'), t('/docs/getting-started/updating/', 'brand'))
 			];
 		}
-		return [line(t('√', 'ok'), ' pm3 0.7.1 is up to date (the latest release is v0.7.1)')];
+		return [line(t('√', 'ok'), ' pm3 0.7.2 is up to date (the latest release is v0.7.2)')];
 	}
 
 	private completions(args: string[]): Line[] {

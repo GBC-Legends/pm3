@@ -324,16 +324,63 @@ impl ProcessRunner {
     }
 
     /// Starts every copy whose desired state is running, in layers by
-    /// `depends-on`: a layer starts once what it depends on is ready.
+    /// `depends-on`: a layer starts once what it depends on is ready. A job
+    /// that something starting depends on runs once first and must succeed.
     pub(super) async fn start_all(processes: Vec<Arc<PmProcess>>) {
+        use pm3_common::config::Kind;
         let mut deps = Vec::new();
+        let mut jobs: HashMap<String, Arc<PmProcess>> = HashMap::new();
         for (_, copies) in Self::entities(&processes) {
             let cfg = copies[0].config().await;
+            if cfg.kind == Kind::Job {
+                jobs.insert(cfg.proc_name.to_string(), Arc::clone(&copies[0]));
+            }
             deps.push((cfg.proc_name.clone(), cfg.depends_on.clone()));
         }
         let awaited: std::collections::HashSet<String> =
             deps.iter().flat_map(|(_, d)| d.iter().cloned()).collect();
+        // Jobs run for their dependents: name -> whether the run succeeded.
+        let mut ran: HashMap<String, bool> = HashMap::new();
         for layer in super::projects::layers(&deps) {
+            // The jobs this layer's starting entities depend on, once each.
+            let mut held: std::collections::HashSet<String> = Default::default();
+            for (name, on) in deps.iter().filter(|(n, _)| layer.contains(n)) {
+                let Some(first) = processes.iter().find(|p| *p.proc_name == **name) else {
+                    continue;
+                };
+                let cfg = first.config().await;
+                if !first.is_active().await || cfg.kind == Kind::Job {
+                    continue;
+                }
+                for dep in on {
+                    let Some(job) = jobs.get(dep) else {
+                        continue;
+                    };
+                    let ok = match ran.get(dep) {
+                        Some(ok) => *ok,
+                        None => {
+                            let ok = match job.run_for_dependents().await {
+                                Ok(note) => {
+                                    eprintln!("[pm3] {dep} ran before {name}: {note}");
+                                    true
+                                }
+                                Err(e) => {
+                                    eprintln!("[pm3] {dep} ran before {name}: {e:#}");
+                                    false
+                                }
+                            };
+                            ran.insert(dep.clone(), ok);
+                            ok
+                        }
+                    };
+                    if !ok {
+                        eprintln!(
+                            "[pm3] {name} was not started: job {dep}, which it depends on, failed"
+                        );
+                        held.insert(name.to_string());
+                    }
+                }
+            }
             let mut set = JoinSet::new();
             for process in processes
                 .iter()
@@ -341,10 +388,13 @@ impl ProcessRunner {
             {
                 let process = Arc::clone(process);
                 let wait = awaited.contains(&*process.proc_name);
+                let hold = held.contains(&*process.proc_name);
                 set.spawn(async move {
-                    if !process.is_active().await
-                        || process.config().await.kind == pm3_common::config::Kind::Job
-                    {
+                    if !process.is_active().await || process.config().await.kind == Kind::Job {
+                        return;
+                    }
+                    if hold {
+                        process.not_initialized().await;
                         return;
                     }
                     if let Err(e) = process.awake().await {

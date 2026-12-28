@@ -12,7 +12,7 @@ pm3 list
 
 `pm3 ls` and `pm3 status` are aliases.
 
-The output is a tree. Each [project](/docs/process-management/projects/) has a header line with its name, its file, how many of its processes are up, its jobs and its CPU and memory. Its processes, clusters and jobs are listed below it, and the instances of each cluster below the cluster. Entities started by hand come last, under `no project`, and the totals are in the last row:
+The output is a tree. Each [project](/docs/process-management/projects/) has a header line with its name, its file, how many of its processes are up, its jobs and its CPU and memory. Its processes, clusters and jobs are listed below it, and the instances of each cluster below the cluster. A project of a single process, job or cluster needs no tree: like the entities started by hand, it is one plain row after the projects, named `project/name` when the two names differ (`solo/bot`). The totals are in the last row:
 
 ```text
 ┌─────┬─────────────┬─────────┬───────────────┬─────┬───────┬──────────┬──────────────┬───────────┬───────┐
@@ -27,12 +27,11 @@ The output is a tree. Each [project](/docs/process-management/projects/) has a h
 │ 2:2 │ │  ├─ web:2 │         │ ● healthy     │   0 │  3.9% │  78.4 MB │ 2d 4h        │ 3002      │ 31214 │
 │ 2:3 │ │  └─ web:3 │         │ ● healthy     │   0 │  3.6% │  78.1 MB │ 2d 4h        │ 3003      │ 31216 │
 │ 3   │ └─ backup   │ job     │ √ ok 03:00    │     │     - │        - │ next 20h 44m │           │     - │
+├─────┼─────────────┼─────────┼───────────────┼─────┼───────┼──────────┼──────────────┼───────────┼───────┤
+│ 9   │ bus_times   │ process │ ○ stopped     │   0 │     - │        - │ -            │           │     - │
+│ 10  │ scratch     │ process │ × exited (1)  │   3 │     - │        - │ -            │           │     - │
 ├─────┴─────────────┴─────────┴───────────────┴─────┴───────┴──────────┴──────────────┴───────────┴───────┤
-│ no project                                                                                              │
-├─────┬─────────────┬─────────┬───────────────┬─────┬───────┬──────────┬──────────────┬───────────┬───────┤
-│ 10  │ └─ scratch  │ process │ × exited (1)  │   3 │     - │        - │ -            │           │     - │
-├─────┴─────────────┴─────────┴───────────────┴─────┴───────┴──────────┴──────────────┴───────────┴───────┤
-│ 1 project · 5 running · 1 failed · 1 job                                        CPU 18.0%  MEM 398.7 MB │
+│ 2 projects · 5 running · 1 failed · 1 stopped · 1 job                           CPU 18.0%  MEM 398.7 MB │
 └─────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 

@@ -143,6 +143,10 @@ fn plan_row(e: &PlanEntry, dir: &Path) -> Vec<Cell> {
     };
     let mut facts = vec![match (e.change, e.restart) {
         (PlanChange::Create, true) => "new".to_string(),
+        // A job is not started by pm3 up: it runs on its schedule.
+        (PlanChange::Create, false) if e.kind == pm3_common::config::Kind::Job => {
+            "new, runs on its schedule".into()
+        }
         (PlanChange::Create, false) => "new, not started (active #false)".into(),
         (PlanChange::Update, true) if e.kind == pm3_common::config::Kind::Cluster => {
             "changed, restarts one instance at a time".into()

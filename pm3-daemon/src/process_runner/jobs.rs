@@ -82,6 +82,8 @@ pub enum Trigger {
     Retry(u32),
     /// Once after the daemon was down over a due time (`catch-up`).
     CatchUp,
+    /// Before an entity that depends on the job starts (`depends-on`).
+    DependsOn,
 }
 
 impl std::fmt::Display for Trigger {
@@ -91,6 +93,7 @@ impl std::fmt::Display for Trigger {
             Trigger::Manual => f.write_str("pm3 job run"),
             Trigger::Retry(n) => write!(f, "retry {n}"),
             Trigger::CatchUp => f.write_str("catch-up"),
+            Trigger::DependsOn => f.write_str("depends-on"),
         }
     }
 }
@@ -100,6 +103,7 @@ impl Trigger {
         match s {
             "pm3 job run" => Trigger::Manual,
             "catch-up" => Trigger::CatchUp,
+            "depends-on" => Trigger::DependsOn,
             _ => match s.strip_prefix("retry ").and_then(|n| n.parse().ok()) {
                 Some(n) => Trigger::Retry(n),
                 None => Trigger::Schedule,

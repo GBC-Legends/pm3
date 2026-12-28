@@ -1370,6 +1370,49 @@ else:
         self.assertEqual(self.history('tick')[-1]['trigger'], 'pm3 job run')
         self.assertTrue((self.home/'.pm3/jobs/tick/runs.kdl').exists())
 
+    def test_depends_on_a_job_runs_it_first_and_waits_for_success(self):
+        project = self.project()
+        def infra(command, api_args=''):
+            self.write_infra(project, 'project "shop"\n',
+                             self.job(project, 'migrate', command, schedule='"@daily"', retries='1', retry_delay='"100ms"'),
+                             self.block('api', api_args, depends_on='"migrate"'))
+        infra('sh -c "sleep 1; echo run >> migrated"')
+        reply = self.apply_json(project)
+        api = self.wait_runs(project, 'api', 1)
+        runs = self.history('migrate')
+        self.assertEqual([(r['trigger'], r['result']) for r in runs], [('depends-on', 'succeeded')])
+        self.assertGreaterEqual(api['t'] * 1000, runs[0]['end'] - 50)  # api only after the run ended
+        notes = {r['target']: r.get('note') or '' for r in reply['results']}
+        self.assertIn('ran first: run #1 succeeded', notes['migrate'])
+        # Nothing starts: the job does not run.
+        self.apply_json(project)
+        self.assertEqual(len(self.history('migrate')), 1)
+        # api restarts: the job runs again first.
+        infra('sh -c "sleep 1; echo run >> migrated"', 'v2')
+        self.apply_json(project)
+        self.wait_runs(project, 'api', 2)
+        self.assertEqual((project/'migrated').read_text(), 'run\nrun\n')
+        pid = self.proc('api')['pid']
+        # The job fails, its retry too: api is not restarted and keeps running.
+        infra('sh -c "exit 4"', 'v3')
+        reply = self.apply_json(project)
+        self.assertFalse(reply['ok'])
+        api_result = next(r for r in reply['results'] if r['target'] == 'api')
+        self.assertIn('job migrate, which it depends on, failed: run #4 failed (exit 4)', json.dumps(api_result))
+        self.assertEqual([r['trigger'] for r in self.history('migrate')[-2:]], ['depends-on', 'retry 1'])
+        self.assertEqual(self.proc('api')['pid'], pid)
+        self.assertEqual(self.proc('api')['status'], 'running')
+        # At daemon start the job runs before api too.
+        infra('sh -c "echo run >> migrated"', 'v4')
+        self.apply_json(project)
+        self.wait_runs(project, 'api', 3)
+        count = len(self.history('migrate'))
+        self.stop_daemon()
+        self.start_daemon()
+        self.wait_runs(project, 'api', 4)
+        self.assertEqual(len(self.history('migrate')), count + 1)
+        self.assertEqual(self.history('migrate')[-1]['trigger'], 'depends-on')
+
     def test_job_retries_timeouts_concurrency_and_cancel(self):
         project = self.project()
         self.write_infra(project, 'project "shop"\n',
