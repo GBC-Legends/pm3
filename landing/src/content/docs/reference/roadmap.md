@@ -12,11 +12,15 @@ The full list of shipped work is on the [roadmap page](/roadmap/). Follow the [G
 
 In release order, without dates.
 
-- **0.6.0, reliability**: CPU and memory of the whole process tree, `max-memory` restarts, `cron` restarts, `--max-restarts`, `--restart-delay` and `--stop-exit-codes`, `pm3 reset`, `pm3 logs --since --grep` across archives, timestamps in log files.
+- **0.6.0, reliability**: CPU and memory of the whole process tree, `max-memory` restarts, `cron` restarts, `--max-restarts`, `--restart-delay` and `--stop-exit-codes`, `pm3 reset`, `pm3 logs --since --grep` across archives, timestamps in log files. Also: the last exits of each process with their cause in `pm3 describe`, `stop-signal`, a service stop timeout longer than every `kill-timeout-ms`, a mark in `pm3 list` for changes not yet saved, readiness for systemd only after restore, a full disk that never stops an app, and `pm3 doctor`. The new settings come with process files `format=4`: every one of them is required, `format=3` files are still read and are rewritten on the next save or apply.
 - **0.7.0, zero downtime**: several instances (`-i 4`), readiness checks (TCP, HTTP, ready signal), rolling `pm3 reload`, cluster for Node.js, watch mode, groups (`@api`) and `pm3 scale`.
 - **0.8.0, alerts and metrics**: crash notifications (webhook, Telegram, Slack), Prometheus export with a Grafana dashboard, health checks and alert rules, a year of minute averages.
 - **Platforms**: `pm3 run` in containers, macOS (launchd), Windows service, OpenRC.
 - **Later**: `pm3-web`, a panel for many servers.
+
+## 0.5.1
+
+The daemon no longer writes a byte count to the journal every 15 seconds.
 
 ## 0.5.0
 

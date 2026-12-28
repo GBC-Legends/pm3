@@ -261,6 +261,55 @@ export const ROADMAP: RoadmapItem[] = [
 		body: 'pm3 logs --since 2h --grep error across current files and gzip archives, optional timestamps written into the log files, and custom log paths.',
 		tags: ['logs']
 	},
+	{
+		status: 'planned',
+		release: '0.6.0',
+		title: 'Why it restarted',
+		body: 'pm3 describe keeps the last exits of a process: time, exit code or signal, and the cause (crash, memory limit, schedule, apply, by hand), with the last stderr lines of each crash.',
+		tags: ['reliability', 'cli']
+	},
+	{
+		status: 'planned',
+		release: '0.6.0',
+		title: 'Stop signal per process',
+		body: 'stop-signal SIGINT for apps that save their state on Ctrl+C, like many Python programs; SIGTERM stays the default, and SIGKILL still follows kill-timeout-ms.',
+		tags: ['reliability', 'config']
+	},
+	{
+		status: 'planned',
+		release: '0.6.0',
+		title: 'Service stop waits for the slowest app',
+		body: 'The systemd service gets a stop timeout longer than the largest kill-timeout-ms, so stopping or updating pm3 never kills an app that is still saving.',
+		tags: ['systemd', 'reliability']
+	},
+	{
+		status: 'planned',
+		release: '0.6.0',
+		title: 'Unsaved changes are visible',
+		body: 'pm3 list marks processes that started, stopped or changed by hand since the last save, because they would come back differently after a reboot. pm3 save clears the mark.',
+		tags: ['persistence', 'cli']
+	},
+	{
+		status: 'planned',
+		release: '0.6.0',
+		title: 'Ready only after restore',
+		body: 'The daemon tells systemd it is ready once every saved process has started, and the journal gets one line with what came back and what did not. A hung daemon is restarted by the systemd watchdog.',
+		tags: ['systemd', 'daemon']
+	},
+	{
+		status: 'planned',
+		release: '0.6.0',
+		title: 'Safe when the disk is full',
+		body: 'A full disk never stops an app: pm3 drops log lines and metrics with a counter, warns in pm3 list, and catches up when space returns. A size limit for all log archives of a process.',
+		tags: ['logs', 'reliability']
+	},
+	{
+		status: 'planned',
+		release: '0.6.0',
+		title: 'pm3 doctor',
+		body: 'One command checks the service and its stop timeout, free disk space, unsaved changes, env file permissions and infra files missing from git, and says what to fix.',
+		tags: ['cli']
+	},
 
 	// 0.7.0
 	{
