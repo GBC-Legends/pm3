@@ -274,7 +274,8 @@ class Lifecycle(unittest.TestCase):
         self.start_app()
         os.kill(self.app_pid(), signal.SIGKILL)  # a crash must not mark it stopped
         self.wait_for(lambda: self.runs() == 2)
-        self.cli('save')
+        # install.sh saves every service with `pm3 dump` and looks for this.
+        self.assertRegex(self.cli('dump'), r'(configs|definitions) saved to')
         saved = (self.home/'.pm3/configs/probe.kdl').read_text()
         self.assertIn('process "probe"', saved)
         self.assertIn('active #true', saved)

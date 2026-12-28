@@ -16,6 +16,11 @@ In release order, without dates.
 - **Platforms**: `pm3 run` in containers, macOS (launchd), Windows service, OpenRC.
 - **Later**: `pm3-web`, a panel for many servers.
 
+## 0.7.1
+
+- The installer saves the processes of a server that already runs 0.7 before it updates it; with 0.7.0 that step stopped the update.
+- `pm3 update` from a pm3 job runs to the end: the installer writes to the journal instead of a pipe that broke when the job ended with the restart.
+
 ## 0.7.0
 
 Projects, jobs and clusters in a short file. See [Projects](/docs/process-management/projects/).

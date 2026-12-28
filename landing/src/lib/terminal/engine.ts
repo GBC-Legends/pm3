@@ -1089,7 +1089,7 @@ export class Pm3Sim {
 		}
 		const rest = all.slice(i);
 
-		if (rest[0] === '--version' || rest[0] === '-V') return [line('pm3 0.7.0')];
+		if (rest[0] === '--version' || rest[0] === '-V') return [line('pm3 0.7.1')];
 		if (rest.length === 0 || rest[0] === '--help' || rest[0] === '-h' || rest[0] === 'help') {
 			const sub = rest[0] === 'help' ? rest[1] : undefined;
 			const spec = sub ? findCommand(sub) : undefined;
@@ -3245,26 +3245,26 @@ export class Pm3Sim {
 			const [major, minor, patch] = m ? [+m[1], +m[2], +(m[3] ?? 0)] : [-1, -1, -1];
 			if (major === 0 && minor < 7) {
 				return this.error(
-					report(`pm3 ${major}.${minor}.${patch} cannot read the files pm3 0.7.0 wrote`, [], [
+					report(`pm3 ${major}.${minor}.${patch} cannot read the files pm3 0.7.1 wrote`, [], [
 						'go back to 0.6 only from a backup of ~/.pm3 taken before the update'
 					])
 				);
 			}
-			if (!(major === 0 && minor === 7 && patch === 0)) {
+			if (!(major === 0 && minor === 7 && patch <= 1)) {
 				return this.error(report(`there is no release ${tag}`, [], ['the releases: https://github.com/StegailoDev/pm3/releases']));
 			}
 		}
-		const url = 'https://github.com/StegailoDev/pm3/releases/tag/v0.7.0';
+		const url = 'https://github.com/StegailoDev/pm3/releases/tag/v0.7.1';
 		if (this.json) {
-			return [line(JSON.stringify({ current: '0.7.0', latest: '0.7.0', newer: false, tag: 'v0.7.0', url }))];
+			return [line(JSON.stringify({ current: '0.7.1', latest: '0.7.1', newer: false, tag: 'v0.7.1', url }))];
 		}
 		if (tag !== undefined && !opts['--check']) {
 			return [
-				line(t('pm3 update reinstalls v0.7.0 with its install.sh and restarts every pm3 service;', 'dim')),
+				line(t(`pm3 update installs ${tag} with its install.sh and restarts every pm3 service;`, 'dim')),
 				line(t('the demo has no server to install on. See ', 'dim'), t('/docs/getting-started/updating/', 'brand'))
 			];
 		}
-		return [line(t('√', 'ok'), ' pm3 0.7.0 is up to date (the latest release is v0.7.0)')];
+		return [line(t('√', 'ok'), ' pm3 0.7.1 is up to date (the latest release is v0.7.1)')];
 	}
 
 	private completions(args: string[]): Line[] {

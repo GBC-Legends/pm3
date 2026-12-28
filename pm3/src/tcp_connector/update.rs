@@ -223,7 +223,9 @@ fn systemd_run() -> bool {
 /// The installer's command line for `tag`. With `unit`, systemd runs it in
 /// a unit of its own: the installer restarts the pm3 services, and when
 /// `pm3 update` runs from a pm3 job, that restart would otherwise kill the
-/// installer halfway along with the job.
+/// installer halfway along with the job. Its output goes to the journal,
+/// not through a pipe to this command: when the job dies, a pipe would
+/// break and stop the installer at its next line.
 pub fn installer_command(
     script: &Path,
     tag: &str,
@@ -241,7 +243,6 @@ pub fn installer_command(
                 "systemd-run",
                 "--quiet",
                 "--wait",
-                "--pipe",
                 "--collect",
                 &format!("--unit={unit}"),
             ]
@@ -388,13 +389,17 @@ pub fn run(opts: UpdateOptions) -> Result<()> {
     let dir = std::env::temp_dir().join(format!("pm3-update-{}", std::process::id()));
     let script: PathBuf = dir.join("install.sh");
     let root = is_root();
-    let unit = format!("pm3-update-{}", std::process::id());
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let unit = format!("pm3-update-{started}-{}", std::process::id());
+    let in_unit = systemd_run();
     let argv = installer_command(
         &script,
         &release.tag,
         &user,
         root,
-        systemd_run().then_some(unit.as_str()),
+        in_unit.then_some(unit.as_str()),
     );
     let installer_url = format!(
         "https://raw.githubusercontent.com/{REPO}/{}/install.sh",
@@ -440,8 +445,28 @@ pub fn run(opts: UpdateOptions) -> Result<()> {
             ui::dim("the installer needs root: sudo may ask for your password")
         );
     }
+    if in_unit {
+        eprintln!(
+            "{}",
+            ui::dim(format!(
+                "installing in {unit}.service; its log: journalctl -u {unit}"
+            ))
+        );
+    }
     let status = Command::new(&argv[0]).args(&argv[1..]).status();
     cleanup();
+    if in_unit {
+        // What the installer said, now that it is done.
+        let mut journal = Vec::new();
+        if !root {
+            journal.push("sudo");
+        }
+        journal.extend(["journalctl", "-q", "--no-pager", "-o", "cat", "-u", &unit]);
+        let _ = Command::new(journal[0])
+            .args(&journal[1..])
+            .stdout(std::process::Stdio::from(std::io::stderr()))
+            .status();
+    }
     match status {
         Ok(s) if s.success() => {
             println!(
@@ -526,7 +551,7 @@ mod tests {
         );
         assert_eq!(
             installer_command(script, "v0.7.1", "root", true, Some("pm3-update-1")).join(" "),
-            "systemd-run --quiet --wait --pipe --collect --unit=pm3-update-1 \
+            "systemd-run --quiet --wait --collect --unit=pm3-update-1 \
              sh /tmp/pm3-update-1/install.sh --yes --version v0.7.1 --user root"
         );
     }
