@@ -12,8 +12,10 @@
 //! ...
 //! ```
 //!
-//! Projects by name, entities in the daemon's order, instances by k; those
-//! without a project last. Narrow terminals lose PID, PORT, RST and TYPE: the
+//! Projects of two or more entities by name, each under its header, with
+//! entities in the daemon's order and instances by k. Then, after a rule,
+//! one plain row per entity of a one-entity project or without a project,
+//! by name: no header and no branch for a single entity. Narrow terminals lose PID, PORT, RST and TYPE: the
 //! type and the port go after the name. The glyphs are those of
 //! [`ui::glyphs`], so the same tree reads in Consolas, PuTTY and ASCII.
 
@@ -415,34 +417,73 @@ fn troubled(c: &Info) -> bool {
         || matches!(c.health.as_deref(), Some("unhealthy" | "starting"))
 }
 
+/// The rows of one entity: its own line after `branch`, then a cluster's
+/// instances after `indent`.
+fn entity_lines(e: &Entity, branch: &str, indent: &str, compact: bool) -> Vec<Line> {
+    let (mid, last, _) = branches();
+    let head = e.head();
+    match head.kind {
+        Kind::Job => vec![job_line(head, branch.into())],
+        Kind::Process => vec![copy_line(head, branch.into(), false)],
+        Kind::Cluster => {
+            let mut out = vec![cluster_line(e, branch.into())];
+            let shown: Vec<&&Info> = e
+                .copies
+                .iter()
+                .filter(|c| !compact || troubled(c))
+                .collect();
+            for (k, c) in shown.iter().enumerate() {
+                let b = if k + 1 == shown.len() { last } else { mid };
+                out.push(copy_line(c, format!("{indent}{b}"), true));
+            }
+            out
+        }
+    }
+}
+
 /// The rows of one project's entities.
 fn lines(project: &Project, compact: bool) -> Vec<Line> {
     let (mid, last, cont) = branches();
-    let mut out = Vec::new();
     let n = project.entities.len();
-    for (i, e) in project.entities.iter().enumerate() {
-        let is_last = i + 1 == n;
-        let branch = if is_last { last } else { mid };
-        let head = e.head();
-        match head.kind {
-            Kind::Job => out.push(job_line(head, branch.into())),
-            Kind::Process => out.push(copy_line(head, branch.into(), false)),
-            Kind::Cluster => {
-                out.push(cluster_line(e, branch.into()));
-                let shown: Vec<&&Info> = e
-                    .copies
-                    .iter()
-                    .filter(|c| !compact || troubled(c))
-                    .collect();
-                let indent = if is_last { "   " } else { cont };
-                for (k, c) in shown.iter().enumerate() {
-                    let b = if k + 1 == shown.len() { last } else { mid };
-                    out.push(copy_line(c, format!("{indent}{b}"), true));
-                }
+    project
+        .entities
+        .iter()
+        .enumerate()
+        .flat_map(|(i, e)| {
+            let is_last = i + 1 == n;
+            let (branch, indent) = if is_last { (last, "   ") } else { (mid, cont) };
+            entity_lines(e, branch, indent, compact)
+        })
+        .collect()
+}
+
+/// Whether a project gets its own header and branches: only when it has
+/// more than one entity. A project of one entity, and the entities without
+/// a project, are plain rows after the projects with headers.
+fn has_header(p: &Project) -> bool {
+    p.name.is_some() && p.entities.len() > 1
+}
+
+/// The plain rows: one per entity of a one-entity project or without a
+/// project, by name. A project's entity of another name shows as
+/// `project/name`, the address commands take.
+fn plain_lines(projects: &[Project], compact: bool) -> Vec<Line> {
+    let mut rows: Vec<(String, Vec<Line>)> = projects
+        .iter()
+        .filter(|p| !has_header(p))
+        .flat_map(|p| p.entities.iter().map(move |e| (p, e)))
+        .map(|(p, e)| {
+            let mut lines = entity_lines(e, "", "", compact);
+            if let Some(project) = &p.name
+                && *project != e.head().name
+            {
+                lines[0].name = format!("{project}/{}", lines[0].name);
             }
-        }
-    }
-    out
+            (lines[0].name.clone(), lines)
+        })
+        .collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows.into_iter().flat_map(|(_, lines)| lines).collect()
 }
 
 fn columns(wide: bool) -> Vec<Column> {
@@ -593,12 +634,21 @@ fn grid(projects: &[Project], wide: bool, compact: bool) -> Grid {
             })
         })
         .collect();
-    for p in projects {
+    let mut any = false;
+    for p in projects.iter().filter(|p| has_header(p)) {
         let (left, right) = header(p, wide);
         grid.section(&left, &right);
         for line in lines(p, compact) {
             grid.row(line.cells(wide));
         }
+        any = true;
+    }
+    let plain = plain_lines(projects, compact);
+    if any && !plain.is_empty() {
+        grid.rule();
+    }
+    for line in plain {
+        grid.row(line.cells(wide));
     }
     let mut foot = footer(projects);
     if !scaled.is_empty() {
@@ -815,7 +865,7 @@ mod tests {
         );
         for want in [
             "│ ID  │ NAME",
-            "│ bus_times  /srv/bus_times/infra.pm3.kdl",
+            "│ 9   │ bus_times ",
             "│ 1   │ ├─ api",
             "│ 2   │ ├─ web",
             "● 4/4 healthy",
@@ -824,21 +874,63 @@ mod tests {
             "│ 3   │ └─ backup",
             "√ ok",
             "3000-3003",
-            "│ no project",
-            "│ 10  │ └─ scratch",
+            "│ 10  │ scratch ",
             "× exited (1)",
             "2 projects",
         ] {
             assert!(out.contains(want), "missing {want:?}\n{out}");
         }
-        // Projects by name, those without one last.
-        let bus = out.find("bus_times  /srv").unwrap();
+        // A project of one entity has no header, and the section for
+        // entities without a project is gone: both are plain rows.
+        assert!(!out.contains("bus_times  /srv"), "{out}");
+        assert!(!out.contains("no project"), "{out}");
+        assert!(
+            !out.contains("─ bus_times") && !out.contains("─ scratch"),
+            "{out}"
+        );
+        // Projects with a header first, then the plain rows by name.
         let shop = out.find("shop  /srv").unwrap();
-        let none = out.find("no project").unwrap();
-        assert!(bus < shop && shop < none, "{out}");
-        // A section line closes the columns above it and opens them below.
+        let bus = out.find("│ bus_times").unwrap();
+        let scratch = out.find("│ scratch").unwrap();
+        assert!(shop < bus && bus < scratch, "{out}");
+        // A section line closes the columns above it and opens them below;
+        // a rule keeps them going into the plain rows.
         assert!(out.contains("├─────┴"), "{out}");
         assert!(out.contains("├─────┬"), "{out}");
+        assert!(out.contains("├─────┼"), "{out}");
+    }
+
+    #[test]
+    fn a_single_entity_shows_its_address_and_keeps_its_instances() {
+        let mut list = vec![p(4, "web", Kind::Process, Some("snippets"))];
+        for k in 0..2 {
+            let mut c = p(5, "api", Kind::Cluster, Some("poly"));
+            c.instance = Some(k);
+            c.instances = 2;
+            c.port = Some(8079 + k as u16);
+            c.base_port = Some(8079);
+            list.push(c);
+        }
+        let out = ui::with_look(false, &ui::UNICODE, || render(&list, 120, false));
+        widths_equal(&out);
+        // No project has a header: no section line but the footer's.
+        assert_eq!(
+            out.matches('┴').count(),
+            out.lines().nth(7).unwrap().matches('┴').count(),
+            "{out}"
+        );
+        assert!(!out.contains("/srv"), "{out}");
+        for want in [
+            "│ 4   │ snippets/web ",
+            "│ 5   │ poly/api ",
+            "│ 5:0 │ ├─ api:0",
+            "│ 5:1 │ └─ api:1",
+            "8079-8080",
+            "2 projects",
+        ] {
+            assert!(out.contains(want), "missing {want:?}\n{out}");
+        }
+        assert!(out.find("poly/api").unwrap() < out.find("snippets/web").unwrap());
     }
 
     #[test]

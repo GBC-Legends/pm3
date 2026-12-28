@@ -497,9 +497,12 @@ fn summary(copies: &[&ProcessInfo]) -> ProcessInfo {
     out
 }
 
-/// The list's rows. Projects by name, entities without one last; inside a
-/// project the entities by `sort`, instances by number. A cluster's
-/// instances show when it is in `expanded`, and always when in trouble.
+/// The list's rows. Projects of two or more entities by name, each under
+/// its heading; then, without a heading or branches, the entities of
+/// one-entity projects (named `project/name` when the names differ) and
+/// those without a project, as `pm3 ls` shows them. Entities by `sort`,
+/// instances by number. A cluster's instances show when it is in
+/// `expanded`, and always when in trouble.
 fn tree_rows(procs: &[ProcessInfo], sort: SortKey, expanded: &HashSet<u64>) -> Vec<Row> {
     let mut entities: Vec<Vec<&ProcessInfo>> = Vec::new();
     for p in procs {
@@ -514,10 +517,20 @@ fn tree_rows(procs: &[ProcessInfo], sort: SortKey, expanded: &HashSet<u64>) -> V
     let mut heads: Vec<ProcessInfo> = entities.iter().map(|e| summary(e)).collect();
     sort_processes(&mut heads, sort);
 
+    // `None`: the plain rows after the projects with a heading.
+    let group = |h: &ProcessInfo| -> Option<String> {
+        let project = h.project.as_ref()?;
+        let size = heads
+            .iter()
+            .filter(|o| o.project.as_ref() == Some(project))
+            .count();
+        (size > 1).then(|| project.clone())
+    };
     let mut projects: Vec<Option<String>> = Vec::new();
     for h in &heads {
-        if !projects.contains(&h.project) {
-            projects.push(h.project.clone());
+        let g = group(h);
+        if !projects.contains(&g) {
+            projects.push(g);
         }
     }
     projects.sort_by(|a, b| match (a, b) {
@@ -526,12 +539,12 @@ fn tree_rows(procs: &[ProcessInfo], sort: SortKey, expanded: &HashSet<u64>) -> V
         (None, Some(_)) => std::cmp::Ordering::Greater,
         (None, None) => std::cmp::Ordering::Equal,
     });
-    let headings = projects.iter().any(Option::is_some);
 
     let mut rows = Vec::new();
     for project in projects {
-        let members: Vec<&ProcessInfo> = heads.iter().filter(|h| h.project == project).collect();
+        let members: Vec<&ProcessInfo> = heads.iter().filter(|h| group(h) == project).collect();
         let copies_of = |id: u64| entities.iter().find(|e| e[0].id == id).unwrap();
+        let headings = project.is_some();
         if headings {
             let all: Vec<&&ProcessInfo> = members.iter().flat_map(|m| copies_of(m.id)).collect();
             rows.push(Row::Heading {
@@ -553,13 +566,20 @@ fn tree_rows(procs: &[ProcessInfo], sort: SortKey, expanded: &HashSet<u64>) -> V
             };
             let copies = copies_of(head.id);
             let cluster = head.is_cluster();
+            let mut info = (*head).clone();
+            if !headings
+                && let Some(p) = &head.project
+                && *p != head.name
+            {
+                info.name = format!("{p}/{}", head.name);
+            }
             rows.push(Row::Item {
                 key: RowKey {
                     id: head.id,
                     instance: None,
                 },
                 branch: branch.to_string(),
-                info: Box::new((*head).clone()),
+                info: Box::new(info),
                 copies: cluster.then(|| {
                     let up = copies
                         .iter()
@@ -2948,14 +2968,7 @@ mod tests {
         // Folded, but the stopped instance shows.
         assert_eq!(
             labels(&app),
-            vec![
-                "# shop 3/4",
-                "├─ api",
-                "└─ web",
-                "   └─ web:1",
-                "# - 1/1",
-                "└─ scratch"
-            ]
+            vec!["# shop 3/4", "├─ api", "└─ web", "   └─ web:1", "scratch"]
         );
         // The selection skips the headings.
         assert_eq!(app.selected, 1);
@@ -2978,7 +2991,7 @@ mod tests {
         assert!(matches!(action.command(), Command::Restart { targets } if targets == ["2"]));
 
         assert!(!app.expand(Some(true)));
-        assert_eq!(app.rows.len(), 8);
+        assert_eq!(app.rows.len(), 7);
         assert!(app.move_selection(2));
         assert_eq!(
             app.selected_key(),
@@ -3003,7 +3016,7 @@ mod tests {
                 instance: None
             })
         );
-        assert_eq!(app.rows.len(), 6);
+        assert_eq!(app.rows.len(), 5);
         // Past the last entity the selection stays put.
         assert!(app.move_selection(5));
         assert_eq!(
@@ -3014,6 +3027,19 @@ mod tests {
             })
         );
         assert!(!app.move_selection(1));
+    }
+
+    #[test]
+    fn a_one_entity_project_is_a_plain_row() {
+        let mut app = App::new();
+        let mut bot = process(4, "bot", true, 1.0, 10);
+        bot.project = Some("solo".into());
+        let mut bus = process(5, "bus_times", false, 0.0, 0);
+        bus.project = Some("bus_times".into());
+        app.apply_status(Ok(vec![process(9, "scratch", true, 0.0, 10), bot, bus]));
+        let mut got = labels(&app);
+        got.sort();
+        assert_eq!(got, vec!["bus_times", "scratch", "solo/bot"]);
     }
 
     #[test]

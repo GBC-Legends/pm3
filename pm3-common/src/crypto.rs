@@ -106,12 +106,24 @@ mod tests {
     #[test]
     fn wrong_key_aad_or_tampering_is_rejected() {
         let token = encrypt_reply_to_token(&KEY, b"hello", AAD);
-        assert!(matches!(decrypt_token_to_reply(&[8; 32], &token, AAD), Err(DecryptError::Crypto)));
-        assert!(matches!(decrypt_token_to_reply(&KEY, &token, b"other"), Err(DecryptError::Crypto)));
+        assert!(matches!(
+            decrypt_token_to_reply(&[8; 32], &token, AAD),
+            Err(DecryptError::Crypto)
+        ));
+        assert!(matches!(
+            decrypt_token_to_reply(&KEY, &token, b"other"),
+            Err(DecryptError::Crypto)
+        ));
         let mut raw = URL_SAFE_NO_PAD.decode(&token).unwrap();
         *raw.last_mut().unwrap() ^= 1;
         let tampered = URL_SAFE_NO_PAD.encode(raw);
-        assert!(matches!(decrypt_token_to_reply(&KEY, &tampered, AAD), Err(DecryptError::Crypto)));
-        assert!(matches!(decrypt_token_to_reply(&KEY, "AAAA", AAD), Err(DecryptError::TooShort)));
+        assert!(matches!(
+            decrypt_token_to_reply(&KEY, &tampered, AAD),
+            Err(DecryptError::Crypto)
+        ));
+        assert!(matches!(
+            decrypt_token_to_reply(&KEY, "AAAA", AAD),
+            Err(DecryptError::TooShort)
+        ));
     }
 }

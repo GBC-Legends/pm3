@@ -99,7 +99,7 @@ A run ends in one of these results:
 | `skipped` | It was due while the previous run still went on, with `concurrency "forbid"`. |
 | `cancelled` | It was stopped by `pm3 job cancel`, by `pm3 stop`, or by a newer run with `concurrency "replace"`. |
 
-Each run gets two variables on top of the job's `.env`: `PM3_JOB_RUN`, the run's number, and `PM3_JOB_TRIGGER`, why it started: `schedule`, `pm3 job run`, `retry 1`, `retry 2` … or `catch-up`.
+Each run gets two variables on top of the job's `.env`: `PM3_JOB_RUN`, the run's number, and `PM3_JOB_TRIGGER`, why it started: `schedule`, `pm3 job run`, `retry 1`, `retry 2` …, `catch-up`, or `depends-on` when it ran before an entity that [depends on it](/docs/process-management/projects/#a-job-in-depends-on).
 
 A `failed` or `timeout` run is tried again up to `retries` times, each after `retry-delay`. Every try is a run of its own in the history.
 

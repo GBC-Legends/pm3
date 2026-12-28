@@ -1235,8 +1235,11 @@ impl PmProcess {
             }
             Purpose::Retry => {
                 let trigger = {
-                    let mut guard = self.inner.lock().await;
-                    guard.job.as_mut().and_then(|j| j.retry.take())
+                    let guard = self.inner.lock().await;
+                    // Left in place until run_job takes it under `cycling`:
+                    // run_for_dependents must not see a gap with neither a
+                    // run going on nor one queued.
+                    guard.job.as_ref().and_then(|j| j.retry.clone())
                 };
                 if let Some(trigger) = trigger {
                     let p = Arc::clone(self);
@@ -1410,12 +1413,17 @@ impl PmProcess {
     ) -> anyhow::Result<u64> {
         let _cycling = self.cycling.lock().await;
         let (settings, busy) = {
-            let guard = self.inner.lock().await;
-            let Some(job) = &guard.job else {
+            let mut guard = self.inner.lock().await;
+            let Some(job) = guard.job.as_mut() else {
                 anyhow::bail!("{} is not a job", self.proc_name);
             };
+            if matches!(trigger, Trigger::Retry(_)) {
+                // This is the queued try; a failure queues the next one.
+                job.retry = None;
+            }
+            let busy = job.current.as_ref().map(|c| c.record.number);
             let settings = guard.config.job.clone().expect("a job has job settings");
-            (settings, job.current.as_ref().map(|c| c.record.number))
+            (settings, busy)
         };
         let mut beside = false;
         if let Some(going) = busy {
@@ -1707,6 +1715,63 @@ impl PmProcess {
             eprintln!("[pm3] {}: cannot stop its run: {e:#}", self.proc_name);
         }
         main + others.len()
+    }
+
+    /// For an entity that depends on this job and is about to start: runs
+    /// the job once and waits for the end, retries included. A run already
+    /// going on is the one waited for. `Ok` with a note when the last try
+    /// succeeded; a job with `active #false` does not run and does not hold
+    /// anything back.
+    pub async fn run_for_dependents(self: &Arc<Self>) -> anyhow::Result<String> {
+        let (active, going, next) = {
+            let guard = self.inner.lock().await;
+            let Some(job) = &guard.job else {
+                anyhow::bail!("{} is not a job", self.proc_name);
+            };
+            (
+                guard.config.active,
+                job.current.as_ref().map(|c| c.record.number),
+                job.next_number(),
+            )
+        };
+        if !active {
+            return Ok("not run (active #false)".into());
+        }
+        let from = match going {
+            Some(n) => n,
+            None => {
+                // A failure to start is in the history like any failed run.
+                let _ = self.run_job(Trigger::DependsOn, None).await;
+                next
+            }
+        };
+        loop {
+            {
+                let _cycling = self.cycling.lock().await;
+                let guard = self.inner.lock().await;
+                let job = guard.job.as_ref().expect("checked above");
+                if job.current.is_none() && job.retry.is_none() {
+                    let last = job
+                        .history
+                        .iter()
+                        .rev()
+                        .find(|r| r.number >= from && r.outcome != Outcome::Skipped);
+                    return match last {
+                        Some(r) if r.outcome == Outcome::Succeeded => {
+                            Ok(format!("run #{} succeeded", r.number))
+                        }
+                        Some(r) => Err(anyhow::anyhow!(
+                            "run #{} {}{}",
+                            r.number,
+                            r.outcome.as_str(),
+                            r.code.map(|c| format!(" (exit {c})")).unwrap_or_default()
+                        )),
+                        None => Err(anyhow::anyhow!("it did not run")),
+                    };
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     /// `pm3 job history`: every run kept, the ones going on included.

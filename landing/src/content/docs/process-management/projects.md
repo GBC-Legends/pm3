@@ -202,6 +202,31 @@ process "api" {
 
 If a dependency fails to start or does not get ready, the entities that depend on it are not started, and the result line says why. When the daemon starts at boot, it starts the entities of each project in the same order.
 
+### A job in depends-on
+
+A process or cluster can also depend on a [job](/docs/process-management/jobs/): then a run of that job must succeed before it starts.
+
+```kdl
+job "fetch-rates" {
+    run "./fetch-rates.sh"
+    schedule "0 6 * * *"
+    retries 2
+}
+
+process "api" {
+    run "node server.js"
+    depends-on "fetch-rates"
+}
+```
+
+- **When the job runs.** Whenever `pm3 up` starts or restarts `api`, and when the daemon starts it at boot, `fetch-rates` runs once first. If a run of it is already going on, pm3 waits for that one. `pm3 up` that starts nothing does not run the job, and neither do `pm3 start` and `pm3 restart`.
+- **Success.** `api` starts once the run, or its last retry, has succeeded. The result line of the job says so: `ran first: run #12 succeeded`.
+- **Failure.** If the run fails after its `retries`, `api` is not started or restarted. A running `api` keeps running as it was, and its result line names the run: `job fetch-rates, which it depends on, failed: run #14 failed (exit 1)`, with `pm3 logs fetch-rates --run last` to see why.
+- **Off.** A job with `active #false` does not run and holds nothing back.
+- **History.** The run is in `pm3 job history` with the trigger `depends-on`, which the job also gets in `PM3_JOB_TRIGGER`.
+
+The job keeps its own `schedule` as well. A job that runs only before its dependents, without a schedule, such as database migrations, is planned for a later release.
+
 `pm3 down` stops them the other way round: dependents first.
 
 ## pm3 down
@@ -237,7 +262,7 @@ pm3 ls shop/api
 
 ## pm3 ls
 
-`pm3 ls` shows each project as a header line, with its entities below it as a tree, and the instances of each cluster below the cluster. Entities without a project come last, under `no project`:
+`pm3 ls` shows each project as a header line, with its entities below it as a tree, and the instances of each cluster below the cluster. A project of one entity has no header: it is a plain row after the projects, with the entities started by hand, named `project/name` when the two names differ (`solo/bot`), or just `bus_times` when they are the same:
 
 ```text
 ┌─────┬─────────────┬─────────┬───────────────┬─────┬───────┬──────────┬──────────────┬───────────┬───────┐
@@ -252,12 +277,11 @@ pm3 ls shop/api
 │ 2:2 │ │  ├─ web:2 │         │ ● healthy     │   0 │  3.9% │  78.4 MB │ 2d 4h        │ 3002      │ 31214 │
 │ 2:3 │ │  └─ web:3 │         │ ● healthy     │   0 │  3.6% │  78.1 MB │ 2d 4h        │ 3003      │ 31216 │
 │ 3   │ └─ backup   │ job     │ √ ok 03:00    │     │     - │        - │ next 20h 44m │           │     - │
+├─────┼─────────────┼─────────┼───────────────┼─────┼───────┼──────────┼──────────────┼───────────┼───────┤
+│ 9   │ bus_times   │ process │ ○ stopped     │   0 │     - │        - │ -            │           │     - │
+│ 10  │ scratch     │ process │ × exited (1)  │   3 │     - │        - │ -            │           │     - │
 ├─────┴─────────────┴─────────┴───────────────┴─────┴───────┴──────────┴──────────────┴───────────┴───────┤
-│ no project                                                                                              │
-├─────┬─────────────┬─────────┬───────────────┬─────┬───────┬──────────┬──────────────┬───────────┬───────┤
-│ 10  │ └─ scratch  │ process │ × exited (1)  │   3 │     - │        - │ -            │           │     - │
-├─────┴─────────────┴─────────┴───────────────┴─────┴───────┴──────────┴──────────────┴───────────┴───────┤
-│ 1 project · 5 running · 1 failed · 1 job                                        CPU 18.0%  MEM 398.7 MB │
+│ 2 projects · 5 running · 1 failed · 1 stopped · 1 job                           CPU 18.0%  MEM 398.7 MB │
 └─────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 

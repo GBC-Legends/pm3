@@ -83,6 +83,12 @@ struct Action {
     removed: Vec<Arc<PmProcess>>,
     /// Something else waits for it to be ready.
     awaited: bool,
+    /// It starts or restarts a process or cluster (not a job, not with
+    /// `active #false`).
+    starts: bool,
+    /// The jobs among its `depends-on`: each runs once, and must succeed,
+    /// before it starts.
+    jobs_first: Vec<Arc<PmProcess>>,
 }
 
 fn setting_changes(current: &PmProcessConfig, wanted: &PmProcessConfig) -> Vec<SettingChange> {
@@ -186,6 +192,7 @@ async fn act(
     let rolling = a.kept.len() > 1 || (a.kept.len() == 1 && !a.added.is_empty());
     let mut note = match a.step {
         Step::Create if !active => "created; not started (active #false)".to_string(),
+        Step::Create if a.kind == Kind::Job => "created; runs on its schedule".to_string(),
         Step::Create => "created and started".to_string(),
         Step::Restart(grace) => {
             for p in &a.kept {
@@ -254,7 +261,8 @@ async fn act(
             ));
         }
     }
-    if a.awaited && active && !matches!(a.step, Step::Stop(_) | Step::Remove) {
+    if a.awaited && active && a.kind != Kind::Job && !matches!(a.step, Step::Stop(_) | Step::Remove)
+    {
         for p in a.kept.iter().chain(&a.added) {
             p.wait_ready().await?;
         }
@@ -280,7 +288,49 @@ async fn carry_out(
     let order: Vec<String> = deps.iter().map(|(n, _)| n.clone()).collect();
     let mut failed: HashSet<String> = HashSet::new();
     let mut results: HashMap<String, TargetOutcome> = HashMap::new();
+    // Jobs run for their dependents: name -> what the run ended with.
+    let mut job_runs: HashMap<String, Result<String, String>> = HashMap::new();
+    let mut job_lines: Vec<TargetOutcome> = Vec::new();
     for layer in layers(&deps) {
+        // The jobs this layer's starting entities depend on, once each.
+        let mut due: Vec<Arc<PmProcess>> = Vec::new();
+        for name in &layer {
+            let Some(a) = by_name.get(name) else {
+                continue;
+            };
+            if !a.starts || a.depends_on.iter().any(|d| failed.contains(d)) {
+                continue;
+            }
+            for job in &a.jobs_first {
+                if !job_runs.contains_key(&*job.proc_name)
+                    && !due.iter().any(|d| d.proc_name == job.proc_name)
+                {
+                    due.push(Arc::clone(job));
+                }
+            }
+        }
+        for job in due {
+            let started = Instant::now();
+            let r = job.run_for_dependents().await.map_err(|e| format!("{e:#}"));
+            let name = job.proc_name.to_string();
+            let note = match &r {
+                Ok(n) => format!("ran first: {n}"),
+                Err(e) => format!("ran first: {e}"),
+            };
+            match results.get_mut(&name) {
+                Some(o) => match &mut o.note {
+                    Some(n) => n.push_str(&format!("; {note}")),
+                    None => o.note = Some(note),
+                },
+                None => {
+                    let mut o = outcome(&name, Some(job.as_ref()));
+                    o.ms = started.elapsed().as_millis() as u64;
+                    o.note = Some(note);
+                    job_lines.push(o);
+                }
+            }
+            job_runs.insert(name, r);
+        }
         let mut set = tokio::task::JoinSet::new();
         for name in layer {
             let Some(a) = by_name.remove(&name) else {
@@ -299,6 +349,26 @@ async fn carry_out(
                 o.error = Some(
                     ErrorReport::new(format!("{} was not started", a.name))
                         .detail("because", format!("{dep}, which it depends on, failed")),
+                );
+                failed.insert(a.name.clone());
+                results.insert(a.name.clone(), o);
+                continue;
+            }
+            if a.starts
+                && let Some((job, Err(why))) = a.jobs_first.iter().find_map(|j| {
+                    job_runs
+                        .get(&*j.proc_name)
+                        .filter(|r| r.is_err())
+                        .map(|r| (j.proc_name.to_string(), r.clone()))
+                })
+            {
+                o.error = Some(
+                    ErrorReport::new(format!("{} was not started", a.name))
+                        .detail(
+                            "because",
+                            format!("job {job}, which it depends on, failed: {why}"),
+                        )
+                        .hint(format!("see the run: pm3 logs {job} --run last --nostream")),
                 );
                 failed.insert(a.name.clone());
                 results.insert(a.name.clone(), o);
@@ -329,10 +399,12 @@ async fn carry_out(
             results.insert(name, o);
         }
     }
-    order
+    let mut out: Vec<TargetOutcome> = order
         .into_iter()
         .filter_map(|n| results.remove(&n))
-        .collect()
+        .collect();
+    out.extend(job_lines);
+    out
 }
 
 impl ProcessRunner {
@@ -582,6 +654,8 @@ impl ProcessRunner {
                 added,
                 removed,
                 awaited: awaited.contains(&w.config.proc_name),
+                starts: false,
+                jobs_first: Vec::new(),
             });
         }
         for copies in gone {
@@ -600,7 +674,29 @@ impl ProcessRunner {
                 added: Vec::new(),
                 removed: Vec::new(),
                 awaited: false,
+                starts: false,
+                jobs_first: Vec::new(),
             });
+        }
+        // What starts, and the jobs it waits for, from the list as it is now.
+        for a in &mut actions {
+            let Some(first) = a.kept.first().or(a.added.first()) else {
+                continue;
+            };
+            let active = first.config().await.active;
+            a.starts = active
+                && a.kind != Kind::Job
+                && (matches!(
+                    a.step,
+                    Step::Create | Step::Restart(_) | Step::Start | Step::Replace(_)
+                ) || !a.added.is_empty());
+            for dep in &a.depends_on {
+                if let Some(job) = self.processes.iter().find(|p| *p.proc_name == **dep)
+                    && job.config().await.kind == Kind::Job
+                {
+                    a.jobs_first.push(Arc::clone(job));
+                }
+            }
         }
         Ok((plan, Some(actions)))
     }

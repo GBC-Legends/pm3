@@ -16,6 +16,12 @@ In release order, without dates.
 - **Platforms**: `pm3 run` in containers, macOS (launchd), Windows service, OpenRC.
 - **Later**: `pm3-web`, a panel for many servers.
 
+## 0.7.2
+
+- `pm3 ls` shows a project of a single process, job or cluster as one plain row instead of a header with a one-branch tree. It comes after the projects with a tree, with the processes started by hand, and is named `project/name` when the two names differ.
+- `depends-on` a job waits for a run of it: when `pm3 up` or the daemon at boot starts the dependent, the job runs once first, and the dependent starts only if the run succeeds. See [A job in depends-on](/docs/process-management/projects/#a-job-in-depends-on).
+- `pm3 up` no longer says a new job is "not started (active #false)" or "started; ready": a job runs on its schedule.
+
 ## 0.7.1
 
 - The installer saves the processes of a server that already runs 0.7 before it updates it; with 0.7.0 that step stopped the update.

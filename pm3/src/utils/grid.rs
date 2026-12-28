@@ -200,6 +200,8 @@ fn plain(parts: &[Part]) -> String {
 enum Row {
     Cells(Vec<Cell>),
     Section(Footer),
+    /// A line between two groups of rows, the columns going on through it.
+    Rule,
 }
 
 pub struct Grid {
@@ -230,6 +232,11 @@ impl Grid {
     /// A line across all columns: `left` at the start, `right` at the end.
     pub fn section(&mut self, left: &[Part], right: &[Part]) {
         self.rows.push(Row::Section(Footer::split(left, right)));
+    }
+    /// A line across the columns between the rows above and below, which
+    /// would otherwise follow each other without one.
+    pub fn rule(&mut self) {
+        self.rows.push(Row::Rule);
     }
     pub fn footer(&mut self, footer: Footer) {
         self.footer = Some(footer);
@@ -267,7 +274,7 @@ impl Grid {
     fn footer_outer(&self) -> usize {
         let sections = self.rows.iter().map(|r| match r {
             Row::Section(f) => f.width() + 4,
-            Row::Cells(_) => 0,
+            Row::Cells(_) | Row::Rule => 0,
         });
         self.footer
             .as_ref()
@@ -351,6 +358,16 @@ impl Grid {
             cells_above = Some(true);
         }
         for row in &self.rows {
+            if matches!(row, Row::Rule) {
+                // Only between something and rows of cells; the next rows
+                // then follow it without a line of their own.
+                if let Some(above) = cells_above {
+                    out.push_str(&between(above, true));
+                    out.push('\n');
+                    cells_above = Some(true);
+                }
+                continue;
+            }
             let is_cells = matches!(row, Row::Cells(_));
             match cells_above {
                 Some(above) if above && is_cells => {
@@ -370,6 +387,7 @@ impl Grid {
             match row {
                 Row::Cells(cells) => self.push_row(&mut out, cells, &widths, &bar),
                 Row::Section(f) => text_lines(&mut out, f),
+                Row::Rule => {}
             }
             cells_above = Some(is_cells);
         }
