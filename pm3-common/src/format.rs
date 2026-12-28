@@ -1024,11 +1024,19 @@ mod tests {
 
     #[test]
     fn old_spellings_tell_an_older_file_from_a_hand_edited_one() {
-        assert!(old_spellings("process \"a\" {\n    exec \"/bin/true\"\n}\n"));
-        assert!(old_spellings("process \"a\" {\n    run \"/bin/true\"\n    kill-timeout-ms 5000\n}\n"));
-        assert!(old_spellings("process \"a\" format=4 {\n    run \"/bin/true\"\n}\n"));
+        assert!(old_spellings(
+            "process \"a\" {\n    exec \"/bin/true\"\n}\n"
+        ));
+        assert!(old_spellings(
+            "process \"a\" {\n    run \"/bin/true\"\n    kill-timeout-ms 5000\n}\n"
+        ));
+        assert!(old_spellings(
+            "process \"a\" format=4 {\n    run \"/bin/true\"\n}\n"
+        ));
         // An edited current file: a comment and a setting left out.
-        assert!(!old_spellings("// mine\nprocess \"a\" {\n    run \"/bin/true\"\n}\n"));
+        assert!(!old_spellings(
+            "// mine\nprocess \"a\" {\n    run \"/bin/true\"\n}\n"
+        ));
     }
 
     fn abs(p: &str) -> PathBuf {

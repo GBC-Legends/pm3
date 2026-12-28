@@ -61,7 +61,7 @@ set -eu
 printf '%s %s HOME=%s\n' "${TEST_USER:-root}" "$*" "${HOME:-}" >> /run/cli.log
 case "${1:-}" in
     --installation-model) echo per-user-systemd-v1;;
-    dump) echo 'OK 1 configs saved to ~/.pm3/configs';;
+    dump) echo '√ 1 definitions saved to ~/.pm3/configs (backup created in ~/.pm3/configs.old)';;
     ping)
         account=${TEST_USER:-root}
         test -f "/run/system-active-pm3-$account.service" || test -f "/run/legacy-active-$account" || exit 1

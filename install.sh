@@ -209,8 +209,10 @@ save_user() {
     account=$1
     binary=$2
     home=$(getent passwd "$account" | cut -d: -f6)
-    runuser -u "$account" -- env HOME="$home" "$binary" dump > "$TMP/dump"
-    grep -q 'configs saved to' "$TMP/dump" || fail "failed to save processes for $account"
+    runuser -u "$account" -- env HOME="$home" "$binary" dump > "$TMP/dump" ||
+        fail "failed to save processes for $account"
+    # 0.2 to 0.6.1 print "N configs saved to", 0.7 "N definitions saved to".
+    grep -Eq '(configs|definitions) saved to' "$TMP/dump" || fail "failed to save processes for $account"
 }
 for service in $ACTIVE_UNITS; do
     account=${service#pm3-}; account=${account%.service}

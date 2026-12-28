@@ -39,7 +39,7 @@ job "pm3-update" {
 }
 ```
 
-The installer runs in a systemd unit of its own (`pm3-update-PID`), so the restart of the pm3 services does not cut it off halfway; the job's own run ends with that restart. A job of another account cannot use `sudo` (its service has `NoNewPrivileges`); put `pm3 update --yes` in root's crontab instead. Run as root, it refreshes the service of the one account that has pm3.
+The installer runs in a systemd unit of its own (`pm3-update-TIME-PID`), so the restart of the pm3 services does not cut it off halfway; the job's own run ends with that restart and shows as cancelled. The installer's output is in the journal: `journalctl -u 'pm3-update-*'`; `pm3 update` prints it when it is still there to see the end. A job of another account cannot use `sudo` (its service has `NoNewPrivileges`); put `pm3 update --yes` in root's crontab instead. Run as root, it refreshes the service of the one account that has pm3.
 
 ## With the installer
 
