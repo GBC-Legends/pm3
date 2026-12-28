@@ -9,8 +9,9 @@ use crate::ui;
 use crate::utils::start_helpers::search_in_path;
 use crossterm::style::Color;
 use pm3_common::config::{
-    MAX_KILL_TIMEOUT_MS, MAX_MIN_UPTIME_MS, MAX_RESTARTS_LIMIT, ProcessConfig, validate_env,
-    validate_proc_name,
+    MAX_KILL_TIMEOUT_MS, MAX_MIN_UPTIME_MS, MAX_RESTART_DELAY_MS, MAX_RESTARTS_LIMIT,
+    ProcessConfig, parse_size, validate_env, validate_max_memory, validate_proc_name,
+    validate_stop_exit_codes,
 };
 use pm3_common::protocol::{Command, ErrorReport};
 use serde_json::Value;
@@ -228,11 +229,60 @@ pub fn plan_app(item: &Value) -> std::result::Result<Plan, ErrorReport> {
     if env["watch"].as_bool() == Some(true) || env["watch"].is_array() {
         warnings.push("watch mode is not supported; restart it with pm3 restart".into());
     }
-    if !env["max_memory_restart"].is_null() {
-        warnings.push("max_memory_restart is not supported".into());
+    if let Some(ms) = millis(&env["restart_delay"]).filter(|ms| *ms > 0) {
+        cfg.restart.delay_ms = ms.min(MAX_RESTART_DELAY_MS);
     }
-    if env["cron_restart"].as_str().is_some_and(|s| !s.is_empty()) {
-        warnings.push("cron_restart is not supported".into());
+    let memory = match &env["max_memory_restart"] {
+        Value::Null => None,
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) if s.trim().is_empty() => None,
+        Value::String(s) => match parse_size(s) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                warnings.push(format!("max_memory_restart left out: {e}"));
+                None
+            }
+        },
+        other => {
+            warnings.push(format!(
+                "max_memory_restart left out: {other} is not a size"
+            ));
+            None
+        }
+    };
+    if let Some(bytes) = memory {
+        match validate_max_memory(bytes) {
+            Ok(()) => cfg.max_memory = Some(bytes),
+            Err(e) => warnings.push(format!("max_memory_restart left out: {e}")),
+        }
+    }
+    let codes: Vec<i32> = match &env["stop_exit_codes"] {
+        Value::Array(a) => a
+            .iter()
+            .filter_map(|v| v.as_i64())
+            .map(|c| c as i32)
+            .collect(),
+        Value::Number(n) => n.as_i64().map(|c| vec![c as i32]).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    match validate_stop_exit_codes(&codes) {
+        Ok(()) => cfg.stop_exit_codes = codes,
+        Err(e) => warnings.push(format!("stop_exit_codes left out: {e}")),
+    }
+    if let Some(expr) = env["cron_restart"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let fields: Vec<&str> = expr.split_whitespace().collect();
+        // PM2 also takes a seconds field first; at second 0 it is the same.
+        let five = match fields.as_slice() {
+            [s, rest @ ..] if rest.len() == 5 && *s == "0" => rest.join(" "),
+            _ => expr.trim().to_string(),
+        };
+        match pm3_common::cron::Cron::parse(&five) {
+            Ok(_) => cfg.cron = Some(five),
+            Err(e) => warnings.push(format!("cron_restart \"{expr}\" left out: {e}")),
+        }
     }
     if !cfg.exec_name.is_file() {
         warnings.push(format!("{} does not exist here", cfg.exec_name.display()));
@@ -688,6 +738,39 @@ fn move_one(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restart_settings_come_along() {
+        let item = |extra: serde_json::Value| {
+            let mut env = serde_json::json!({ "pm_exec_path": "/srv/a.sh", "pm_cwd": "/srv", "exec_interpreter": "none" });
+            env.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::json!({ "name": "a", "pm2_env": env })
+        };
+        let plan = plan_app(&item(serde_json::json!({
+            "max_memory_restart": 524288000, "restart_delay": 2000,
+            "stop_exit_codes": [0, 2], "cron_restart": "0 0 3 * * *"
+        })))
+        .unwrap();
+        let c = &plan.config;
+        assert_eq!(c.max_memory, Some(500 << 20));
+        assert_eq!(c.restart.delay_ms, 2000);
+        assert_eq!(c.stop_exit_codes, [0, 2]);
+        assert_eq!(c.cron.as_deref(), Some("0 3 * * *"));
+        let plan = plan_app(&item(serde_json::json!({
+            "max_memory_restart": "1G", "stop_exit_codes": 3, "cron_restart": "*/5 * * *"
+        })))
+        .unwrap();
+        assert_eq!(plan.config.max_memory, Some(1 << 30));
+        assert_eq!(plan.config.stop_exit_codes, [3]);
+        assert!(plan.config.cron.is_none());
+        assert!(
+            plan.warnings.iter().any(|w| w.contains("cron_restart")),
+            "{:?}",
+            plan.warnings
+        );
+    }
 
     #[test]
     fn translates_a_jlist_entry() {

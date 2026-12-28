@@ -45,6 +45,8 @@ pub struct Request {
     pub cmd: Command,
 }
 
+// One request per connection: the size of the biggest variant does not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum Command {
@@ -62,6 +64,11 @@ pub enum Command {
         targets: Vec<String>,
     },
     Flush {
+        targets: Vec<String>,
+    },
+    /// Count restarts from zero again (pm3 0.6); the processes keep running
+    /// or stay stopped.
+    Reset {
         targets: Vec<String>,
     },
     List,

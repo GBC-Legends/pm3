@@ -13,4 +13,8 @@ ratatui = "0.30.0"
 crossterm = "0.29.0"
 unicode-width = "0.2"
 clap_complete = "4"
+# `pm3 logs --grep` reads the gzip archives of rotated logs.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# `pm3 init`: the step-by-step prompts.
+cliclack = "0.5"
 

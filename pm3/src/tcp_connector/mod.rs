@@ -4,6 +4,7 @@ pub mod check;
 pub mod describe;
 pub mod export;
 pub mod import;
+pub mod init;
 pub mod logs;
 pub mod metrics;
 pub mod monitor;
@@ -94,6 +95,7 @@ fn command_name(cmd: &Command) -> &'static str {
         Command::Restart { .. } => "restart",
         Command::Delete { .. } => "delete",
         Command::Flush { .. } => "flush",
+        Command::Reset { .. } => "reset",
         Command::List => "list",
         Command::ListPrograms => "list",
         Command::Logs { .. } => "logs",

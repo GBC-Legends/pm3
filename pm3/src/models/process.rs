@@ -14,6 +14,8 @@ pub struct PmProcessStatusInfo {
     pub restarts: u32,
     /// Exit code of the previous run (also while the process runs again).
     pub last_exit: Option<i32>,
+    /// Processes in its tree, the first one included.
+    pub procs: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

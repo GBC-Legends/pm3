@@ -1,30 +1,40 @@
 //! The KDL format of saved process definitions (`~/.pm3/configs/NAME.kdl`):
 //!
 //! ```kdl
-//! process "api" format=3 id=3 {
+//! process "api" format=4 id=3 {
 //!     exec "/usr/bin/node"
 //!     args "server.js" "--motd" "hello world"
 //!     cwd "/srv/api"
 //!     active #true
-//!     restart autorestart=#true max-restarts=15 min-uptime-ms=1000
+//!     restart autorestart=#true max-restarts=15 min-uptime-ms=1000 delay-ms=0
+//!     stop-exit-codes #null
 //!     kill-timeout-ms 5000
+//!     max-memory "500M"
+//!     cron "0 3 * * *"
 //!     max-log-size-mb 10
+//!     log-timestamps #false
+//!     log-dir #null
 //!     env-file "/srv/api/.env.production"
 //!     infra-file "/srv/api/infra.pm3.kdl"
 //! }
 //! ```
 //!
 //! Every setting is required, each exactly once, and `restart` needs all
-//! three properties: a file that lost a line (a bad edit, a cut-off copy) is
+//! four properties: a file that lost a line (a bad edit, a cut-off copy) is
 //! an error naming what is missing, never a silently different process. An
 //! unclosed `{` or a cut-off string fails to parse. `args` may be empty
-//! (`args` alone); `env-file` and `infra-file` say "none" as `#null`.
+//! (`args` alone); `stop-exit-codes`, `max-memory`, `cron`, `log-dir`,
+//! `env-file` and `infra-file` say "none" as `#null`.
 //!
 //! `infra-file` is the project file `pm3 apply` created the process from (its
 //! owner) and `env-file` where apply took its variables. The variables are
 //! not part of the definition: they live in the process's own `.env` file.
 //!
-//! Older files are read by the rules of the format they were written in:
+//! Older files are read by the rules of the format they were written in, with
+//! the settings they did not have turned off:
+//! - `format=3` (pm3 0.5) has no `delay-ms`, `stop-exit-codes`, `max-memory`,
+//!   `cron`, `log-timestamps` and `log-dir`. Like `format=2` files they stay
+//!   as they are until the next `pm3 save` or `pm3 apply`.
 //! - `format=2` (pm3 0.4) has no `env-file` and `infra-file`: there was no
 //!   `pm3 apply`, so its processes have neither. The rest is required. These
 //!   files stay as they are until the next `pm3 save` or `pm3 apply`, so that
@@ -120,19 +130,41 @@ pub fn settings_of(cfg: &ProcessConfig) -> Vec<(&'static str, String)> {
         (
             "restart",
             format!(
-                "autorestart={} max-restarts={} min-uptime-ms={}",
+                "autorestart={} max-restarts={} min-uptime-ms={} delay-ms={}",
                 bool_lit(cfg.restart.autorestart),
                 cfg.restart.max_restarts,
-                cfg.restart.min_uptime_ms
+                cfg.restart.min_uptime_ms,
+                cfg.restart.delay_ms
             ),
         ),
+        (
+            "stop-exit-codes",
+            if cfg.stop_exit_codes.is_empty() {
+                "#null".to_string()
+            } else {
+                let codes: Vec<String> = cfg.stop_exit_codes.iter().map(i32::to_string).collect();
+                codes.join(" ")
+            },
+        ),
         ("kill-timeout-ms", cfg.kill_timeout_ms.to_string()),
+        (
+            "max-memory",
+            cfg.max_memory.map_or("#null".to_string(), |b| {
+                quote(&crate::config::format_size(b))
+            }),
+        ),
+        (
+            "cron",
+            cfg.cron.as_deref().map_or("#null".to_string(), quote),
+        ),
         (
             "max-log-size-mb",
             cfg.max_log_size
                 .unwrap_or(crate::config::DEFAULT_MAX_LOG_SIZE_MB)
                 .to_string(),
         ),
+        ("log-timestamps", bool_lit(cfg.log_timestamps).to_string()),
+        ("log-dir", optional(&cfg.log_dir)),
         ("env-file", optional(&cfg.env_file)),
         ("infra-file", optional(&cfg.infra_file)),
     ]
@@ -161,6 +193,36 @@ pub(crate) struct Layout {
     pub settings: &'static [&'static str],
     /// Those that may be missing (only in files of pm3 0.3).
     pub optional: &'static [&'static str],
+    /// The properties of `restart`, all required.
+    pub restart: &'static [&'static str],
+}
+
+/// `restart` up to format 3, and from format 4 on.
+pub(crate) const RESTART_3: &[&str] = &["autorestart", "max-restarts", "min-uptime-ms"];
+pub(crate) const RESTART: &[&str] = &["autorestart", "max-restarts", "min-uptime-ms", "delay-ms"];
+
+impl Layout {
+    /// The layout of saved files and infra blocks in `format`.
+    pub(crate) fn of(format: u64) -> Option<Self> {
+        Some(match format {
+            2 => Layout {
+                settings: SETTINGS_2,
+                optional: &[],
+                restart: RESTART_3,
+            },
+            3 => Layout {
+                settings: SETTINGS_3,
+                optional: &[],
+                restart: RESTART_3,
+            },
+            FORMAT => Layout {
+                settings: SETTINGS,
+                optional: &[],
+                restart: RESTART,
+            },
+            _ => return None,
+        })
+    }
 }
 
 /// A `process` block as written: paths are not resolved or checked.
@@ -302,7 +364,7 @@ impl Ctx<'_> {
     }
 
     /// One setting line, stored into `cfg`.
-    fn setting(&self, child: &KdlNode, cfg: &mut ProcessConfig) -> Res<()> {
+    fn setting(&self, child: &KdlNode, cfg: &mut ProcessConfig, layout: &Layout) -> Res<()> {
         match child.name().value() {
             "exec" => cfg.exec_name = PathBuf::from(self.string(child)?),
             "cwd" => cfg.exec_dir = PathBuf::from(self.string(child)?),
@@ -326,25 +388,94 @@ impl Ctx<'_> {
             }
             "env-file" => cfg.env_file = self.optional_path(child)?,
             "infra-file" => cfg.infra_file = self.optional_path(child)?,
+            "log-dir" => cfg.log_dir = self.optional_path(child)?,
+            "log-timestamps" => {
+                cfg.log_timestamps = self.boolean(child, self.one(child)?, "log-timestamps")?;
+            }
+            "cron" => {
+                let v = self.one(child)?;
+                cfg.cron = if v.is_null() {
+                    None
+                } else {
+                    Some(v.as_string().map(str::to_string).ok_or_else(|| {
+                        self.err(
+                            child,
+                            "'cron' must be a string like \"0 3 * * *\", or #null for none",
+                        )
+                    })?)
+                };
+            }
+            "max-memory" => {
+                let v = self.one(child)?;
+                cfg.max_memory = if v.is_null() {
+                    None
+                } else if let Some(text) = v.as_string() {
+                    Some(
+                        crate::config::parse_size(text)
+                            .map_err(|e| self.err(child, format!("max-memory: {e}")))?,
+                    )
+                } else {
+                    Some(self.number(child, v, "max-memory").map_err(|_| {
+                        self.err(
+                            child,
+                            "'max-memory' must be a size like \"500M\", or #null for none",
+                        )
+                    })?)
+                };
+            }
+            "stop-exit-codes" => {
+                let values = self.args(child, &[])?;
+                cfg.stop_exit_codes = match values.as_slice() {
+                    [v] if v.is_null() => Vec::new(),
+                    [] => {
+                        return Err(self.err(
+                            child,
+                            "'stop-exit-codes' needs codes (stop-exit-codes 0 2) or #null for none",
+                        ));
+                    }
+                    values => values
+                        .iter()
+                        .map(|v| self.number::<i32>(child, v, "every stop exit code"))
+                        .collect::<Res<_>>()?,
+                };
+            }
             "restart" => {
-                let keys = ["autorestart", "max-restarts", "min-uptime-ms"];
-                if !self.args(child, &keys)?.is_empty() {
+                let keys = layout.restart;
+                let example = |keys: &[&str]| {
+                    let mut out = String::from(
+                        "restart autorestart=#true max-restarts=15 min-uptime-ms=1000",
+                    );
+                    if keys.contains(&"delay-ms") {
+                        out.push_str(" delay-ms=0");
+                    }
+                    out
+                };
+                if !self.args(child, keys)?.is_empty() {
                     return Err(self.err(
                         child,
-                        "'restart' takes properties: restart autorestart=#true max-restarts=15 min-uptime-ms=1000",
+                        format!("'restart' takes properties: {}", example(keys)),
                     ));
                 }
                 let need = |key: &str| {
                     Self::property(child, key).ok_or_else(|| {
-                        self.err(child, format!(
-                            "'restart' is missing {key}=...; it needs all of: autorestart=#true max-restarts=15 min-uptime-ms=1000"
-                        ))
+                        self.err(
+                            child,
+                            format!(
+                                "'restart' is missing {key}=...; it needs all of: {}",
+                                example(keys).trim_start_matches("restart ")
+                            ),
+                        )
                     })
                 };
                 cfg.restart = RestartPolicy {
                     autorestart: self.boolean(child, need("autorestart")?, "autorestart")?,
                     max_restarts: self.number(child, need("max-restarts")?, "max-restarts")?,
                     min_uptime_ms: self.number(child, need("min-uptime-ms")?, "min-uptime-ms")?,
+                    delay_ms: if keys.contains(&"delay-ms") {
+                        self.number(child, need("delay-ms")?, "delay-ms")?
+                    } else {
+                        0
+                    },
                 };
             }
             other => unreachable!("'{other}' is not in the layout"),
@@ -378,7 +509,7 @@ impl Ctx<'_> {
                 problems.push(self.err(child, format!("'{key}' is given twice")));
                 continue;
             }
-            if let Err(e) = self.setting(child, &mut cfg) {
+            if let Err(e) = self.setting(child, &mut cfg, layout) {
                 problems.push(e);
             }
         }
@@ -415,7 +546,8 @@ impl Ctx<'_> {
                         e.starts_with(**key)
                             || (**key == "restart"
                                 && (e.starts_with("max-restarts")
-                                    || e.starts_with("min-uptime-ms")))
+                                    || e.starts_with("min-uptime-ms")
+                                    || e.starts_with("delay-ms")))
                     })
                     .map_or(node, |(_, n)| n);
                 self.err(at, e)
@@ -435,16 +567,11 @@ impl Ctx<'_> {
             None => Layout {
                 settings: SETTINGS_2,
                 optional: OPTIONAL_IN_0_3,
+                restart: RESTART_3,
             },
-            Some(2) => Layout {
-                settings: SETTINGS_2,
-                optional: &[],
-            },
-            Some(FORMAT) => Layout {
-                settings: SETTINGS,
-                optional: &[],
-            },
-            Some(n) => return Err(self.err(node, format!("format={n} does not exist"))),
+            Some(n) => {
+                Layout::of(n).ok_or_else(|| self.err(node, format!("format={n} does not exist")))?
+            }
         };
         let mut problems = Vec::new();
         let mut block = self.block(node, name, &layout, &mut problems);
@@ -515,13 +642,31 @@ pub fn read_file(text: &str, file_stem: &str) -> Result<(ProcessConfig, bool), S
 }
 
 /// The version of the file format [`to_kdl`] writes.
-pub const FORMAT: u64 = 3;
+pub const FORMAT: u64 = 4;
 
 /// Settings pm3 0.3 left out at their defaults.
 const OPTIONAL_IN_0_3: &[&str] = &["args", "max-log-size-mb"];
 
 /// Settings of a saved `process` block.
 pub const SETTINGS: &[&str] = &[
+    "exec",
+    "args",
+    "cwd",
+    "active",
+    "restart",
+    "stop-exit-codes",
+    "kill-timeout-ms",
+    "max-memory",
+    "cron",
+    "max-log-size-mb",
+    "log-timestamps",
+    "log-dir",
+    "env-file",
+    "infra-file",
+];
+
+/// Settings of `format=3` files (pm3 0.5).
+const SETTINGS_3: &[&str] = &[
     "exec",
     "args",
     "cwd",
@@ -568,24 +713,40 @@ mod tests {
     /// A complete definition, with `replace` swapping one setting line
     /// (`None` drops it).
     fn file(name: &str, replace: Option<(&str, Option<&str>)>) -> String {
+        file_in(FORMAT, name, replace)
+    }
+
+    /// The same in an older format, with only the settings it had.
+    fn file_in(format: u64, name: &str, replace: Option<(&str, Option<&str>)>) -> String {
         let exec = quote(&abs("bin/x").to_string_lossy());
         let cwd = quote(&abs("w").to_string_lossy());
+        let restart = if format >= 4 {
+            "restart autorestart=#true max-restarts=15 min-uptime-ms=1000 delay-ms=0"
+        } else {
+            "restart autorestart=#true max-restarts=15 min-uptime-ms=1000"
+        };
         let lines = [
             ("exec", format!("exec {exec}")),
             ("args", "args \"a b\"".to_string()),
             ("cwd", format!("cwd {cwd}")),
             ("active", "active #true".to_string()),
-            (
-                "restart",
-                "restart autorestart=#true max-restarts=15 min-uptime-ms=1000".to_string(),
-            ),
+            ("restart", restart.to_string()),
+            ("stop-exit-codes", "stop-exit-codes #null".to_string()),
             ("kill-timeout-ms", "kill-timeout-ms 5000".to_string()),
+            ("max-memory", "max-memory #null".to_string()),
+            ("cron", "cron #null".to_string()),
             ("max-log-size-mb", "max-log-size-mb 10".to_string()),
+            ("log-timestamps", "log-timestamps #false".to_string()),
+            ("log-dir", "log-dir #null".to_string()),
             ("env-file", "env-file #null".to_string()),
             ("infra-file", "infra-file #null".to_string()),
         ];
-        let mut out = format!("process \"{name}\" format=3 {{\n");
+        let layout = Layout::of(format).unwrap();
+        let mut out = format!("process \"{name}\" format={format} {{\n");
         for (key, line) in lines {
+            if !layout.settings.contains(&key) {
+                continue;
+            }
             match replace {
                 Some((k, None)) if k == key => continue,
                 Some((k, Some(new))) if k == key => out.push_str(&format!("    {new}\n")),
@@ -617,6 +778,12 @@ mod tests {
         cfg.restart.max_restarts = 2;
         cfg.env_file = Some(abs("srv dir/.env.production"));
         cfg.infra_file = Some(abs("srv\n dir/infra.pm3.kdl"));
+        cfg.stop_exit_codes = vec![0, 2];
+        cfg.max_memory = Some(1536 << 20);
+        cfg.cron = Some("*/5 9 * * mon-fri".into());
+        cfg.log_timestamps = true;
+        cfg.log_dir = Some(abs("var/log/a b"));
+        cfg.restart.delay_ms = 250;
         let text = to_kdl(&cfg);
         assert_eq!(from_kdl(&text).unwrap(), cfg, "{text}");
         cfg.exec_args.clear();
@@ -671,19 +838,17 @@ mod tests {
         assert!(err.contains("missing 'active'"), "{err}");
         // Rewritten files are in the current format and strict.
         let new = to_kdl(&cfg);
-        assert!(new.contains("process \"web\" format=3 id=4 {"), "{new}");
+        assert!(new.contains("process \"web\" format=4 id=4 {"), "{new}");
         assert!(!read_file(&new, "web").unwrap().1);
         let err = from_kdl(&file("web", Some(("args", None)))).unwrap_err();
         assert!(err.contains("missing 'args'"), "{err}");
-        let err = from_kdl(&file("web", None).replace("format=3", "format=4")).unwrap_err();
+        let err = from_kdl(&file("web", None).replace("format=4", "format=5")).unwrap_err();
         assert!(err.contains("newer pm3"), "{err}");
     }
 
     #[test]
     fn format_2_files_are_read_by_their_own_strict_rules() {
-        let v2 = file("web", None)
-            .replace("format=3", "format=2")
-            .replace("    env-file #null\n    infra-file #null\n", "");
+        let v2 = file_in(2, "web", None);
         let (cfg, rewrite) = read_file(&v2, "web").unwrap();
         assert!(!rewrite && cfg.env_file.is_none() && cfg.infra_file.is_none());
         let new = to_kdl(&cfg);
@@ -692,12 +857,100 @@ mod tests {
         // Still strict, and without the settings it never had.
         let err = from_kdl(&v2.replace("    args \"a b\"\n", "")).unwrap_err();
         assert!(err.contains("missing 'args'"), "{err}");
-        let err = from_kdl(&file("web", None).replace("format=3", "format=2")).unwrap_err();
+        let err = from_kdl(&file_in(3, "web", None).replace("format=3", "format=2")).unwrap_err();
         assert!(err.contains("unknown setting 'env-file'"), "{err}");
         // The same two lines missing from a format 3 file are an error.
         let err = from_kdl(&v2.replace("format=2", "format=3")).unwrap_err();
         assert!(err.contains("missing 'env-file', 'infra-file'"), "{err}");
         assert!(from_kdl(&v2.replace("format=2", "format=1")).is_err());
+    }
+
+    #[test]
+    fn format_3_files_are_read_with_the_new_settings_off() {
+        let v3 = file_in(3, "web", None);
+        let (cfg, rewrite) = read_file(&v3, "web").unwrap();
+        assert!(!rewrite, "kept as it is until the next save or apply");
+        assert!(cfg.stop_exit_codes.is_empty() && cfg.max_memory.is_none() && cfg.cron.is_none());
+        assert!(!cfg.log_timestamps && cfg.log_dir.is_none() && cfg.restart.delay_ms == 0);
+        // Written anew, it is a complete format 4 file.
+        let new = to_kdl(&cfg);
+        assert!(
+            new.contains("format=4") && new.contains("    cron #null\n"),
+            "{new}"
+        );
+        assert_eq!(read_file(&new, "web").unwrap(), (cfg, false));
+        // Its own settings are still required, and the new ones are not its own.
+        let err = from_kdl(&file_in(3, "web", Some(("cwd", None)))).unwrap_err();
+        assert!(err.contains("missing 'cwd'"), "{err}");
+        let err = from_kdl(
+            &file_in(3, "web", None).replace("min-uptime-ms=1000", "min-uptime-ms=1000 delay-ms=5"),
+        )
+        .unwrap_err();
+        assert!(err.contains("has no property 'delay-ms'"), "{err}");
+        // A format 4 file without the new lines is not mistaken for format 3.
+        let err = from_kdl(&v3.replace("format=3", "format=4")).unwrap_err();
+        assert!(err.contains("'restart' is missing delay-ms"), "{err}");
+        let fixed = v3
+            .replace("format=3", "format=4")
+            .replace("min-uptime-ms=1000", "min-uptime-ms=1000 delay-ms=0");
+        let err = from_kdl(&fixed).unwrap_err();
+        assert!(
+            err.contains("missing 'stop-exit-codes', 'max-memory', 'cron'"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn new_settings_read_their_values() {
+        let cfg = from_kdl(&file(
+            "web",
+            Some(("max-memory", Some("max-memory 1048576"))),
+        ))
+        .unwrap();
+        assert_eq!(cfg.max_memory, Some(1 << 20));
+        for (key, line, want) in [
+            (
+                "max-memory",
+                "max-memory \"lots\"",
+                "line 9: max-memory: 'lots' is not a size",
+            ),
+            (
+                "max-memory",
+                "max-memory #true",
+                "line 9: 'max-memory' must be a size",
+            ),
+            ("cron", "cron 5", "line 10: 'cron' must be a string"),
+            ("cron", "cron \"61 * * * *\"", "line 10: cron: minute 61"),
+            (
+                "stop-exit-codes",
+                "stop-exit-codes \"0\"",
+                "line 7: every stop exit code must be",
+            ),
+            (
+                "stop-exit-codes",
+                "stop-exit-codes 1 1",
+                "line 7: stop-exit-codes: 1 is given twice",
+            ),
+            (
+                "log-timestamps",
+                "log-timestamps 1",
+                "line 12: log-timestamps must be #true or #false",
+            ),
+            ("log-dir", "log-dir \"\"", "line 13: 'log-dir' is empty"),
+            (
+                "log-dir",
+                "log-dir \"rel\"",
+                "line 13: log-dir must be an absolute path",
+            ),
+            (
+                "restart",
+                "restart autorestart=#true max-restarts=1 min-uptime-ms=1 delay-ms=99999999",
+                "line 6: delay-ms must be at most",
+            ),
+        ] {
+            let err = from_kdl(&file("api", Some((key, Some(line))))).unwrap_err();
+            assert!(err.starts_with(want), "{line}: {err}");
+        }
     }
 
     #[test]
@@ -735,16 +988,16 @@ mod tests {
         let cases = [
             (
                 ("kill-timeout-ms", "kill-timeout-ms 99999999"),
-                "line 7: kill-timeout-ms must be at most",
+                "line 8: kill-timeout-ms must be at most",
             ),
             (
                 ("max-log-size-mb", "max-log-size-mb 0"),
-                "line 8: max-log-size-mb must be 1 to",
+                "line 11: max-log-size-mb must be 1 to",
             ),
             (
                 (
                     "restart",
-                    "restart autorestart=#true max-restarts=20000 min-uptime-ms=1",
+                    "restart autorestart=#true max-restarts=20000 min-uptime-ms=1 delay-ms=0",
                 ),
                 "line 6: max-restarts must be at most",
             ),

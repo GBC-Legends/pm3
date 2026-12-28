@@ -21,6 +21,13 @@ pub const MAX_RESTARTS_LIMIT: u32 = 10_000;
 /// Longest `min-uptime-ms` accepted.
 pub const MAX_MIN_UPTIME_MS: u64 = 86_400_000;
 pub const LOG_ARCHIVES: u32 = 5;
+/// Longest `delay-ms` before a restart.
+pub const MAX_RESTART_DELAY_MS: u64 = 3_600_000;
+/// Smallest and largest `max-memory`.
+pub const MIN_MAX_MEMORY: u64 = 1024 * 1024;
+pub const MAX_MAX_MEMORY: u64 = 1 << 50;
+/// Most `stop-exit-codes`.
+pub const MAX_STOP_EXIT_CODES: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -62,6 +69,24 @@ pub struct ProcessConfig {
     /// `None`: started by hand, `pm3 apply` leaves it alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub infra_file: Option<PathBuf>,
+    /// Exit codes that mean "done": the process is not restarted and shows
+    /// as stopped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stop_exit_codes: Vec<i32>,
+    /// Restart when the memory of the whole process tree stays above this
+    /// many bytes for three samples in a row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_memory: Option<u64>,
+    /// Restart a running process on this schedule (see [`crate::cron`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cron: Option<String>,
+    /// Start every line in the log files with the local time (ISO 8601).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub log_timestamps: bool,
+    /// Directory for `stdout.log`, `stderr.log` and their archives instead
+    /// of `~/.pm3/processes/NAME`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -76,6 +101,10 @@ pub struct RestartPolicy {
     /// A run shorter than this counts as a failed start.
     #[serde(default = "default_min_uptime")]
     pub min_uptime_ms: u64,
+    /// Wait at least this long before each automatic restart (the crash
+    /// backoff wins when it is longer).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub delay_ms: u64,
 }
 
 impl Default for RestartPolicy {
@@ -84,12 +113,19 @@ impl Default for RestartPolicy {
             autorestart: true,
             max_restarts: DEFAULT_MAX_RESTARTS,
             min_uptime_ms: DEFAULT_MIN_UPTIME_MS,
+            delay_ms: 0,
         }
     }
 }
 
 fn default_true() -> bool {
     true
+}
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 fn default_kill_timeout() -> u64 {
     DEFAULT_KILL_TIMEOUT_MS
@@ -121,6 +157,11 @@ impl ProcessConfig {
             kill_timeout_ms: DEFAULT_KILL_TIMEOUT_MS,
             env_file: None,
             infra_file: None,
+            stop_exit_codes: Vec::new(),
+            max_memory: None,
+            cron: None,
+            log_timestamps: false,
+            log_dir: None,
         }
     }
 
@@ -163,6 +204,26 @@ impl ProcessConfig {
                 self.restart.min_uptime_ms
             ));
         }
+        if self.restart.delay_ms > MAX_RESTART_DELAY_MS {
+            found.push(format!(
+                "delay-ms must be at most {MAX_RESTART_DELAY_MS} (1 hour), not {}",
+                self.restart.delay_ms
+            ));
+        }
+        found.extend(validate_stop_exit_codes(&self.stop_exit_codes).err());
+        if let Some(bytes) = self.max_memory {
+            found.extend(validate_max_memory(bytes).err());
+        }
+        if let Some(cron) = &self.cron {
+            found.extend(
+                crate::cron::Cron::parse(cron)
+                    .err()
+                    .map(|e| format!("cron: {e}")),
+            );
+        }
+        if let Some(p) = &self.log_dir {
+            found.extend(absolute("log-dir", p).err());
+        }
         if let Some(p) = &self.env_file {
             found.extend(absolute("env-file", p).err());
         }
@@ -189,6 +250,77 @@ pub fn max_log_bytes(max_log_size: Option<u64>) -> u64 {
         .filter(|mb| *mb > 0)
         .unwrap_or(DEFAULT_MAX_LOG_SIZE_MB)
         .saturating_mul(1024 * 1024)
+}
+
+/// `stop-exit-codes`: 0 to 255, each once, at most [`MAX_STOP_EXIT_CODES`].
+pub fn validate_stop_exit_codes(codes: &[i32]) -> Result<(), String> {
+    if let Some(bad) = codes.iter().find(|c| !(0..=255).contains(*c)) {
+        return Err(format!(
+            "stop-exit-codes: {bad} is not an exit code (0 to 255)"
+        ));
+    }
+    if codes.len() > MAX_STOP_EXIT_CODES {
+        return Err(format!(
+            "stop-exit-codes: at most {MAX_STOP_EXIT_CODES} codes"
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    if let Some(dup) = codes.iter().find(|c| !seen.insert(**c)) {
+        return Err(format!("stop-exit-codes: {dup} is given twice"));
+    }
+    Ok(())
+}
+
+pub fn validate_max_memory(bytes: u64) -> Result<(), String> {
+    if !(MIN_MAX_MEMORY..=MAX_MAX_MEMORY).contains(&bytes) {
+        return Err(format!(
+            "max-memory must be between 1M and 1P, not {}",
+            format_size(bytes)
+        ));
+    }
+    Ok(())
+}
+
+/// `500M`, `1G`, `512K`, `1.5G` or bytes: a size in bytes (K, M, G, T, P are
+/// powers of 1024, as in PM2; `MB`, `MiB` mean the same as `M`).
+pub fn parse_size(text: &str) -> Result<u64, String> {
+    let t = text.trim();
+    let bad = || format!("'{text}' is not a size; write it like 500M or 1G");
+    let split = t
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(t.len());
+    let (num, unit) = t.split_at(split);
+    let unit = unit.trim().to_ascii_uppercase();
+    let power = match unit.trim_end_matches("IB").trim_end_matches('B') {
+        "" => 0,
+        "K" => 1,
+        "M" => 2,
+        "G" => 3,
+        "T" => 4,
+        "P" => 5,
+        _ => return Err(bad()),
+    };
+    if num.is_empty() {
+        return Err(bad());
+    }
+    let scale = 1024f64.powi(power);
+    let n: f64 = num.parse().map_err(|_| bad())?;
+    let bytes = (n * scale).round();
+    if !bytes.is_finite() || bytes < 0.0 || bytes > u64::MAX as f64 {
+        return Err(bad());
+    }
+    Ok(bytes as u64)
+}
+
+/// The shortest exact form [`parse_size`] reads back: `500M`, `1536K`, `100`.
+pub fn format_size(bytes: u64) -> String {
+    for (unit, power) in [("P", 5), ("T", 4), ("G", 3), ("M", 2), ("K", 1)] {
+        let scale = 1u64 << (10 * power);
+        if bytes >= scale && bytes.is_multiple_of(scale) {
+            return format!("{}{unit}", bytes / scale);
+        }
+    }
+    bytes.to_string()
 }
 
 /// Variable names must be non-empty and free of `=` and NUL; values free of NUL.
@@ -311,6 +443,70 @@ mod tests {
         assert_eq!(back, cfg);
         cfg.env.insert("A=B".into(), "x".into());
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn sizes() {
+        for (text, bytes) in [
+            ("500M", 500 << 20),
+            ("1G", 1 << 30),
+            ("1.5G", 3 << 29),
+            ("512k", 512 << 10),
+            ("200MB", 200 << 20),
+            ("2GiB", 2 << 30),
+            ("1048576", 1 << 20),
+        ] {
+            assert_eq!(parse_size(text), Ok(bytes), "{text}");
+        }
+        for bad in ["", "M", "500 megs", "-1M", "1X", "1.2.3G"] {
+            let err = parse_size(bad).unwrap_err();
+            assert!(err.contains("write it like 500M"), "{bad}: {err}");
+        }
+        assert_eq!(format_size(500 << 20), "500M");
+        assert_eq!(format_size(1536 << 10), "1536K");
+        assert_eq!(format_size(1 << 30), "1G");
+        assert_eq!(format_size(100), "100");
+        assert!(validate_max_memory(1 << 19).is_err());
+    }
+
+    #[test]
+    fn new_settings_are_checked() {
+        let mut cfg = ProcessConfig::new("a".into(), abs("x"), abs("y"), vec![]);
+        cfg.stop_exit_codes = vec![0, 2];
+        cfg.cron = Some("0 3 * * *".into());
+        cfg.max_memory = Some(500 << 20);
+        cfg.log_dir = Some(abs("var/log/a"));
+        cfg.restart.delay_ms = 1000;
+        assert_eq!(cfg.problems(), Vec::<String>::new());
+        cfg.stop_exit_codes = vec![0, 0, 300];
+        cfg.cron = Some("0 3 * *".into());
+        cfg.log_dir = Some("rel".into());
+        cfg.restart.delay_ms = MAX_RESTART_DELAY_MS + 1;
+        let problems = cfg.problems();
+        for want in [
+            "stop-exit-codes: 300",
+            "cron: a schedule has 5 fields",
+            "log-dir must be",
+            "delay-ms must be",
+        ] {
+            assert!(
+                problems.iter().any(|p| p.starts_with(want)),
+                "{want}: {problems:?}"
+            );
+        }
+        // A 0.5 daemon reads what a 0.6 CLI sends when nothing new is set.
+        let plain = ProcessConfig::new("a".into(), abs("x"), abs("y"), vec![]);
+        let json = serde_json::to_string(&plain).unwrap();
+        for key in [
+            "stop_exit_codes",
+            "max_memory",
+            "cron",
+            "log_timestamps",
+            "log_dir",
+            "delay_ms",
+        ] {
+            assert!(!json.contains(key), "{key} in {json}");
+        }
     }
 
     #[test]

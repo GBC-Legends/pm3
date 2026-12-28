@@ -13,7 +13,7 @@ pm3 monit
 `pm3 monit` (or `pm3 monitor`) opens a full-screen dashboard in your terminal. It shows:
 
 - **Processes** — every process with its status, CPU and memory; the selected one drives the other panels.
-- **CPU** and **Memory** — charts of the last 30 seconds for the selected process, with the current value in the title.
+- **CPU** and **Memory** — charts of the last 30 seconds for the selected process, with the current value in the title. They count the whole [process tree](/docs/process-management/list/#cpu-and-memory): the program and every process it started.
 - **Details** — status, PID, uptime, restarts, CPU, memory, user and last exit code.
 - **Logs** — the last 200 lines and then new output as it arrives. Long lines wrap; timestamps are dimmed, level words such as `ERROR` and `WARN` are coloured, and lines from stderr are marked with a red bar on the left.
 

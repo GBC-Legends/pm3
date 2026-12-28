@@ -64,13 +64,23 @@ pub fn run(files: Vec<PathBuf>) -> Result<()> {
                         .iter()
                         .map(|c| c.proc_name.as_str())
                         .collect();
-                    results
-                        .push(serde_json::json!({ "file": path, "ok": true, "processes": names }));
+                    results.push(serde_json::json!({
+                        "file": path, "ok": true, "processes": names, "format_3": infra.outdated,
+                    }));
                     if !ui::json() {
+                        let mut note = format!("infra file · {}", names.join(", "));
+                        if !infra.outdated.is_empty() {
+                            note.push_str(&format!(
+                                " · format=3: {} (rewrite: pm3 export {} --only {} --force)",
+                                infra.outdated.join(", "),
+                                shown,
+                                infra.outdated.join(",")
+                            ));
+                        }
                         println!(
                             "{} {shown}  {}",
                             ui::paint(ui::OK, Color::Green),
-                            ui::dim(format!("infra file · {}", names.join(", ")))
+                            ui::dim(note)
                         );
                     }
                 }
@@ -88,17 +98,18 @@ pub fn run(files: Vec<PathBuf>) -> Result<()> {
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or_default();
-        let parsed = std::fs::read_to_string(path)
-            .map_err(|e| e.to_string())
-            .and_then(|t| kdl_config::read_file(&t, stem))
-            .and_then(
-                |(cfg, legacy)| match cfg.id.and_then(|id| ids.get(&id).map(|o| (id, o))) {
-                    Some((id, other)) => Err(format!(
-                        "id={id} is also used by {other}; one of them gets a new id on revive"
-                    )),
-                    None => Ok((cfg, legacy)),
-                },
-            );
+        let text = std::fs::read_to_string(path).map_err(|e| e.to_string());
+        let older = text.as_deref().ok().and_then(format_of).filter(|f| *f < 4);
+        let parsed =
+            text.and_then(|t| kdl_config::read_file(&t, stem))
+                .and_then(|(cfg, legacy)| {
+                    match cfg.id.and_then(|id| ids.get(&id).map(|o| (id, o))) {
+                        Some((id, other)) => Err(format!(
+                            "id={id} is also used by {other}; one of them gets a new id on revive"
+                        )),
+                        None => Ok((cfg, legacy)),
+                    }
+                });
         match parsed {
             Ok((cfg, legacy)) => {
                 if let Some(id) = cfg.id {
@@ -115,6 +126,11 @@ pub fn run(files: Vec<PathBuf>) -> Result<()> {
                     .to_string();
                     if legacy {
                         state.push_str(" · pm3 0.3 format, rewritten when the daemon loads it");
+                    } else if let Some(f) = older {
+                        let by = if f == 3 { "0.5" } else { "0.4" };
+                        state.push_str(&format!(
+                            " · format={f} (pm3 {by}), written as format=4 at the next save or apply"
+                        ));
                     }
                     println!(
                         "{} {shown}  {}",
@@ -154,4 +170,15 @@ pub fn run(files: Vec<PathBuf>) -> Result<()> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+/// The `format=N` of the first `process` line, if any.
+fn format_of(text: &str) -> Option<u32> {
+    let line = text
+        .lines()
+        .map(str::trim_start)
+        .find(|l| l.starts_with("process "))?;
+    let rest = &line[line.find("format=")? + "format=".len()..];
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
 }

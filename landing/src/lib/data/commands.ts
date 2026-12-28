@@ -128,6 +128,53 @@ export const COMMANDS: CommandSpec[] = [
 				help: 'Do not restart the program when it exits on its own.'
 			},
 			{
+				flag: '--max-restarts',
+				value: 'N',
+				kind: 'number',
+				placeholder: '5',
+				help: 'Give up after this many quick crashes in a row and mark the process errored. Default 15.'
+			},
+			{
+				flag: '--restart-delay',
+				value: 'DURATION',
+				kind: 'text',
+				placeholder: '5s',
+				help: 'Wait at least this long before each automatic restart, e.g. 5s. Default 0, at most 1h.'
+			},
+			{
+				flag: '--stop-exit-codes',
+				value: 'CODE...',
+				kind: 'text',
+				placeholder: '0,2',
+				help: 'Exit codes that mean "done": not restarted, shown as stopped. Write 0 2 or 0,2.'
+			},
+			{
+				flag: '--max-memory',
+				value: 'SIZE',
+				kind: 'text',
+				placeholder: '500M',
+				help: 'Restart when the whole process tree stays above this memory for 3 samples in a row, e.g. 500M or 1G.'
+			},
+			{
+				flag: '--cron',
+				value: 'SCHEDULE',
+				kind: 'text',
+				placeholder: '0 3 * * *',
+				help: 'Restart a running process on this schedule, in server time. "0 3 * * *" is every night at 3:00.'
+			},
+			{
+				flag: '--log-timestamps',
+				kind: 'flag',
+				help: 'Start every line in the log files with the local time, so pm3 logs --since is exact.'
+			},
+			{
+				flag: '--log-dir',
+				value: 'DIR',
+				kind: 'text',
+				placeholder: '/srv/api/logs',
+				help: 'Keep stdout.log, stderr.log and their archives in this directory instead of ~/.pm3/processes/NAME.'
+			},
+			{
 				flag: '--kill-timeout',
 				value: 'DURATION',
 				kind: 'text',
@@ -145,7 +192,9 @@ export const COMMANDS: CommandSpec[] = [
 			{ command: 'pm3 start server.js --port 3000', note: '--port 3000 goes to server.js' },
 			{ command: 'pm3 start --name worker ./bin/worker --queue emails', note: 'Binary with its own flags' },
 			{ command: 'pm3 start --interpreter /opt/venv/bin/python app.py', note: 'Python from a virtualenv' },
-			{ command: 'pm3 start --name api -e PORT=3000 --cwd /srv/api server.js', note: 'With a variable and a working directory' }
+			{ command: 'pm3 start --name api -e PORT=3000 --cwd /srv/api server.js', note: 'With a variable and a working directory' },
+			{ command: 'pm3 start server.js --max-memory 500M --cron "0 3 * * *"', note: 'Memory limit and a nightly restart' },
+			{ command: 'pm3 start job.sh --stop-exit-codes 0 --restart-delay 5s', note: 'Exit 0 means done; at least 5s between restarts' }
 		],
 		docs: '/docs/process-management/start/'
 	},
@@ -220,7 +269,7 @@ export const COMMANDS: CommandSpec[] = [
 		group: 'Processes',
 		summary: 'Show the details of one process.',
 		details:
-			'Prints status, PID, restarts, last exit code, CPU and memory, the command line, working directory, the names of its environment variables (not their values), its .env file, restart settings and log files.',
+			'Prints status, PID, restarts, last exit and the reason of the last restart, CPU and memory of the whole process tree (and of the first process), the command line, working directory, the names of its environment variables (not their values), its .env file, restart settings, memory limit, cron schedule with its next run, and log files.',
 		args: [
 			{
 				name: 'TARGET',
@@ -235,12 +284,26 @@ export const COMMANDS: CommandSpec[] = [
 		docs: '/docs/reference/cli/#pm3-describe'
 	},
 	{
+		name: 'reset',
+		aliases: [],
+		group: 'Processes',
+		summary: 'Set the restart counters back to zero.',
+		details: `Clears the restart count shown in pm3 list and the count of quick crashes that leads to errored. Nothing is started, stopped or restarted. A daemon older than 0.6 does not know it and is reported with a hint to restart it. ${BATCH}`,
+		args: [targets('Names, IDs, or all.')],
+		options: [],
+		examples: [
+			{ command: 'pm3 reset api', note: 'After fixing a crash loop' },
+			{ command: 'pm3 reset all', note: 'Every process' }
+		],
+		docs: '/docs/process-management/stop-and-restart/#reset'
+	},
+	{
 		name: 'logs',
 		aliases: [],
 		group: 'Logs and monitoring',
 		summary: 'Print recent log lines and follow new output.',
 		details:
-			'Each line is prefixed with the process name and │, in a colour that stays the same for each process; stderr lines are marked with a red ┃. Press Ctrl+C to stop following. With no targets, every process is shown.',
+			'Each line is prefixed with the process name and │, in a colour that stays the same for each process; stderr lines are marked with a red ┃. Press Ctrl+C to stop following. With no targets, every process is shown. With --since or --grep it searches the current files and their gzip archives instead, prints the matching lines and exits.',
 		args: [targets('Names or IDs. Leave empty for every process.', false)],
 		options: [
 			{
@@ -260,11 +323,27 @@ export const COMMANDS: CommandSpec[] = [
 			{ flag: '--err', kind: 'flag', help: 'Only stderr.' },
 			{ flag: '--out', kind: 'flag', help: 'Only stdout.' },
 			{ flag: '--nostream', kind: 'flag', help: 'Print the past lines and exit instead of following.' },
-			{ flag: '--raw', kind: 'flag', help: 'Lines only, without the name prefix.' }
+			{ flag: '--raw', kind: 'flag', help: 'Lines only, without the name prefix.' },
+			{
+				flag: '--since',
+				value: 'DURATION',
+				kind: 'text',
+				placeholder: '2h',
+				help: 'Search: lines of the last 30s, 15m, 2h or 7d, archives included. Exact with --log-timestamps, approximate without.'
+			},
+			{
+				flag: '--grep',
+				value: 'TEXT',
+				kind: 'text',
+				placeholder: 'error',
+				help: 'Search: lines that contain TEXT, in the current files and the gzip archives.'
+			},
+			{ flag: '--ignore-case', short: '-i', kind: 'flag', help: 'With --grep: ignore case.' }
 		],
 		examples: [
 			{ command: 'pm3 logs api -n 100', note: 'Last 100 lines, then follow' },
 			{ command: 'pm3 logs api --err --nostream', note: 'Recent errors, then exit' },
+			{ command: 'pm3 logs api --since 2h --grep error', note: 'Search the files and archives' },
 			{ command: 'pm3 logs', note: 'Everything' }
 		],
 		docs: '/docs/monitoring/logs/'
@@ -298,7 +377,7 @@ export const COMMANDS: CommandSpec[] = [
 		group: 'Logs and monitoring',
 		summary: 'Print recent CPU and memory samples for one process.',
 		details:
-			'The daemon records one sample per second and keeps 24 hours of history in a fixed-size file per process, ~/.pm3/processes/NAME/metrics.pm3m. Prints one row per sample with the time (UTC), CPU and memory with small bars, and a footer with the average and peak.',
+			'The daemon records one sample per second for the whole process tree and keeps 24 hours of history in a fixed-size file per process, ~/.pm3/processes/NAME/metrics.pm3m. Prints one row per sample with the time (UTC), CPU and memory with small bars, and a footer with the average and peak.',
 		args: [
 			{
 				name: 'TARGET',
@@ -366,6 +445,38 @@ export const COMMANDS: CommandSpec[] = [
 			{ command: 'pm3 check ~/.pm3/configs/api.kdl', note: 'One file after editing it' }
 		],
 		docs: '/docs/process-management/save-and-revive/'
+	},
+	{
+		name: 'init',
+		aliases: [],
+		group: 'Projects',
+		summary: 'Write infra.pm3.kdl by answering a few questions.',
+		details:
+			'Looks at the project (package.json scripts, Python, Cargo, Go, executable scripts) and asks: the process name, what to run, restarts, a memory limit, a restart schedule and the variables file. Each answer is checked on the spot, as pm3 apply would. Then it shows the whole file and the plan of pm3 apply --dry-run, and writes and applies it if you say so. If the file exists, it adds a process or changes one.',
+		args: [
+			{
+				name: 'FILE',
+				kind: 'word',
+				required: false,
+				placeholder: 'infra.pm3.kdl',
+				help: 'The file to write. Default: infra.pm3.kdl in the current directory.'
+			}
+		],
+		options: [
+			{ flag: '--add', kind: 'flag', help: 'Go straight to adding a process to the file that exists.' },
+			{
+				flag: '--yes',
+				short: '-y',
+				kind: 'flag',
+				help: 'Ask nothing: the first command found and every default, then write the file and apply it.'
+			}
+		],
+		examples: [
+			{ command: 'pm3 init', note: 'Answer the questions' },
+			{ command: 'pm3 init --add', note: 'One more process in the file' },
+			{ command: 'pm3 init --yes', note: 'Every default, no questions' }
+		],
+		docs: '/docs/process-management/infra-file/#start-with-pm3-init'
 	},
 	{
 		name: 'apply',
@@ -437,7 +548,7 @@ export const COMMANDS: CommandSpec[] = [
 		group: 'Moving from PM2',
 		summary: 'Move processes from PM2 to pm3, one at a time.',
 		details:
-			'Reads the apps from pm2 jlist (or a PM2 dump file), shows what will be created and asks once. Then, for each app: stops it in PM2, starts it under pm3 with the same command, directory and environment, and watches the first second. If it fails, pm3 removes it again and restarts it in PM2. At the end pm3 saves the new list.',
+			'Reads the apps from pm2 jlist (or a PM2 dump file), shows what will be created and asks once. max_memory_restart, cron_restart, restart_delay and stop_exit_codes are carried over. Then, for each app: stops it in PM2, starts it under pm3 with the same command, directory and environment, and watches the first second. If it fails, pm3 removes it again and restarts it in PM2. At the end pm3 saves the new list.',
 		args: [
 			{
 				name: 'APPS...',

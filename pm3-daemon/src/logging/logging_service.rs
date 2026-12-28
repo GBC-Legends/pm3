@@ -15,6 +15,7 @@ use crate::logging::logging_instance::{LogMsg, LoggingInstance};
 use crate::logging::logging_rotator::LogFile;
 use crate::logging::logging_subscription::{LoggingSubscription, LoggingSubscriptionAction};
 use crate::logging::{LogChunk, ProcLogMeta, StreamKind};
+use crate::models::pm3_config::PmProcessConfig;
 use crate::utils::pm3_safe_dir;
 
 pub struct LoggingService;
@@ -47,6 +48,41 @@ struct Partial {
     since: Option<Instant>,
 }
 type Partials = HashMap<(u64, StreamKind), Partial>;
+/// Streams whose last byte written was not a newline.
+type MidLine = HashSet<(u64, StreamKind)>;
+
+/// Output as it goes into the files: a line from pm3 starts on a line of its
+/// own, and with `log-timestamps` each line starts with the local time.
+fn shape_output(mid_line: &mut MidLine, msg: &LogMsg, timestamps: bool) -> Vec<u8> {
+    let key = (msg.idx, msg.stream);
+    let mut at_start = !mid_line.contains(&key);
+    let mut out = Vec::with_capacity(msg.bytes.len() + 40);
+    if msg.note && !at_start {
+        out.push(b'\n');
+        at_start = true;
+    }
+    if timestamps {
+        let stamp = format!("{} ", pm3_common::time::local_iso8601(unix_ms() as i64));
+        for line in msg.bytes.split_inclusive(|&b| b == b'\n') {
+            if at_start {
+                out.extend_from_slice(stamp.as_bytes());
+            }
+            out.extend_from_slice(line);
+            at_start = line.ends_with(b"\n");
+        }
+    } else {
+        out.extend_from_slice(&msg.bytes);
+        if !msg.bytes.is_empty() {
+            at_start = msg.bytes.ends_with(b"\n");
+        }
+    }
+    if at_start {
+        mid_line.remove(&key);
+    } else {
+        mid_line.insert(key);
+    }
+    out
+}
 
 fn unix_ms() -> u128 {
     SystemTime::now()
@@ -146,34 +182,65 @@ impl LoggingService {
         }
     }
 
+    /// The directory of a process's logs: its `log-dir`, or
+    /// `~/.pm3/processes/NAME`.
+    pub fn log_dir(cfg: &PmProcessConfig) -> PathBuf {
+        cfg.log_dir.clone().unwrap_or_else(|| {
+            pm3_safe_dir::pm3_home_dir_safe()
+                .join("processes")
+                .join(&cfg.proc_name)
+        })
+    }
+
     /// Where a process's current stdout and stderr logs are.
-    pub fn log_paths(proc_name: &str) -> (PathBuf, PathBuf) {
-        let logs_dir = pm3_safe_dir::pm3_home_dir_safe()
-            .join("processes")
-            .join(proc_name);
+    pub fn log_paths(cfg: &PmProcessConfig) -> (PathBuf, PathBuf) {
+        let logs_dir = Self::log_dir(cfg);
         (logs_dir.join("stdout.log"), logs_dir.join("stderr.log"))
     }
 
-    fn init_paths(
-        idx: u64,
-        proc_name: &str,
-        max_log_size: Option<u64>,
-    ) -> std::io::Result<(PathBuf, PathBuf)> {
+    /// Writes a line from pm3 into a process's stdout log (and to whoever
+    /// follows it).
+    pub async fn note(idx: u64, text: &str) {
+        let tx = GLOBAL_TX
+            .get()
+            .and_then(|tx| tx.lock().ok().and_then(|tx| tx.clone()));
+        if let Some(tx) = tx {
+            let _ = tx
+                .send(LogMsg {
+                    idx,
+                    stream: StreamKind::Stdout,
+                    bytes: format!("{text}\n").into_bytes(),
+                    note: true,
+                })
+                .await;
+        }
+    }
+
+    fn timestamps(idx: u64) -> bool {
+        IDX_TO_META
+            .get()
+            .and_then(|m| m.lock().ok())
+            .and_then(|m| m.get(&idx).map(|meta| meta.timestamps))
+            .unwrap_or(false)
+    }
+
+    fn init_paths(idx: u64, cfg: &PmProcessConfig) -> std::io::Result<(PathBuf, PathBuf)> {
         let mut map = IDX_TO_META
             .get()
             .ok_or_else(|| std::io::Error::other("log service is not initialized"))?
             .lock()
             .map_err(|_| std::io::Error::other("log path registry poisoned"))?;
 
-        let (stdout_path, stderr_path) = Self::log_paths(proc_name);
+        let (stdout_path, stderr_path) = Self::log_paths(cfg);
 
         map.insert(
             idx,
             ProcLogMeta {
-                proc_name: proc_name.to_string(),
+                proc_name: cfg.proc_name.clone(),
                 stdout_path: stdout_path.clone(),
                 stderr_path: stderr_path.clone(),
-                max_log_size,
+                max_log_size: cfg.max_log_size,
+                timestamps: cfg.log_timestamps,
             },
         );
         Ok((stdout_path, stderr_path))
@@ -467,6 +534,7 @@ impl LoggingService {
         let mut subs: Vec<LoggingSubscription> = Vec::new();
         let mut partials: Partials = HashMap::new();
         let mut partial_due: Option<Instant> = None;
+        let mut mid_line: MidLine = HashSet::new();
 
         loop {
             tokio::select! {
@@ -477,7 +545,15 @@ impl LoggingService {
                 }
                 msg = rx.recv() => {
                     match msg {
-                        Some(msg) => {
+                        Some(mut msg) => {
+                            let timestamps = Self::timestamps(msg.idx);
+                            if msg.note || timestamps {
+                                msg.bytes = shape_output(&mut mid_line, &msg, timestamps);
+                            } else if msg.bytes.ends_with(b"\n") {
+                                mid_line.remove(&(msg.idx, msg.stream));
+                            } else if !msg.bytes.is_empty() {
+                                mid_line.insert((msg.idx, msg.stream));
+                            }
                             let n = msg.bytes.len() as u64;
 
                             let act = activity_15s.entry(msg.idx).or_insert((0,0));
@@ -553,6 +629,7 @@ impl LoggingService {
                             file_cache.remove(&idx);
                             activity_15s.remove(&idx);
                             partials.retain(|(i, _), _| *i != idx);
+                            mid_line.retain(|(i, _)| *i != idx);
                             Self::forget_paths(idx);
                             // Dropping a reader's sender ends its stream.
                             subs.retain_mut(|sub| !(sub.programs.remove(&idx) && sub.programs.is_empty()));
@@ -641,17 +718,17 @@ impl LoggingService {
         GLOBAL_TX.get().unwrap().lock().unwrap().take();
     }
 
-    pub fn get_logging_pair(
-        idx: u64,
-        proc_name: &str,
-        max_log_size: Option<u64>,
-    ) -> std::io::Result<(Stdio, Stdio)> {
+    pub fn get_logging_pair(idx: u64, cfg: &PmProcessConfig) -> std::io::Result<(Stdio, Stdio)> {
         let tx = GLOBAL_TX
             .get()
             .and_then(|tx| tx.lock().ok().and_then(|tx| tx.clone()))
             .ok_or_else(|| std::io::Error::other("log service is not running"))?;
 
-        let (stdout_path, stderr_path) = Self::init_paths(idx, proc_name, max_log_size)?;
+        let (stdout_path, stderr_path) = Self::init_paths(idx, cfg)?;
+        // A wrong log-dir is an error now, not later in the log writer.
+        if let Some(dir) = stdout_path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
         // Finish any rotation a previous daemon left half-done.
         crate::logging::logging_rotator::queue_archive(&stdout_path);
         crate::logging::logging_rotator::queue_archive(&stderr_path);
@@ -758,6 +835,39 @@ mod tests {
         let long = vec![b'x'; CHUNK_SIZE + 1];
         frame_output(&mut subs, &mut partials, 1, out, &long, t0);
         assert_eq!(texts(&mut rx)[0].len(), CHUNK_SIZE + 1);
+    }
+
+    fn msg(bytes: &[u8], note: bool) -> LogMsg {
+        LogMsg {
+            idx: 1,
+            stream: StreamKind::Stdout,
+            bytes: bytes.to_vec(),
+            note,
+        }
+    }
+
+    #[test]
+    fn timestamps_start_every_line_and_notes_their_own() {
+        let mut mid = MidLine::new();
+        let out = shape_output(&mut mid, &msg(b"a\nb", false), true);
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.split('\n').collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        for (line, want) in lines.iter().zip(["a", "b"]) {
+            let ts = pm3_common::time::parse_iso8601(line);
+            assert!(ts.is_some(), "{line}");
+            assert!(line.ends_with(&format!(" {want}")), "{line}");
+        }
+        // The rest of "b" gets no new stamp; the next line does.
+        let out = shape_output(&mut mid, &msg(b"c\nd\n", false), true);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with("c\n2"), "{text}");
+        assert!(!mid.contains(&(1, StreamKind::Stdout)));
+        // A note after an unfinished line starts one of its own.
+        let mut mid = MidLine::new();
+        shape_output(&mut mid, &msg(b"prompt> ", false), false);
+        let out = shape_output(&mut mid, &msg(b"[pm3] restarted: x\n", true), false);
+        assert_eq!(out, b"\n[pm3] restarted: x\n");
     }
 
     #[tokio::test]

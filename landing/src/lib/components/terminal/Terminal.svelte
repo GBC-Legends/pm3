@@ -27,7 +27,7 @@
 	import { Pm3Sim, type Line, type Token } from '#lib/terminal/engine.ts';
 
 	let {
-		suggestions = ['pm3 list', 'pm3 start --name ml app.py', 'pm3 logs api -n 5', 'pm3 help start'],
+		suggestions = ['pm3 list', 'pm3 start --name ml app.py', 'pm3 logs api -n 5', 'pm3 init', 'pm3 help start'],
 		height = 'h-[26rem]',
 		showExplain = true,
 		autofocus = false

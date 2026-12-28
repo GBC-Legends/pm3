@@ -12,11 +12,24 @@ The full list of shipped work is on the [roadmap page](/roadmap/). Follow the [G
 
 In release order, without dates.
 
-- **0.6.0, reliability**: CPU and memory of the whole process tree, `max-memory` restarts, `cron` restarts, `--max-restarts`, `--restart-delay` and `--stop-exit-codes`, `pm3 reset`, `pm3 logs --since --grep` across archives, timestamps in log files.
 - **0.7.0, zero downtime**: several instances (`-i 4`), readiness checks (TCP, HTTP, ready signal), rolling `pm3 reload`, cluster for Node.js, watch mode, groups (`@api`) and `pm3 scale`.
 - **0.8.0, alerts and metrics**: crash notifications (webhook, Telegram, Slack), Prometheus export with a Grafana dashboard, health checks and alert rules, a year of minute averages.
 - **Platforms**: `pm3 run` in containers, macOS (launchd), Windows service, OpenRC.
 - **Later**: `pm3-web`, a panel for many servers.
+
+## 0.6.0
+
+Restarts you can control and numbers you can trust. See [Starting processes](/docs/process-management/start/#automatic-restarts) and [Logs](/docs/monitoring/logs/).
+
+- **The whole process tree**: CPU and memory in `pm3 list`, `pm3 metrics` and `pm3 monit` add up the process and everything it started, so `npm start` or a shell wrapper shows what the app really uses. `pm3 describe` shows the first process apart.
+- **Memory limit**: `--max-memory 500M` restarts a process whose tree stays above the limit for 3 samples in a row.
+- **Restarts on a schedule**: `--cron "0 3 * * *"`, in server time, with lists, ranges, steps, names and `@daily`.
+- **Restart policy**: `--max-restarts`, `--restart-delay`, `--stop-exit-codes 0 2`, and `pm3 reset` to clear the counters. Every restart records its reason, shown in `pm3 describe` and written to the log.
+- **Log search**: `pm3 logs NAME --since 2h --grep error` searches the current files and the gzip archives. `--log-timestamps` writes the local time at the start of each line; `--log-dir` puts the files where you want them.
+- **`pm3 init`** writes `infra.pm3.kdl` by asking a few questions, shows the file and the plan, and applies it. See [Start with pm3 init](/docs/process-management/infra-file/#start-with-pm3-init).
+- **`format=4` files** with the new settings, every one required. `format=3` and `format=2` files are still read; see [Updating](/docs/getting-started/updating/#updating-from-05-to-06).
+- **`pm3 import`** now carries over `max_memory_restart`, `cron_restart`, `restart_delay` and `stop_exit_codes` from PM2.
+- **Fixed**: at shutdown the daemon gave every process 10 seconds, whatever its `kill-timeout-ms`. Now each gets its own, and systemd is asked to wait that long.
 
 ## 0.5.0
 

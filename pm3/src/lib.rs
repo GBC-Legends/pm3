@@ -5,7 +5,7 @@ mod utils;
 
 use crate::tcp_connector::Result;
 use crate::tcp_connector::{
-    apply, batch, check, describe, export, import, logs, metrics, monitor, start, status,
+    apply, batch, check, describe, export, import, init, logs, metrics, monitor, start, status,
 };
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use pm3_common::protocol::{Command, ErrorReport};
@@ -64,12 +64,16 @@ pub enum Commands {
     /// Empty the log files of processes
     #[command(alias = "clear")]
     Flush(TargetArgs),
+    /// Count restarts from zero again (the processes are not touched)
+    Reset(TargetArgs),
     /// Save every process definition to ~/.pm3/configs (one KDL file each)
     #[command(alias = "dump")]
     Save,
     /// Replace the running set with the saved definitions
     #[command(alias = "resurrect")]
     Revive,
+    /// Write infra.pm3.kdl step by step: what to run, restarts, limits, schedule
+    Init(InitArgs),
     /// Make the processes match infra.pm3.kdl: show the plan, then carry it out
     Apply(ApplyArgs),
     /// Write infra.pm3.kdl from the processes pm3 has now
@@ -120,6 +124,27 @@ pub struct StartArgs {
     /// Do not restart the program when it exits on its own
     #[arg(long)]
     no_autorestart: bool,
+    /// Give up after this many quick crashes in a row (default 15)
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(0..=pm3_common::config::MAX_RESTARTS_LIMIT as i64))]
+    max_restarts: Option<u32>,
+    /// Wait this long before each automatic restart (e.g. 5s; default 0)
+    #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+    restart_delay: Option<Duration>,
+    /// Exit codes that mean "done": not restarted, shown as stopped (e.g. 0 2)
+    #[arg(long, value_name = "CODE", num_args = 1.., value_delimiter = ',', value_parser = clap::value_parser!(i32).range(0..=255))]
+    stop_exit_codes: Vec<i32>,
+    /// Restart when the whole process tree stays above this memory (e.g. 500M, 1G)
+    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
+    max_memory: Option<u64>,
+    /// Restart on this schedule, server time ("0 3 * * *": every night at 3:00)
+    #[arg(long, value_name = "SCHEDULE", value_parser = parse_cron)]
+    cron: Option<String>,
+    /// Start every line in the log files with the local time
+    #[arg(long)]
+    log_timestamps: bool,
+    /// Keep stdout.log and stderr.log in this directory instead of ~/.pm3/processes/NAME
+    #[arg(long, value_name = "DIR")]
+    log_dir: Option<PathBuf>,
     /// How long stop waits after SIGTERM before SIGKILL (e.g. 10s, 500ms; default 5s)
     #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
     kill_timeout: Option<Duration>,
@@ -180,6 +205,28 @@ pub struct LogsArgs {
     /// Lines only, without the name prefix
     #[arg(long)]
     pub raw: bool,
+    /// Search the log files and their archives: lines of the last DURATION (e.g. 30m, 2h, 7d)
+    #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+    pub since: Option<Duration>,
+    /// Search the log files and their archives: lines that contain TEXT
+    #[arg(long, value_name = "TEXT")]
+    pub grep: Option<String>,
+    /// With --grep: ignore case
+    #[arg(short = 'i', long, requires = "grep")]
+    pub ignore_case: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct InitArgs {
+    /// The infra file to write
+    #[arg(default_value = pm3_common::infra::FILE_NAME)]
+    pub file: PathBuf,
+    /// Add a process to the file that exists, without asking what to do with it
+    #[arg(long)]
+    pub add: bool,
+    /// Take every default without asking (also without a terminal)
+    #[arg(long, short)]
+    pub yes: bool,
 }
 
 #[derive(Args, Debug)]
@@ -269,8 +316,18 @@ fn parse_env(s: &str) -> std::result::Result<(String, String), String> {
     pm3_common::config::parse_env_pair(s)
 }
 
-/// `500ms`, `5s`, `2m`, `1h`, or a bare number of seconds.
-fn parse_duration(s: &str) -> std::result::Result<Duration, String> {
+fn parse_size(s: &str) -> std::result::Result<u64, String> {
+    let bytes = pm3_common::config::parse_size(s)?;
+    pm3_common::config::validate_max_memory(bytes)?;
+    Ok(bytes)
+}
+
+fn parse_cron(s: &str) -> std::result::Result<String, String> {
+    pm3_common::cron::Cron::parse(s).map(|_| s.trim().to_string())
+}
+
+/// `500ms`, `5s`, `2m`, `1h`, `7d`, or a bare number of seconds.
+pub(crate) fn parse_duration(s: &str) -> std::result::Result<Duration, String> {
     let s = s.trim();
     let (num, unit) = match s.find(|c: char| !c.is_ascii_digit() && c != '.') {
         Some(i) => (&s[..i], &s[i..]),
@@ -284,9 +341,10 @@ fn parse_duration(s: &str) -> std::result::Result<Duration, String> {
         "s" => n,
         "m" => n * 60.0,
         "h" => n * 3600.0,
+        "d" => n * 86_400.0,
         _ => {
             return Err(format!(
-                "unknown unit '{unit}' in '{s}' (use ms, s, m or h)"
+                "unknown unit '{unit}' in '{s}' (use ms, s, m, h or d)"
             ));
         }
     };
@@ -302,12 +360,22 @@ const START_FLAGS: &[(&str, Option<char>, bool)] = &[
     ("cwd", None, true),
     ("max-size", Some('m'), true),
     ("kill-timeout", None, true),
+    ("max-restarts", None, true),
+    ("restart-delay", None, true),
+    ("stop-exit-codes", None, true),
+    ("max-memory", None, true),
+    ("cron", None, true),
+    ("log-dir", None, true),
     ("timeout", None, true),
     ("no-autorestart", None, false),
+    ("log-timestamps", None, false),
     ("no-wait", None, false),
     ("json", None, false),
     ("no-color", None, false),
 ];
+
+/// Options that take every following number (`--stop-exit-codes 0 2`).
+const MANY_NUMBERS: &[&str] = &["stop-exit-codes"];
 
 /// Splits what follows the program into pm3's own options (anywhere before
 /// `--`, like PM2) and the program's arguments (unknown flags, everything
@@ -337,13 +405,21 @@ fn split_start_args(rest: &[String]) -> (Vec<String>, Vec<String>) {
             None
         };
         match flag {
-            Some(((_, _, takes_value), inline)) => {
+            Some(((long, _, takes_value), inline)) => {
                 ours.push(arg.clone());
                 if *takes_value
                     && !inline
                     && let Some(v) = it.next()
                 {
                     ours.push(v.clone());
+                    if MANY_NUMBERS.contains(long) {
+                        while let Some(next) = it.clone().next()
+                            && next.parse::<i64>().is_ok()
+                        {
+                            ours.push(next.clone());
+                            it.next();
+                        }
+                    }
                 }
             }
             None => theirs.push(arg.clone()),
@@ -379,6 +455,13 @@ fn reparse_start(mut cli: Cli) -> Cli {
     args.cwd = l.cwd.or(args.cwd.take());
     args.no_autorestart |= l.no_autorestart;
     args.kill_timeout = l.kill_timeout.or(args.kill_timeout);
+    args.max_restarts = l.max_restarts.or(args.max_restarts);
+    args.restart_delay = l.restart_delay.or(args.restart_delay);
+    args.stop_exit_codes.extend(l.stop_exit_codes);
+    args.max_memory = l.max_memory.or(args.max_memory);
+    args.cron = l.cron.or(args.cron.take());
+    args.log_timestamps |= l.log_timestamps;
+    args.log_dir = l.log_dir.or(args.log_dir.take());
     args.no_wait |= l.no_wait;
     cli.json |= late.json;
     cli.no_color |= late.no_color;
@@ -419,12 +502,25 @@ fn dispatch(cmd: Commands) -> Result<()> {
             cwd: args.cwd,
             no_autorestart: args.no_autorestart,
             kill_timeout: args.kill_timeout,
+            max_restarts: args.max_restarts,
+            restart_delay: args.restart_delay,
+            stop_exit_codes: args.stop_exit_codes,
+            max_memory: args.max_memory,
+            cron: args.cron,
+            log_timestamps: args.log_timestamps,
+            log_dir: args.log_dir,
             wait: !args.no_wait,
         }),
         Commands::Stop(a) => batch::run_targets("stop", a.targets, false),
         Commands::Restart(a) => batch::run_targets("restart", a.targets, false),
         Commands::Delete(a) => batch::run_targets("delete", a.targets, a.yes),
         Commands::Flush(a) => batch::run_targets("flush", a.targets, false),
+        Commands::Reset(a) => batch::run_targets("reset", a.targets, false),
+        Commands::Init(a) => init::run(init::InitOptions {
+            file: a.file,
+            add: a.add,
+            yes: a.yes,
+        }),
         Commands::Revive => {
             let reply = batch::request(Command::Revive, "reviving saved processes")?;
             batch::finish(&reply);
@@ -443,6 +539,20 @@ fn dispatch(cmd: Commands) -> Result<()> {
             Ok(())
         }
         Commands::List => status::list(),
+        Commands::Logs(a) if a.since.is_some() || a.grep.is_some() => {
+            logs::search::run(logs::search::SearchOptions {
+                targets: a.programs,
+                since: a.since,
+                grep: a.grep,
+                ignore_case: a.ignore_case,
+                stderr_only: match (a.err, a.out) {
+                    (true, _) => Some(true),
+                    (_, true) => Some(false),
+                    _ => None,
+                },
+                raw: a.raw,
+            })
+        }
         Commands::Logs(a) => logs::request_logs::run(logs::request_logs::LogsOptions {
             targets: a.programs,
             lines: a.lines,
@@ -465,6 +575,7 @@ fn dispatch(cmd: Commands) -> Result<()> {
             restart: a.restart,
             dry_run: a.dry_run,
             wait: !a.no_wait,
+            show_plan: true,
         }),
         Commands::Export(a) => export::run(export::ExportOptions {
             target: export::Target {
@@ -565,6 +676,59 @@ mod tests {
             ])
         );
         assert_eq!(theirs, v(&["--port", "3000", "--name", "x"]));
+        let (ours, theirs) = split_start_args(&v(&[
+            "--stop-exit-codes",
+            "0",
+            "2",
+            "--port",
+            "3000",
+            "--max-memory",
+            "500M",
+        ]));
+        assert_eq!(
+            ours,
+            v(&["--stop-exit-codes", "0", "2", "--max-memory", "500M"])
+        );
+        assert_eq!(theirs, v(&["--port", "3000"]));
+    }
+
+    #[test]
+    fn restart_options_parse() {
+        let cli = reparse_start(
+            Cli::try_parse_from([
+                "pm3",
+                "start",
+                "app.js",
+                "--stop-exit-codes",
+                "0",
+                "2",
+                "--max-memory",
+                "1G",
+                "--cron",
+                "0 3 * * *",
+                "--restart-delay",
+                "5s",
+                "--max-restarts",
+                "3",
+            ])
+            .unwrap(),
+        );
+        let Commands::Start(a) = cli.command else {
+            panic!()
+        };
+        assert_eq!(a.command, ["app.js"]);
+        assert_eq!(a.stop_exit_codes, [0, 2]);
+        assert_eq!(a.max_memory, Some(1 << 30));
+        assert_eq!(a.cron.as_deref(), Some("0 3 * * *"));
+        assert_eq!(a.restart_delay, Some(Duration::from_secs(5)));
+        assert_eq!(a.max_restarts, Some(3));
+        for bad in [
+            &["pm3", "start", "--max-memory", "lots", "x"][..],
+            &["pm3", "start", "--cron", "0 3 * *", "x"],
+            &["pm3", "start", "--stop-exit-codes", "300", "x"],
+        ] {
+            assert!(Cli::try_parse_from(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

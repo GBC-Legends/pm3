@@ -278,6 +278,13 @@ unit_home=$(printf '%s' "$TARGET_HOME" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/%%/g')
 # binaries such as sudo. Root's applications keep full access.
 HARDENING=
 [ "$TARGET_UID" -eq 0 ] || HARDENING='NoNewPrivileges=yes'
+# The daemon asks systemd for more time when it stops (EXTEND_TIMEOUT_USEC),
+# so each process gets its own kill-timeout-ms. Without that request the stop
+# timeout still has to cover the longest saved kill-timeout-ms plus a margin.
+longest_ms=$(as_user /bin/sh -c 'cat "$HOME"/.pm3/configs/*.kdl 2>/dev/null' \
+    | awk '$1 == "kill-timeout-ms" && $2 ~ /^[0-9]+$/ && $2 + 0 > max { max = $2 + 0 } END { print max + 0 }')
+STOP_TIMEOUT=$(( (${longest_ms:-0} + 999) / 1000 + 15 ))
+[ "$STOP_TIMEOUT" -ge 30 ] || STOP_TIMEOUT=30
 cat > "$TMP/new.service" <<UNIT_FILE
 # Managed by PM3 per-user installer
 [Unit]
@@ -287,6 +294,7 @@ RequiresMountsFor="$unit_home"
 
 [Service]
 Type=simple
+NotifyAccess=main
 User=$TARGET_USER
 Group=$TARGET_GROUP
 Environment="HOME=$unit_home" "USER=$TARGET_USER" "LOGNAME=$TARGET_USER" "PM3_RESTORE=1"
@@ -295,7 +303,7 @@ ExecStart=$PREFIX/current/pm3-daemon
 Restart=on-failure
 RestartSec=3
 KillMode=mixed
-TimeoutStopSec=30
+TimeoutStopSec=$STOP_TIMEOUT
 UMask=0077
 $HARDENING
 

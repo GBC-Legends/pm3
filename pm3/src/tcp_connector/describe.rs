@@ -24,22 +24,41 @@ fn text(v: &Value) -> String {
     }
 }
 
-fn since(unix: &Value) -> String {
-    let Some(start) = unix.as_u64() else {
-        return "-".into();
-    };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(start);
-    let ago = now.saturating_sub(start);
-    let ago = match ago {
+fn span(s: u64) -> String {
+    match s {
         s if s < 60 => format!("{s}s"),
         s if s < 3600 => format!("{}m {}s", s / 60, s % 60),
         s if s < 86_400 => format!("{}h {}m", s / 3600, s / 60 % 60),
         s => format!("{}d {}h", s / 86_400, s / 3600 % 24),
+    }
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Local time of a Unix second: `2026-12-27 14:03`.
+fn local_time(unix: u64) -> String {
+    let c = pm3_common::time::local(unix as i64);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        c.year, c.month, c.day, c.hour, c.minute
+    )
+}
+
+fn since(unix: &Value) -> String {
+    let Some(start) = unix.as_u64() else {
+        return "-".into();
     };
-    format!("{start} (unix), {ago} ago")
+    let ago = now_secs().saturating_sub(start);
+    format!("{} ({} ago)", local_time(start), span(ago))
+}
+
+fn mib(bytes: u64) -> String {
+    format!("{:.1} MiB", bytes as f64 / 1024.0 / 1024.0)
 }
 
 fn quote(arg: &str) -> String {
@@ -69,12 +88,42 @@ fn render(info: &Value) -> String {
     rows.push(("pid", text(&info["pid"])));
     rows.push(("started", since(&info["started_at"])));
     rows.push(("restarts", text(&info["restarts"])));
-    rows.push(("last exit code", text(&info["last_exit"])));
+    let mut last_exit = text(&info["last_exit"]);
+    if let Some(sig) = info["last_signal"].as_i64() {
+        last_exit = format!("killed by signal {sig}");
+    }
+    rows.push(("last exit", last_exit));
+    if let Some(r) = info["last_restart"].as_object() {
+        let at = r.get("at").and_then(Value::as_u64).unwrap_or(0);
+        rows.push((
+            "last restart",
+            format!(
+                "{} · {} ago",
+                r.get("reason").and_then(Value::as_str).unwrap_or("?"),
+                span(now_secs().saturating_sub(at))
+            ),
+        ));
+    }
+    let procs = info["procs"].as_u64().unwrap_or(1);
     if let Some(cpu) = info["cpu"].as_f64() {
-        rows.push(("cpu", format!("{cpu:.1}%")));
+        let mut row = format!("{cpu:.1}%");
+        if procs > 1 {
+            row.push_str(&format!(
+                " (first process {:.1}%)",
+                info["root_cpu"].as_f64().unwrap_or(0.0)
+            ));
+        }
+        rows.push(("cpu", row));
     }
     if let Some(mem) = info["mem"].as_u64() {
-        rows.push(("memory", format!("{:.1} MiB", mem as f64 / 1024.0 / 1024.0)));
+        let mut row = mib(mem);
+        if procs > 1 {
+            row.push_str(&format!(
+                " for {procs} processes (first one {})",
+                mib(info["root_mem"].as_u64().unwrap_or(0))
+            ));
+        }
+        rows.push(("memory", row));
     }
     rows.push(("user", text(&info["user"])));
 
@@ -108,19 +157,47 @@ fn render(info: &Value) -> String {
                 .to_string(),
         ));
     }
-    rows.push((
-        "autorestart",
-        format!(
-            "{} (max {} quick restarts, min uptime {} ms)",
-            text(&cfg["restart"]["autorestart"]),
-            text(&cfg["restart"]["max_restarts"]),
-            text(&cfg["restart"]["min_uptime_ms"])
-        ),
-    ));
+    let mut restart = format!(
+        "{} (max {} quick restarts, min uptime {} ms",
+        text(&cfg["restart"]["autorestart"]),
+        text(&cfg["restart"]["max_restarts"]),
+        text(&cfg["restart"]["min_uptime_ms"])
+    );
+    if let Some(ms) = cfg["restart"]["delay_ms"].as_u64().filter(|ms| *ms > 0) {
+        restart.push_str(&format!(", {ms} ms before each restart"));
+    }
+    restart.push(')');
+    rows.push(("autorestart", restart));
+    if let Some(codes) = cfg["stop_exit_codes"].as_array().filter(|c| !c.is_empty()) {
+        let codes: Vec<String> = codes.iter().map(|c| c.to_string()).collect();
+        rows.push(("stop exit codes", codes.join(" ")));
+    }
+    if let Some(bytes) = cfg["max_memory"].as_u64() {
+        rows.push((
+            "max memory",
+            format!(
+                "{} (restart after 3 samples in a row above it)",
+                pm3_common::config::format_size(bytes)
+            ),
+        ));
+    }
+    if let Some(cron) = cfg["cron"].as_str() {
+        let next = info["next_cron"]
+            .as_u64()
+            .map(|t| format!(" · next {}", local_time(t)))
+            .unwrap_or_default();
+        rows.push(("cron", format!("{cron}{next}")));
+    }
     rows.push((
         "kill timeout",
         format!("{} ms", text(&cfg["kill_timeout_ms"])),
     ));
+    if cfg["log_timestamps"].as_bool() == Some(true) {
+        rows.push((
+            "log timestamps",
+            "yes (local time at the start of each line)".into(),
+        ));
+    }
     rows.push(("stdout log", text(&logs["stdout"])));
     rows.push(("stderr log", text(&logs["stderr"])));
     if let Some(bytes) = logs["rotate_bytes"].as_u64() {
@@ -170,5 +247,20 @@ mod tests {
         );
         assert!(out.contains("at 10 MiB, keeps 5 gzip archives"), "{out}");
         assert!(out.contains("memory  10.0 MiB"), "{out}");
+        let mut tree = info.clone();
+        tree["procs"] = serde_json::json!(3);
+        tree["root_mem"] = serde_json::json!(1048576);
+        tree["last_restart"] = serde_json::json!({"reason": "cron \"0 3 * * *\"", "at": 0});
+        tree["config"]["max_memory"] = serde_json::json!(524288000);
+        tree["config"]["stop_exit_codes"] = serde_json::json!([0, 2]);
+        let out = render(&tree);
+        for want in [
+            "memory  10.0 MiB for 3 processes (first one 1.0 MiB)",
+            "last restart  cron \"0 3 * * *\" · ",
+            "max memory  500M",
+            "stop exit codes  0 2",
+        ] {
+            assert!(out.contains(want), "{want} in\n{out}");
+        }
     }
 }

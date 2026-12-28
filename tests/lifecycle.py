@@ -29,7 +29,7 @@ options = parser.parse_args()
 CLI, DAEMON = str(Path(options.cli).resolve()), str(Path(options.daemon).resolve())
 
 APP = r'''
-import json, os, pathlib, signal, sys, time
+import json, os, pathlib, signal, subprocess, sys, time
 home = pathlib.Path.home()
 mode = sys.argv[1]
 runs = home/'runs'
@@ -37,6 +37,21 @@ runs.write_text(str(int(runs.read_text() or 0) + 1) if runs.exists() else '1')
 (home/'argv.json').write_text(json.dumps(sys.argv[2:]))
 (home/'env.json').write_text(json.dumps({'greeting': os.environ.get('GREETING'), 'cwd': os.getcwd(),
                                          'leak': os.environ.get('LEAK_FROM_DAEMON'), 'keys': sorted(os.environ)}))
+def hog(mb):
+    block = bytearray(mb << 20)
+    for i in range(0, len(block), 4096): block[i] = 1
+    return block
+if mode == 'exit':
+    time.sleep(float(sys.argv[3]))
+    sys.exit(int(sys.argv[2]))
+if mode == 'memory':
+    held = hog(int(sys.argv[2]))
+if mode == 'tree':
+    child = subprocess.Popen([sys.executable, '-c', 'import time\nb = bytearray(%s << 20)\n'
+                              'for i in range(0, len(b), 4096): b[i] = 1\nwhile True: time.sleep(1)' % sys.argv[2]])
+    (home/'child').write_text(str(child.pid))
+if mode == 'say':
+    print('hello'); print('second line', flush=True)
 if mode == 'spam':
     for i in range(15000):
         print(f'line {i:06d} ' + 'x' * 88)
@@ -105,6 +120,12 @@ class Lifecycle(unittest.TestCase):
                 os.kill(pid, signal.SIGKILL)
         except (ValueError, ProcessLookupError, FileNotFoundError):
             pass
+        try:
+            pid = int((self.home/'child').read_text())
+            if b'bytearray' in Path(f'/proc/{pid}/cmdline').read_bytes():
+                os.kill(pid, signal.SIGKILL)
+        except (ValueError, ProcessLookupError, FileNotFoundError):
+            pass
         self.output.close()
         self.temp.cleanup()
 
@@ -147,6 +168,12 @@ class Lifecycle(unittest.TestCase):
 
     def status(self):
         return self.proc()['status']
+
+    def log_text(self, name='probe', path=None):
+        """The stdout log file after the daemon has written its buffers."""
+        self.run_cli('logs', name, '--nostream', '-n', '1')
+        path = path or self.home/f'.pm3/processes/{name}/stdout.log'
+        return path.read_text() if path.exists() else ''
 
     def test_arguments_keep_spaces_and_empty_strings(self):
         self.start_app('normal', 'hello world', '', '--flag=a b')
@@ -285,7 +312,7 @@ class Lifecycle(unittest.TestCase):
         self.start_daemon()
         self.wait_for(lambda: self.runs() == 2)
         self.assertEqual(self.describe()['id'], probe_id)
-        self.assertIn(f'process "probe" format=3 id={probe_id} {{', (self.home/'.pm3/configs/probe.kdl').read_text())
+        self.assertIn(f'process "probe" format=4 id={probe_id} {{', (self.home/'.pm3/configs/probe.kdl').read_text())
         self.cli('start', '/bin/sleep', '--name', 'later', '--', '1000')
         self.assertGreater(int(self.describe('later')['id']), int(probe_id))
         self.cli('delete', 'later')
@@ -339,7 +366,7 @@ class Lifecycle(unittest.TestCase):
         self.wait_for(lambda: (self.home/'env.json').exists())
         self.assertEqual(json.loads((self.home/'env.json').read_text())['greeting'], 'from json')
         self.assertFalse((configs/'probe.json').exists())
-        self.assertIn('process "probe" format=3 id=7 {', (configs/'probe.kdl').read_text())
+        self.assertIn('process "probe" format=4 id=7 {', (configs/'probe.kdl').read_text())
         self.assertNotIn('GREETING', (configs/'probe.kdl').read_text())
         self.assertFalse((self.home/'.pm3/metrics.db').exists())
         self.assertEqual(self.describe()['id'], '7')
@@ -357,7 +384,7 @@ class Lifecycle(unittest.TestCase):
         self.start_daemon()
         self.wait_for(lambda: (self.home/'pid').exists())
         upgraded = (configs/'probe.kdl').read_text()
-        self.assertIn('process "probe" format=3 id=9 {', upgraded)
+        self.assertIn('process "probe" format=4 id=9 {', upgraded)
         self.assertIn('max-log-size-mb 10', upgraded)
         self.assertEqual(self.describe()['id'], '9')
 
@@ -563,12 +590,17 @@ else:
         self.addCleanup(self.run_cli, 'delete', 'all', '--yes')
         return project
 
-    def block(self, name, args='', **settings):
+    def block(self, name, args='', format=4, **settings):
         lines = {'exec': f'"{sys.executable}"', 'args': f'"-u" "worker.py" "{name}" {args}'.rstrip(), 'cwd': '"."',
-                 'active': '#true', 'restart': 'autorestart=#true max-restarts=15 min-uptime-ms=1000',
-                 'kill-timeout-ms': '5000', 'max-log-size-mb': '10', 'env-file': '".env"'}
+                 'active': '#true', 'restart': 'autorestart=#true max-restarts=15 min-uptime-ms=1000 delay-ms=0',
+                 'stop-exit-codes': '#null', 'kill-timeout-ms': '5000', 'max-memory': '#null', 'cron': '#null',
+                 'max-log-size-mb': '10', 'log-timestamps': '#false', 'log-dir': '#null', 'env-file': '".env"'}
+        if format == 3:
+            lines['restart'] = lines['restart'].replace(' delay-ms=0', '')
+            for key in ('stop-exit-codes', 'max-memory', 'cron', 'log-timestamps', 'log-dir'):
+                del lines[key]
         lines.update({k.replace('_', '-'): v for k, v in settings.items()})
-        return (f'process "{name}" format=3 {{\n'
+        return (f'process "{name}" format={format} {{\n'
                 + ''.join(f'    {k} {v}\n' for k, v in lines.items() if v is not None) + '}\n')
 
     def write_infra(self, project, *blocks):
@@ -806,8 +838,8 @@ else:
 
     def test_apply_reports_crashes_and_starts_them_again(self):
         project = self.project()
-        never = 'autorestart=#false max-restarts=0 min-uptime-ms=0'
-        self.write_infra(project, self.block('bad', '"crash"', restart='autorestart=#true max-restarts=0 min-uptime-ms=1000'),
+        never = 'autorestart=#false max-restarts=0 min-uptime-ms=0 delay-ms=0'
+        self.write_infra(project, self.block('bad', '"crash"', restart='autorestart=#true max-restarts=0 min-uptime-ms=1000 delay-ms=0'),
                          self.block('job', '"once"', restart=never), self.block('api'))
         out = self.apply(project)
         self.assertEqual(out.returncode, 1, out.stdout)
@@ -853,23 +885,28 @@ else:
         alive = [r['pid'] for r in self.worker_runs(project, 'api') if Path(f"/proc/{r['pid']}").exists()]
         self.assertEqual(alive, [pid])
 
-    def test_format_2_files_of_0_4_work_and_are_kept_until_saved(self):
+    def test_files_of_0_4_and_0_5_work_and_are_kept_until_saved(self):
         self.start_app()
         self.cli('save')
         saved = self.home/'.pm3/configs/probe.kdl'
         now = saved.read_text()
+        self.assertIn('format=4', now)
         self.assertIn('infra-file #null', now)
-        self.stop_daemon()
-        old = ''.join(l for l in now.replace('format=3', 'format=2').splitlines(True)
-                      if not l.strip().startswith(('env-file', 'infra-file')))
-        saved.write_text(old)
-        self.assertIn('✔ probe.kdl', self.cli('check'))
-        self.start_daemon()
-        self.assertEqual(self.proc()['status'], 'running')
-        # The installer may roll back to 0.4, which could not read format 3.
-        self.assertEqual(saved.read_text(), old)
-        self.cli('save')
-        self.assertEqual(saved.read_text(), now)
+        new_lines = ('stop-exit-codes', 'max-memory', 'cron', 'log-timestamps', 'log-dir')
+        for format, gone in [(3, new_lines), (2, new_lines + ('env-file', 'infra-file'))]:
+            with self.subTest(format=format):
+                self.stop_daemon()
+                old = ''.join(l for l in now.replace('format=4', f'format={format}')
+                              .replace(' delay-ms=0', '').splitlines(True)
+                              if not l.strip().startswith(gone))
+                saved.write_text(old)
+                self.assertIn('✔ probe.kdl', self.cli('check'))
+                self.start_daemon()
+                self.assertEqual(self.proc()['status'], 'running')
+                # The installer may roll back, and older releases cannot read format 4.
+                self.assertEqual(saved.read_text(), old)
+                self.cli('save')
+                self.assertEqual(saved.read_text(), now)
 
     def test_export_and_adopt_keep_the_processes_as_they_are(self):
         project = self.project()
@@ -922,6 +959,189 @@ else:
         self.assertFalse((project/'runs-api').exists())
         self.apply_json(project)
         self.assertEqual(self.wait_runs(project, 'api', 1)['env']['TOKEN'], 'pm2-secret')
+
+    # --- 0.6: process trees, restart rules, schedules, log settings -------
+
+    def test_memory_and_cpu_cover_the_whole_tree(self):
+        self.start_app('tree', '60')
+        self.wait_for(lambda: (self.home/'child').exists())
+        self.wait_for(lambda: (self.proc().get('mem_bytes') or 0) > 60 << 20, timeout=10)
+        self.assertEqual(self.proc()['procs'], 2)
+        info = self.describe()
+        self.assertRegex(info['memory'], r'^\d+\.\d MiB for 2 processes \(first one \d+\.\d MiB\)$')
+        self.assertRegex(self.cli('list'), r'\d+\.\d MB')
+        child = int((self.home/'child').read_text())
+        self.cli('stop', 'probe')
+        self.assertFalse(Path(f'/proc/{child}').exists())
+
+    def test_max_memory_restarts_after_three_samples(self):
+        self.cli('start', sys.executable, '--name', 'probe', '--max-memory', '40M', '--',
+                 '-u', str(self.app), 'tree', '80')
+        self.wait_for(lambda: self.runs() >= 2, timeout=20)
+        info = self.describe()
+        self.assertIn('40M', info['max memory'])
+        self.assertRegex(info['last restart'], r'^memory \d+\.\d MiB over max-memory 40M for 3 samples in a row · ')
+        self.wait_for(lambda: '[pm3] restarted: memory' in self.log_text())
+        self.cli('stop', 'probe')
+
+    def test_stop_exit_codes_mean_done(self):
+        self.cli('start', sys.executable, '--name', 'probe', '--stop-exit-codes', '0,2', '--no-wait', '--',
+                 '-u', str(self.app), 'exit', '2', '0.3')
+        self.wait_for(lambda: self.status() == 'stopped')
+        time.sleep(1.5)
+        self.assertEqual(self.runs(), 1)
+        self.assertEqual(self.proc()['restarts'], 0)
+        self.assertEqual(self.describe()['stop exit codes'], '0 2')
+        self.cli('delete', 'probe')
+        (self.home/'runs').unlink()
+        # Any other code is a crash as before.
+        self.cli('start', sys.executable, '--name', 'probe', '--stop-exit-codes', '2', '--no-wait', '--',
+                 '-u', str(self.app), 'exit', '3', '0.3')
+        self.wait_for(lambda: self.runs() >= 2)
+        self.cli('delete', 'probe')
+
+    def test_restart_delay_is_a_floor_under_the_backoff(self):
+        self.cli('start', sys.executable, '--name', 'probe', '--restart-delay', '3s', '--no-wait', '--',
+                 '-u', str(self.app), 'exit', '3', '1.5')
+        self.wait_for(lambda: self.runs() == 1)
+        first = time.monotonic()
+        self.wait_for(lambda: self.runs() == 2, timeout=15)
+        # 1.5 s of running, then 3 s of waiting.
+        self.assertGreater(time.monotonic() - first, 4.2)
+        self.assertIn('3000 ms before each restart', self.describe()['autorestart'])
+        self.assertEqual(self.describe()['last exit'], '3')
+        self.cli('delete', 'probe')
+
+    def test_reset_zeroes_counters_and_starts_nothing(self):
+        self.start_app()
+        for n in (2, 3):
+            os.kill(self.app_pid(), signal.SIGKILL)
+            self.wait_for(lambda: self.runs() == n and self.status() == 'running')
+        self.assertEqual(self.proc()['restarts'], 2)
+        self.assertEqual(self.describe()['last exit'], 'killed by signal 9')
+        pid = self.app_pid()
+        self.assertIn('✔ probe', self.cli('reset', 'probe'))
+        self.assertEqual(self.proc()['restarts'], 0)
+        self.assertEqual(self.app_pid(), pid)
+        self.cli('stop', 'probe')
+        self.cli('reset', 'all')
+        time.sleep(1)
+        self.assertEqual(self.status(), 'stopped')
+        self.assertEqual(self.runs(), 3)
+        self.assertNotEqual(self.run_cli('reset', 'nope').returncode, 0)
+
+    def test_restart_reasons_are_logged(self):
+        self.cli('start', sys.executable, '--name', 'probe', '--log-timestamps', '--',
+                 '-u', str(self.app), 'say')
+        self.wait_for(lambda: (self.home/'pid').exists())
+        self.cli('restart', 'probe')
+        self.wait_for(lambda: self.runs() == 2)
+        os.kill(self.app_pid(), signal.SIGKILL)
+        self.wait_for(lambda: self.runs() == 3)
+        self.wait_for(lambda: 'killed by signal SIGKILL' in self.log_text())
+        lines = self.log_text().splitlines()
+        stamp = r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}([+-]\d\d:\d\d|Z) '
+        for line in lines:
+            self.assertRegex(line, '^' + stamp)
+        text = '\n'.join(l.split(' ', 1)[1] for l in lines)
+        self.assertIn('hello\nsecond line\n[pm3] restarted: pm3 restart\nhello', text)
+        self.assertIn('[pm3] restarted: killed by signal SIGKILL (9)', text)
+        self.assertIn('killed by signal SIGKILL (9)', self.describe()['last restart'])
+        self.assertIn('yes', self.describe()['log timestamps'])
+
+    def test_cron_restarts_running_processes_only(self):
+        self.cli('start', sys.executable, '--name', 'probe', '--cron', '* * * * *', '--',
+                 '-u', str(self.app), 'normal')
+        self.cli('start', '/bin/sleep', '--name', 'idle', '--cron', '* * * * *', '--', '1000')
+        self.cli('stop', 'idle')
+        self.wait_for(lambda: (self.home/'pid').exists())
+        self.assertRegex(self.describe()['cron'], r'^\* \* \* \* \* · next \d{4}-\d\d-\d\d \d\d:\d\d$')
+        self.wait_for(lambda: self.runs() == 2, timeout=75)
+        self.assertTrue(self.describe()['last restart'].startswith('cron "* * * * *" · '))
+        self.assertEqual(self.proc()['restarts'], 1)
+        self.assertEqual(self.proc('idle')['status'], 'stopped')
+        bad = self.run_cli('start', '/bin/sleep', '--name', 'bad', '--cron', '0 25 * * *', '--', '1')
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn('hour', bad.stderr)
+        self.cli('delete', 'all', '--yes')
+
+    def test_log_dir_holds_the_log_files(self):
+        (self.home/'project').mkdir()
+        self.cli('start', sys.executable, '--name', 'probe', '--cwd', 'project', '--log-dir', 'project/logs',
+                 '--', '-u', str(self.app), 'say')
+        logs = self.home/'project/logs'
+        self.wait_for(lambda: 'second' in self.log_text(path=logs/'stdout.log'))
+        self.assertEqual(self.describe()['stdout log'], str(logs/'stdout.log'))
+        self.assertFalse((self.home/'.pm3/processes/probe/stdout.log').exists())
+        self.cli('save')
+        self.assertIn(f'log-dir "{logs}"', (self.home/'.pm3/configs/probe.kdl').read_text())
+        taken = self.run_cli('start', '/bin/sleep', '--name', 'other', '--log-dir', 'project/logs', '--', '9')
+        self.assertNotEqual(taken.returncode, 0)
+        self.assertIn('log', taken.stdout + taken.stderr)
+        self.assertIn('second line', self.cli('logs', 'probe', '--nostream'))
+
+    def test_logs_since_and_grep_read_the_archives(self):
+        self.cli('start', sys.executable, '--name', 'probe', '--max-size', '1', '--log-timestamps', '--',
+                 '-u', str(self.app), 'spam')
+        logs = self.home/'.pm3/processes/probe'
+        self.wait_for(lambda: (logs/'stdout.1.log.gz').exists(), timeout=30)
+        self.wait_for(lambda: not list(logs.glob('*.rotating')), timeout=30)
+        self.wait_for(lambda: 'line 014999' in self.log_text(), timeout=30)
+        found = self.cli('logs', 'probe', '--grep', 'line 000123 ')
+        self.assertEqual(sum('line 000123 ' in l for l in found.splitlines()), 1, found)
+        every = self.cli('logs', 'probe', '--grep', 'LINE 0', '-i', '--since', '1h', '--raw')
+        self.assertEqual(sum(l.startswith('line ') or ' line ' in l for l in every.splitlines()), 15000)
+        reply = json.loads(self.cli('logs', 'probe', '--grep', 'line 00001', '--json'))
+        self.assertEqual(len(reply['matches']), 10)
+        time.sleep(3)
+        self.assertNotIn('line ', self.cli('logs', 'probe', '--since', '2s'))
+        # Without timestamps --since goes by the time of each file.
+        self.cli('start', sys.executable, '--name', 'plain', '--', '-u', str(self.app), 'say')
+        self.wait_for(lambda: 'second' in self.log_text('plain'))
+        rough = self.run_cli('logs', 'plain', '--since', '1h')
+        self.assertEqual(rough.returncode, 0, rough.stderr)
+        self.assertIn('second line', rough.stdout)
+        self.assertIn('approximate', rough.stderr)
+
+    def test_infra_files_of_0_5_apply_and_export_upgrades_them(self):
+        project = self.project()
+        self.write_infra(project, self.block('api', format=3))
+        out = self.apply(project)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn('format=3', out.stdout + out.stderr)
+        self.assertIn('pm3 export', out.stdout + out.stderr)
+        self.wait_runs(project, 'api', 1)
+        self.cli('export', str(project/'infra.pm3.kdl'), '--only', 'api', '--force')
+        text = (project/'infra.pm3.kdl').read_text()
+        self.assertIn('process "api" format=4', text)
+        for line in ('stop-exit-codes #null', 'max-memory #null', 'cron #null', 'log-timestamps #false',
+                     'log-dir #null', 'delay-ms=0'):
+            self.assertIn(line, text)
+        self.assertEqual(self.changes(self.apply_json(project, '--dry-run')), {'api': 'unchanged'})
+        # Format 4 insists on every new line.
+        self.write_infra(project, self.block('api', cron=None))
+        out = self.apply(project)
+        self.assertEqual(out.returncode, 1)
+        self.assertIn('cron', out.stderr)
+        self.assertIn('line', out.stderr)
+
+    def test_apply_sets_the_new_settings(self):
+        project = self.project()
+        self.write_infra(project, self.block('api', stop_exit_codes='0 2', max_memory='"500M"',
+                                             cron='"0 3 * * *"', log_timestamps='#true', log_dir='"logs"',
+                                             restart='autorestart=#true max-restarts=15 min-uptime-ms=1000 delay-ms=2000'))
+        (project/'logs').mkdir()
+        self.apply_json(project)
+        self.wait_runs(project, 'api', 1)
+        info = self.describe('api')
+        self.assertEqual(info['stop exit codes'], '0 2')
+        self.assertTrue(info['max memory'].startswith('500M'))
+        self.assertTrue(info['cron'].startswith('0 3 * * * · next '))
+        self.assertEqual(info['stdout log'], str(project/'logs/stdout.log'))
+        self.assertEqual(self.changes(self.apply_json(project)), {'api': 'unchanged'})
+        exported = self.cli('export', '-')
+        self.assertIn('log-dir "./shop/logs"', exported)
+        self.assertIn('max-memory "500M"', exported)
 
 
 if __name__ == '__main__':

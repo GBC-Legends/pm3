@@ -16,7 +16,7 @@
 <section class="border-y border-ink-600 bg-ink-800/40 py-24">
 	<div class="container-custom">
 		<SectionHeading eyebrow="roadmap" title="Shipped and planned.">
-			0.5.0 brought infra.pm3.kdl: one file in your repository, and pm3 apply to deploy it. Next come memory limits, zero-downtime reloads and free alerts.
+			0.6.0 brought memory limits and cron restarts, CPU and memory of the whole process tree, log search and pm3 init. Next come zero-downtime reloads and free alerts.
 		</SectionHeading>
 		<div class="grid grid-cols-1 gap-4 {cols.length === 3 ? 'md:grid-cols-3' : cols.length === 2 ? 'md:grid-cols-2' : ''}">
 			{#each cols as col, i (col.status)}

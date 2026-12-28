@@ -119,10 +119,13 @@ pm3 start [OPTIONS] PROGRAM [ARGS...]   # start and keep running
 pm3 list                                # ls, status
 pm3 stop|restart|delete NAME|ID... | all
 pm3 logs [NAME...]                      # past lines, then follow
+pm3 logs NAME --since 2h --grep error   # search the files and archives
 pm3 describe NAME                       # show
 pm3 metrics NAME --since 300
 pm3 monit                               # full-screen monitor
+pm3 reset NAME|ID... | all              # zero the restart counters
 pm3 save | revive | check               # persistence
+pm3 init                                # write infra.pm3.kdl step by step
 pm3 apply [FILE]                        # make processes match infra.pm3.kdl
 pm3 export [FILE]                       # write infra.pm3.kdl from what runs now
 pm3 import                              # move apps from PM2
@@ -156,7 +159,14 @@ pm3 start -n worker --env-file .env.prod -e QUEUE=emails ./bin/worker
 | `--env-file FILE` | Add the `KEY=value` lines of a file to the `.env`; `--env` wins |
 | `-m`, `--max-size MB` | Rotate each log file at this size (1 to 65535; default 10) |
 | `--no-autorestart` | Do not restart the program when it exits on its own |
+| `--max-restarts N` | Give up after this many quick crashes in a row (default 15) |
+| `--restart-delay DURATION` | Wait at least this long before each automatic restart (`5s`; default 0) |
+| `--stop-exit-codes CODE...` | Exit codes that mean "done": not restarted, shown as stopped (`0 2` or `0,2`) |
+| `--max-memory SIZE` | Restart when the whole process tree stays above this memory (`500M`, `1G`) |
+| `--cron SCHEDULE` | Restart on a schedule, server time (`"0 3 * * *"`: every night at 3:00) |
 | `--kill-timeout DURATION` | Wait after SIGTERM before SIGKILL (`10s`, `500ms`; default 5s) |
+| `--log-timestamps` | Start every line in the log files with the local time |
+| `--log-dir DIR` | Keep `stdout.log` and `stderr.log` in this directory |
 | `--no-wait` | Do not watch the first second for a crash |
 
 Script paths are stored as absolute paths. Before sending anything, `pm3 start`
@@ -174,9 +184,12 @@ its status, exit code, last stderr lines and log file.
 1 running · 1 errored · 1 stopped   CPU 3.1%   MEM 84.0 MB
 ```
 
-Statuses: `● running`, `○ stopped`, `◌ exited (code)` (automatic restarts
-off), `↻ restarting (code)`, `✖ errored (code)`. `PID` and `USER` are hidden
-on terminals narrower than 96 columns.
+Statuses: `● running`, `○ stopped` (with the code after one of
+`--stop-exit-codes`), `◌ exited (code)` (automatic restarts off),
+`↻ restarting (code)`, `✖ errored (code)`. `PID` and `USER` are hidden on
+terminals narrower than 96 columns. CPU and memory are those of the whole
+process tree: the process, its children and the rest of its process group, so
+`npm start` or a shell wrapper shows what the application really uses.
 
 #### Batch commands
 
@@ -238,12 +251,13 @@ pm3 completions fish > ~/.config/fish/completions/pm3.fish
 
 `pm3 import` reads `pm2 jlist` (or `--from ~/.pm2/dump.pm2`), prints a plan per
 app (the KDL file it will write, the names of the environment variables, and
-warnings for what pm3 does not have: cluster mode and `instances`, `watch`,
-`max_memory_restart`, `cron_restart`) and asks once (`--yes` skips the
+warnings for what pm3 does not have: cluster mode and `instances`, `watch`)
+and asks once (`--yes` skips the
 question). Then, one app at a time, it runs `pm2 stop ID` to free the port,
 starts the app under pm3 with the same interpreter, `node_args`, script,
 arguments, directory, environment (without PM2's own variables) and restart
-settings, and watches the first second. If the app does not stay up, it is
+settings (`max_memory_restart`, `cron_restart`, `restart_delay` and
+`stop_exit_codes` included), and watches the first second. If the app does not stay up, it is
 removed from pm3 and `pm2 restart ID` brings it back, with the reason shown.
 Apps that are not running in PM2 are created stopped.
 
@@ -262,23 +276,34 @@ instead, and stops or starts nothing.
 
 ### Projects: infra.pm3.kdl
 
-One file in the repository describes every process of a project:
+One file in the repository describes every process of a project. `pm3 init`
+writes it step by step: it finds what can be run (package.json scripts, Python,
+Cargo, Go, executable scripts), asks for the name, the command, restarts, a
+memory limit, a schedule and the env file, checks every answer at once, then
+shows the whole file and the `pm3 apply --dry-run` plan before it writes and
+applies anything. `pm3 init --add` adds a process to an existing file; without
+a terminal, `pm3 init --yes` takes the first command found and every default.
 
 ```kdl
-process "api" format=3 {
+process "api" format=4 {
     exec "node"
     args "server.js" "--port" "3000"
     cwd "."
     active #true
-    restart autorestart=#true max-restarts=15 min-uptime-ms=1000
+    restart autorestart=#true max-restarts=15 min-uptime-ms=1000 delay-ms=0
+    stop-exit-codes #null
     kill-timeout-ms 5000
+    max-memory "500M"
+    cron #null
     max-log-size-mb 10
+    log-timestamps #false
+    log-dir #null
     env-file ".env"
 }
 ```
 
 The rules are those of the saved files (see below): every setting is required,
-and a lost line is an error with its line number. `cwd`, `env-file` (`#null` for
+and a lost line is an error with its line number. `cwd`, `env-file` and `log-dir` (`#null` for
 none) and an `exec` with a slash are relative to the file; an `exec` without one
 is looked up in `PATH`. `args` are passed as written. `id=` and `infra-file` are
 refused: the daemon numbers processes, and the owner is the file itself.
@@ -307,7 +332,9 @@ git pull && pm3 apply --restart     # new code: restart the unchanged ones too
 `pm3 export [FILE] [--only NAME,...]` writes the file from the running
 processes. Variables stay out of it: `--with-env` writes them to `.env.NAME`
 files next to it (mode 0600). `pm3 check infra.pm3.kdl` checks a file without
-the daemon. A GitHub Actions recipe is in the
+the daemon. Files written for pm3 0.5 (`format=3` blocks) still apply, with
+the new settings off, and `pm3 apply` names the command that rewrites them:
+`pm3 export infra.pm3.kdl --only NAMES --force`. A GitHub Actions recipe is in the
 [documentation](https://pm3.stegailo.com/docs/process-management/infra-file/).
 
 ### Restarts and stopping
@@ -318,6 +345,26 @@ at least `min_uptime_ms` (1 s). After `max_restarts` (15) consecutive short runs
 PM3 stops trying and `pm3 list` shows `✖ errored`; `pm3 start NAME` or
 `pm3 restart NAME` tries again. The `↺` column counts automatic restarts. `pm3 start --no-autorestart`
 turns restarts off; the process then shows `◌ exited (code)`.
+
+- `--restart-delay 5s` (`delay-ms` in KDL) is a floor under that back-off.
+- `--stop-exit-codes 0 2`: an exit with one of these codes means the work is
+  done; the process is not restarted and shows as stopped.
+- `--max-memory 500M`: when the memory of the whole process tree is above the
+  limit for 3 samples in a row (one per second), the process is restarted the
+  usual way: SIGTERM, `kill-timeout-ms`, SIGKILL. Memory is a sum of RSS, so
+  forked workers that share pages are counted more than once.
+- `--cron "0 3 * * *"`: restarts on a schedule, run by the daemon in the
+  server's local time. Five fields with lists, ranges, steps and names, or
+  `@hourly`, `@daily`, `@weekly`, `@monthly`, `@yearly`. Only running processes
+  are restarted, runs missed while the daemon was down are not made up, and
+  daylight saving is handled like system cron.
+- `pm3 reset NAME|all` sets the restart counters back to zero and starts
+  nothing.
+
+Each restart has a reason, shown by `pm3 describe` (`last restart`) and written
+to the process's log as `[pm3] restarted: REASON`: `exited with code 1`,
+`killed by signal SIGKILL (9)`, `memory 812.0 MiB over max-memory 500M for 3
+samples in a row`, `cron "0 3 * * *"`, `pm3 apply` or `pm3 restart`.
 
 `pm3 stop` and `pm3 restart` send SIGTERM to the application's process group,
 wait up to `kill_timeout_ms` (5 s, `pm3 start --kill-timeout` to change), then
@@ -335,14 +382,19 @@ across `pm3 save`, `pm3 revive` and daemon restarts.
 ```kdl
 // pm3 process definition. Edit it, then run `pm3 revive`.
 // Environment variables: ~/.pm3/processes/api/.env
-process "api" format=3 id=3 {
+process "api" format=4 id=3 {
     exec "/usr/bin/node"
     args "/srv/api/server.js" "--motd" "hello world"
     cwd "/srv/api"
     active #true
-    restart autorestart=#true max-restarts=15 min-uptime-ms=1000
+    restart autorestart=#true max-restarts=15 min-uptime-ms=1000 delay-ms=0
+    stop-exit-codes #null
     kill-timeout-ms 5000
+    max-memory #null
+    cron #null
     max-log-size-mb 10
+    log-timestamps #false
+    log-dir #null
     env-file #null
     infra-file #null
 }
@@ -350,19 +402,25 @@ process "api" format=3 id=3 {
 
 The format is strict. Every setting is required, each exactly once: `exec`,
 `args` (a bare `args` line when there are none), `cwd`, `active`, `restart`
-with all three properties, `kill-timeout-ms`, `max-log-size-mb`, and
-`env-file` and `infra-file`, which say where `pm3 apply` took the process from
-(`#null` for one started by hand). A file that
+with all four properties, `stop-exit-codes`, `kill-timeout-ms`, `max-memory`,
+`cron`, `max-log-size-mb`, `log-timestamps`, `log-dir`, and `env-file` and
+`infra-file`, which say where `pm3 apply` took the process from (`#null` for
+one started by hand). `#null` turns a setting off. A file that
 lost a line must never silently become a different process, as it would in a
 format where a missing key falls back to a default. A missing or repeated
 setting, an unknown one (with a "did you mean"), a value out of range
-(`kill-timeout-ms` at most 3600000, `max-restarts` at most 10000,
-`min-uptime-ms` at most 86400000, `max-log-size-mb` 1 to 65535) or a process
+(`kill-timeout-ms` and `delay-ms` at most 3600000, `max-restarts` at most 10000,
+`min-uptime-ms` at most 86400000, `max-log-size-mb` 1 to 65535, `max-memory`
+at least 1M, a `cron` schedule that never fires) or a process
 name that does not match the file name is an error with its line number.
 
-Files with `format=2` were written by pm3 0.4 and have no `env-file` and
-`infra-file`; everything else is required. The daemon reads them as they are, and
-the next `pm3 save` or `pm3 apply` writes `format=3`, which 0.4 cannot read. Files
+Files with `format=3` were written by pm3 0.5 and have none of the settings
+added in 0.6 (`delay-ms`, `stop-exit-codes`, `max-memory`, `cron`,
+`log-timestamps`, `log-dir`); files with `format=2` (pm3 0.4) also have no
+`env-file` and `infra-file`. Everything else is required. The daemon reads them
+as they are, with the new settings off, and the next `pm3 save` or `pm3 apply`
+writes `format=4`, which older releases cannot read: after that, going back to
+0.5 means restoring the saved files from a backup. Files
 without `format=` were written by pm3 0.3, which left out `args` when empty and
 `max-log-size-mb` at its default: they still load with those two defaults, and
 the daemon rewrites them. A higher format number is refused as written by a
@@ -379,7 +437,7 @@ with status 1 if any is invalid:
 ```text
 ✔ api.kdl  /usr/bin/node · active
 ✖ worker.kdl
-    line 7: unknown setting 'kill-timout-ms' (did you mean 'kill-timeout-ms'?); settings: exec, args, cwd, active, restart, kill-timeout-ms, max-log-size-mb, env-file, infra-file
+    line 8: unknown setting 'kill-timout-ms' (did you mean 'kill-timeout-ms'?); settings: exec, args, cwd, active, restart, stop-exit-codes, kill-timeout-ms, max-memory, cron, max-log-size-mb, log-timestamps, log-dir, env-file, infra-file
 2 checked, 1 invalid · pm3 revive and pm3 apply change nothing while a file is invalid
 ```
 
@@ -420,7 +478,8 @@ their values), its `.env` and log files.
 
 ### Metrics
 
-CPU and memory are sampled every second and kept for 24 hours in
+CPU and memory of the whole process tree are sampled every second (one pass
+over `/proc` for all processes) and kept for 24 hours in
 `~/.pm3/processes/NAME/metrics.pm3m`: a fixed-size (864 KiB) columnar ring with
 one column each for timestamps, CPU and memory. A sample overwrites the one from
 the same second a day earlier, so the file never grows and needs no cleanup.
@@ -455,6 +514,16 @@ default 25), `--err` or `--out` (one stream), `-t`/`--timestamp` (`HH:MM:SS`
 UTC on live lines), `--nostream` (print the tail and exit) and `--raw` (no
 prefix).
 
+`--log-timestamps` (`log-timestamps #true`) starts every line written to the
+files with the local time, `2026-12-27T14:03:05.123+03:00 `. `--log-dir DIR`
+(`log-dir`) keeps the files and their archives in another directory, which
+must exist or have an existing parent; two processes cannot share one.
+
+`pm3 logs NAME --since 2h --grep error` searches the current files and the
+gzip archives, prints what matches and exits; `-i` ignores case. `--since`
+takes `30s`, `15m`, `2h`, `7d`. Without log timestamps it can only go by the
+time each file was written, and says the result is approximate.
+
 Definitions saved by older versions (`NAME.json` from 0.2, `NAME.proc` from 0.1)
 are converted when the daemon reads them: written as `NAME.kdl`, their
 variables moved into the process's `.env`, the old file removed. A file that cannot be read is skipped with a message
@@ -465,11 +534,14 @@ daemon is told to update; after an update, a daemon that is still the old one
 is reported with a hint to restart it.
 
 On Linux, SIGTERM/SIGINT and `systemctl stop`/`restart` stop the daemon's command
-loop, send SIGTERM to each application's process group, and allow up to 10 seconds
-for application shutdown before killing remaining group members. PM3 then drains
+loop, send SIGTERM to each application's process group at once, and give each
+application its own `kill-timeout-ms` before killing remaining group members. PM3 then drains
 stdout/stderr to EOF, writes queued log buffers, and waits for file writes before
 exiting. The system unit uses `KillMode=mixed` so systemd lets the daemon perform
-this sequence first; its 30-second timeout remains the final cleanup bound.
+this sequence first. With `NotifyAccess=main`, the daemon asks systemd for the
+time it needs (`EXTEND_TIMEOUT_USEC`: the longest kill timeout plus 15 s); the
+installer also sets `TimeoutStopSec` to the longest saved kill timeout plus
+15 s (at least 30 s).
 Applications should finish their own buffered output in their SIGTERM handlers.
 SIGKILL, power loss, failed storage, or applications that outlive the grace period
 cannot provide the same guarantee. Shutdown/drain/write failures are reported as

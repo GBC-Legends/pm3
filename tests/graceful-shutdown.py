@@ -25,7 +25,8 @@ count=int(sys.argv[2])
 child=None
 def finish(*_):
     if child is not None: child.wait(timeout=3)
-    time.sleep(.1)
+    time.sleep(35 if mode=='saver' else .1)
+    if mode=='saver': (home/'saved').write_text('state saved')
     os.write(1, (mode+' TERM OUT\n').encode())
     os.write(2, (mode+' TERM ERR\n').encode())
     sys.exit(0)
@@ -85,15 +86,15 @@ class Shutdown(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
         return result.stdout
 
-    def start(self, mode, count, limit=10):
-        self.cli('start', sys.executable, '--name', 'probe', '--max-size', str(limit),
+    def start(self, mode, count, limit=10, *options):
+        self.cli('start', sys.executable, '--name', 'probe', '--max-size', str(limit), *options,
                  '--', '-u', str(self.writer), mode, str(count))
         self.wait_for(lambda: (self.home/(mode+'.ready')).exists())
 
-    def stop_daemon(self, sig=signal.SIGTERM, expected=0):
+    def stop_daemon(self, sig=signal.SIGTERM, expected=0, timeout=25):
         started = time.monotonic()
         self.daemon.send_signal(sig)
-        self.assertEqual(self.daemon.wait(timeout=25), expected,
+        self.assertEqual(self.daemon.wait(timeout=timeout), expected,
                          (self.home/'daemon.log').read_text())
         return time.monotonic()-started
 
@@ -136,11 +137,21 @@ class Shutdown(unittest.TestCase):
             self.assertEqual(self.log(stream), f'leaf TERM {label}\nparent TERM {label}\n'.encode())
 
     def test_stubborn_process_is_bounded_and_logs_are_kept(self):
-        self.start('stubborn', 5)
+        self.start('stubborn', 5, 10, '--kill-timeout', '3s')
         elapsed = self.stop_daemon()
-        self.assertGreaterEqual(elapsed, 9)
-        self.assertLess(elapsed, 20)
+        # Its own kill-timeout-ms, then SIGKILL.
+        self.assertGreaterEqual(elapsed, 2.8)
+        self.assertLess(elapsed, 8)
         self.assert_logs(5, 'stubborn', tail=False)
+
+    def test_long_kill_timeout_is_honoured_at_shutdown(self):
+        # 0.5 gave every process 10 s at shutdown, whatever its kill-timeout-ms.
+        self.start('saver', 1, 10, '--kill-timeout', '40s')
+        elapsed = self.stop_daemon(timeout=60)
+        self.assertGreaterEqual(elapsed, 34)
+        self.assertLess(elapsed, 42)
+        self.assertEqual((self.home/'saved').read_text(), 'state saved')
+        self.assert_logs(1, 'saver')
 
     def test_write_failure_is_reported_as_failed_shutdown(self):
         folder = self.home/'.pm3/processes/probe'

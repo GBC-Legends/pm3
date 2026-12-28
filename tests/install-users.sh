@@ -76,14 +76,20 @@ run
 grep -q '^User=root$' "$ROOT/etc/systemd/system/pm3-root.service"
 grep -q '^KillMode=mixed$' "$ROOT/etc/systemd/system/pm3-root.service"
 grep -q 'HOME=/root' "$ROOT/etc/systemd/system/pm3-root.service"
+grep -q '^NotifyAccess=main$' "$ROOT/etc/systemd/system/pm3-root.service"
+grep -q '^TimeoutStopSec=30$' "$ROOT/etc/systemd/system/pm3-root.service"
 test -L "$ROOT/usr/local/bin/pm3"
 test -d "$ROOT/root/.pm3"
 test ! -e "$ROOT/var/lib/pm3"
 echo retained > "$ROOT/root/.pm3/sentinel"
+# The stop timeout covers the longest saved kill-timeout-ms.
+mkdir -p "$ROOT/home/ubuntu/.pm3/configs"
+printf 'process "slow" format=4 {\n    kill-timeout-ms 60000\n}\n' > "$ROOT/home/ubuntu/.pm3/configs/slow.kdl"
 # sudo's caller is selected by default, independently of root's HOME.
 chroot "$ROOT" /bin/env PATH=/bin SUDO_USER=ubuntu HOME=/root /bin/sh /install.sh --yes --from-dir /bundle
 grep -q '^User=ubuntu$' "$ROOT/etc/systemd/system/pm3-ubuntu.service"
 grep -q 'HOME=/home/ubuntu' "$ROOT/etc/systemd/system/pm3-ubuntu.service"
+grep -q '^TimeoutStopSec=75$' "$ROOT/etc/systemd/system/pm3-ubuntu.service"
 test -d "$ROOT/home/ubuntu/.pm3"
 grep -q 'ubuntu ping HOME=/home/ubuntu' "$ROOT/run/cli.log"
 run --user ubuntu
