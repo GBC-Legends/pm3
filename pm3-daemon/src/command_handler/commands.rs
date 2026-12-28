@@ -10,6 +10,8 @@ pub enum CmdReply {
     Stream(mpsc::Receiver<anyhow::Result<LogChunk>>),
 }
 
+// Commands are sent one at a time; the biggest variant costs nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum RunnerCommand {
     Ping {
@@ -45,6 +47,10 @@ pub enum RunnerCommand {
         reply: oneshot::Sender<anyhow::Result<String>>,
     },
     Flush {
+        programs: Vec<String>,
+        reply: oneshot::Sender<anyhow::Result<String>>,
+    },
+    Reset {
         programs: Vec<String>,
         reply: oneshot::Sender<anyhow::Result<String>>,
     },

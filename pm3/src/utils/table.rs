@@ -99,6 +99,7 @@ pub fn json_row(p: &PmProcessStatusInfo) -> serde_json::Value {
         "exit_code": p.exit_code,
         "restarts": p.restarts,
         "last_exit": p.last_exit,
+        "procs": p.procs,
     })
 }
 
@@ -271,6 +272,7 @@ mod tests {
             exit_code: None,
             restarts: 0,
             last_exit: None,
+            procs: Some(1),
         }
     }
 

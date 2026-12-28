@@ -100,10 +100,12 @@ pub async fn start_application() -> anyhow::Result<()> {
     drop(tcp);
 
     // Stop accepting commands, terminate applications, then drain their pipes.
-    // These bounds leave headroom within systemd's 30-second stop timeout.
+    // Each application gets its own kill-timeout-ms (the runner tells systemd
+    // to wait that long); this bound only guards against a hang.
     let _ = stop_runner_tx.send(());
-    let runner_result = match tokio::time::timeout(Duration::from_secs(15), &mut runner_task).await
-    {
+    let runner_bound =
+        Duration::from_millis(pm3_common::config::MAX_KILL_TIMEOUT_MS + runner::SHUTDOWN_MARGIN_MS);
+    let runner_result = match tokio::time::timeout(runner_bound, &mut runner_task).await {
         Ok(result) => result.map_err(anyhow::Error::from).and_then(|r| r),
         Err(error) => {
             runner_task.abort();

@@ -38,6 +38,7 @@ pub(crate) fn parse_process(line: &[u8]) -> Option<PmProcessStatusInfo> {
     let mut exit_code = None;
     let mut restarts = 0;
     let mut last_exit = None;
+    let mut procs = None;
 
     for field in line.split(|b| *b == b'&') {
         let eq = match memchr::memchr(b'=', field) {
@@ -84,6 +85,9 @@ pub(crate) fn parse_process(line: &[u8]) -> Option<PmProcessStatusInfo> {
             b"restarts" => {
                 restarts = atoi(value) as u32;
             }
+            b"procs" => {
+                procs = Some(atoi(value) as u32);
+            }
             b"last_exit" => {
                 last_exit = std::str::from_utf8(value).ok().and_then(|v| v.parse().ok());
             }
@@ -103,6 +107,7 @@ pub(crate) fn parse_process(line: &[u8]) -> Option<PmProcessStatusInfo> {
         exit_code,
         restarts,
         last_exit,
+        procs,
     })
 }
 

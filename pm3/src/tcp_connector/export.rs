@@ -62,6 +62,9 @@ fn relative(cfg: &mut ProcessConfig, dir: &Path) {
     if cwd.starts_with(dir) {
         cfg.exec_dir = infra::relative_to(dir, &cwd);
     }
+    if let Some(logs) = cfg.log_dir.take() {
+        cfg.log_dir = Some(inside(dir, &logs).unwrap_or(logs));
+    }
     let system = cfg
         .exec_name
         .parent()
@@ -77,7 +80,7 @@ fn relative(cfg: &mut ProcessConfig, dir: &Path) {
 }
 
 /// Writes `text` completely or not at all.
-fn write_file(path: &Path, text: &str, private: bool) -> std::io::Result<()> {
+pub(crate) fn write_file(path: &Path, text: &str, private: bool) -> std::io::Result<()> {
     let mut name = std::ffi::OsString::from(".");
     name.push(path.file_name().unwrap_or_default());
     name.push(".tmp");
@@ -273,12 +276,22 @@ pub fn run(opts: ExportOptions) -> Result<()> {
             processes.push(cfg);
         }
     }
+    let owners: Vec<Option<PathBuf>> = processes.iter().map(|p| p.infra_file.clone()).collect();
     write(processes, &opts.target)?;
     if opts.target.file.as_os_str() != "-" && !ui::json() {
-        println!(
-            "{} pm3 apply --adopt --dry-run   shows what changes when the file takes these processes over",
-            ui::paint("next:", Color::Cyan)
-        );
+        let file = canonical(&opts.target.file).ok();
+        if file.is_some() && owners.iter().all(|o| o.as_ref() == file.as_ref()) {
+            // Rewritten in place, e.g. in the newest format: nothing should change.
+            println!(
+                "{} pm3 apply --dry-run   shows that the processes already match the file",
+                ui::paint("next:", Color::Cyan)
+            );
+        } else {
+            println!(
+                "{} pm3 apply --adopt --dry-run   shows what changes when the file takes these processes over",
+                ui::paint("next:", Color::Cyan)
+            );
+        }
     }
     Ok(())
 }

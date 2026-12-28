@@ -1,14 +1,19 @@
 //! `infra.pm3.kdl`: the processes of one project, in its repository.
 //!
 //! ```kdl
-//! process "api" format=3 {
+//! process "api" format=4 {
 //!     exec "node"
 //!     args "server.js" "--port" "3000"
 //!     cwd "."
 //!     active #true
-//!     restart autorestart=#true max-restarts=15 min-uptime-ms=1000
+//!     restart autorestart=#true max-restarts=15 min-uptime-ms=1000 delay-ms=0
+//!     stop-exit-codes #null
 //!     kill-timeout-ms 5000
+//!     max-memory #null
+//!     cron #null
 //!     max-log-size-mb 10
+//!     log-timestamps #false
+//!     log-dir #null
 //!     env-file ".env"
 //! }
 //! ```
@@ -17,7 +22,10 @@
 //! two things left out because they are not the project's to say: `id` (the
 //! daemon numbers processes) and `infra-file` (it is this file).
 //!
-//! `cwd`, `env-file` and an `exec` with a slash are relative to the file's
+//! Blocks in `format=3` (pm3 0.5) are still read, without the settings that
+//! format did not have; `pm3 export` writes the file anew in `format=4`.
+//!
+//! `cwd`, `env-file`, `log-dir` and an `exec` with a slash are relative to the file's
 //! directory; an `exec` without one is a command, looked up in PATH. `args`
 //! are passed as they are written.
 //!
@@ -25,7 +33,9 @@
 //! instead of `X`. It must exist; the two are never merged.
 
 use crate::config::{ProcessConfig, validate_proc_name};
-use crate::kdl_config::{Ctx, FORMAT, Layout, Problem, parse_document, quote, settings_of};
+use crate::kdl_config::{
+    Ctx, FORMAT, Layout, Problem, RESTART, RESTART_3, parse_document, quote, settings_of,
+};
 use kdl::KdlNode;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -40,10 +50,38 @@ pub const SETTINGS: &[&str] = &[
     "cwd",
     "active",
     "restart",
+    "stop-exit-codes",
+    "kill-timeout-ms",
+    "max-memory",
+    "cron",
+    "max-log-size-mb",
+    "log-timestamps",
+    "log-dir",
+    "env-file",
+];
+
+/// Settings of a `format=3` block (pm3 0.5).
+const SETTINGS_3: &[&str] = &[
+    "exec",
+    "args",
+    "cwd",
+    "active",
+    "restart",
     "kill-timeout-ms",
     "max-log-size-mb",
     "env-file",
 ];
+
+/// A whole infra file, read and checked.
+#[derive(Debug)]
+pub struct Parsed {
+    /// Every process with absolute paths, the variables of its env file in
+    /// `env` and the file as its owner.
+    pub processes: Vec<ProcessConfig>,
+    /// Processes written in an older format (still read; `pm3 export`
+    /// writes them in the current one).
+    pub outdated: Vec<String>,
+}
 
 /// Where a file is read from, and how.
 pub struct Source<'a> {
@@ -86,18 +124,35 @@ fn variant(file: &Path, env: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Reads a whole infra file: every process with absolute paths, the variables
-/// of its env file in `env` and the file as its owner; or every problem there
-/// is, in the order of the lines. Programs, directories and env files must exist.
-pub fn parse(text: &str, source: &Source) -> Result<Vec<ProcessConfig>, Vec<Problem>> {
+/// Reads a whole infra file, or reports every problem there is, in the order
+/// of the lines. Programs, directories and env files must exist.
+pub fn parse(text: &str, source: &Source) -> Result<Parsed, Vec<Problem>> {
     let doc = parse_document(text).map_err(|e| vec![e])?;
     let ctx = Ctx { text };
     let mut problems = Vec::new();
     let mut all = Vec::new();
+    let mut outdated = Vec::new();
     let mut lines: HashMap<String, usize> = HashMap::new();
+    let mut log_dirs: HashMap<PathBuf, String> = HashMap::new();
     for node in doc.nodes() {
         match process(&ctx, node, source, &mut problems) {
-            Some(cfg) => {
+            Some((cfg, old)) => {
+                if old {
+                    outdated.push(cfg.proc_name.clone());
+                }
+                if let Some(dir) = &cfg.log_dir
+                    && let Some(other) = log_dirs.insert(dir.clone(), cfg.proc_name.clone())
+                    && other != cfg.proc_name
+                {
+                    problems.push(ctx.err(
+                        node,
+                        format!(
+                            "{}: log-dir {} is also the log-dir of \"{other}\"; each process needs its own",
+                            cfg.proc_name,
+                            dir.display()
+                        ),
+                    ));
+                }
                 let line = ctx.err(node, "").line;
                 if let Some(first) = lines.insert(cfg.proc_name.clone(), line) {
                     problems.push(ctx.err(
@@ -120,21 +175,24 @@ pub fn parse(text: &str, source: &Source) -> Result<Vec<ProcessConfig>, Vec<Prob
         });
     }
     if problems.is_empty() {
-        Ok(all)
+        Ok(Parsed {
+            processes: all,
+            outdated,
+        })
     } else {
         problems.sort_by_key(|p| p.line);
         Err(problems)
     }
 }
 
-/// `None` when not even the name could be read; otherwise what was read, with
-/// the rest in `problems`.
+/// `None` when not even the name could be read; otherwise what was read and
+/// whether it is in an older format, with the rest in `problems`.
 fn process(
     ctx: &Ctx,
     node: &KdlNode,
     source: &Source,
     problems: &mut Vec<Problem>,
-) -> Option<ProcessConfig> {
+) -> Option<(ProcessConfig, bool)> {
     let name = match ctx.process_name(node) {
         Ok(name) => name,
         Err(e) => {
@@ -148,8 +206,23 @@ fn process(
             format!("process \"{name}\": remove id=; the daemon numbers processes itself"),
         ));
     }
-    match ctx.format(node) {
-        Ok(Some(FORMAT)) => {}
+    let (layout, old) = match ctx.format(node) {
+        Ok(Some(FORMAT)) => (
+            Layout {
+                settings: SETTINGS,
+                optional: &[],
+                restart: RESTART,
+            },
+            false,
+        ),
+        Ok(Some(3)) => (
+            Layout {
+                settings: SETTINGS_3,
+                optional: &[],
+                restart: RESTART_3,
+            },
+            true,
+        ),
         Ok(found) => {
             let found = found.map_or("no format".to_string(), |n| format!("format={n}"));
             problems.push(ctx.err(
@@ -163,12 +236,8 @@ fn process(
             problems.push(e);
             return None;
         }
-    }
-
-    let layout = Layout {
-        settings: SETTINGS,
-        optional: &[],
     };
+
     let before = problems.len();
     let mut block = ctx.block(node, name.clone(), &layout, problems);
     let readable = problems.len() == before;
@@ -246,6 +315,24 @@ fn process(
         }
         cfg.env_file = Some(path);
     }
+    if let Some(written) = cfg.log_dir.take() {
+        let path = normalize(&dir.join(&written));
+        if path.exists() && !path.is_dir() {
+            complain(
+                "log-dir",
+                format!("'log-dir' is not a directory: {}", path.display()),
+            );
+        } else if !path.exists() && !path.parent().is_some_and(Path::is_dir) {
+            complain(
+                "log-dir",
+                format!(
+                    "'log-dir' {} does not exist, and neither does its parent directory",
+                    path.display()
+                ),
+            );
+        }
+        cfg.log_dir = Some(path);
+    }
     cfg.infra_file = Some(source.file.to_path_buf());
     // Missing paths were reported above.
     problems.extend(
@@ -253,7 +340,7 @@ fn process(
             .into_iter()
             .filter(|p| !p.message.starts_with("exec_")),
     );
-    Some(block.cfg)
+    Some((block.cfg, old))
 }
 
 /// Writes an infra file for `processes`. Their `exec_name`, `exec_dir` and
@@ -265,19 +352,42 @@ pub fn render(processes: &[ProcessConfig]) -> String {
          // Every setting is required. Paths are relative to this file.\n",
     );
     for cfg in processes {
-        out.push_str(&format!(
-            "\nprocess {} format={FORMAT} {{\n",
-            quote(&cfg.proc_name)
-        ));
-        for (key, value) in settings_of(cfg) {
-            if SETTINGS.contains(&key) {
-                out.push_str(format!("    {key} {value}").trim_end());
-                out.push('\n');
-            }
-        }
-        out.push_str("}\n");
+        out.push('\n');
+        out.push_str(&render_block(cfg));
     }
     out
+}
+
+/// One `process` block of an infra file (see [`render`]), with a newline.
+pub fn render_block(cfg: &ProcessConfig) -> String {
+    let mut out = format!("process {} format={FORMAT} {{\n", quote(&cfg.proc_name));
+    for (key, value) in settings_of(cfg) {
+        if SETTINGS.contains(&key) {
+            out.push_str(format!("    {key} {value}").trim_end());
+            out.push('\n');
+        }
+    }
+    out.push_str("}\n");
+    out
+}
+
+/// Where the block of process `name` is in `text` (from `process` to its
+/// closing `}`), to replace it and keep the rest of the file as it is.
+pub fn block_span(text: &str, name: &str) -> Option<std::ops::Range<usize>> {
+    let doc = parse_document(text).ok()?;
+    let node = doc.nodes().iter().find(|n| {
+        n.name().value() == "process"
+            && n.entries()
+                .iter()
+                .find(|e| e.name().is_none())
+                .and_then(|e| e.value().as_string())
+                == Some(name)
+    })?;
+    let span = node.span();
+    let raw = text.get(span.offset()..span.offset() + span.len())?;
+    let start = span.offset() + raw.find("process")?;
+    let end = span.offset() + raw.rfind('}')? + 1;
+    Some(start..end)
 }
 
 /// `path` as an infra file in `dir` writes it: `.`, `./x/y`, or unchanged
@@ -324,6 +434,7 @@ mod tests {
                     which: &|c| (c == "node").then(|| node.clone()),
                 },
             )
+            .map(|parsed| parsed.processes)
             .map_err(|all| all.iter().map(Problem::to_string).collect())
         }
     }
@@ -335,6 +446,13 @@ mod tests {
     }
 
     fn block(name: &str) -> String {
+        format!(
+            "process \"{name}\" format=4 {{\n    exec \"node\"\n    args \"app.js\"\n    cwd \".\"\n    active #true\n    restart autorestart=#true max-restarts=15 min-uptime-ms=1000 delay-ms=0\n    stop-exit-codes #null\n    kill-timeout-ms 5000\n    max-memory #null\n    cron #null\n    max-log-size-mb 10\n    log-timestamps #false\n    log-dir #null\n    env-file \".env\"\n}}\n"
+        )
+    }
+
+    /// The same block as pm3 0.5 wrote it.
+    fn block_3(name: &str) -> String {
         format!(
             "process \"{name}\" format=3 {{\n    exec \"node\"\n    args \"app.js\"\n    cwd \".\"\n    active #true\n    restart autorestart=#true max-restarts=15 min-uptime-ms=1000\n    kill-timeout-ms 5000\n    max-log-size-mb 10\n    env-file \".env\"\n}}\n"
         )
@@ -373,7 +491,7 @@ mod tests {
         assert_eq!(all[0].env["A"], "2");
         let err = p.parse(&block("api"), Some("staging")).unwrap_err();
         assert_eq!(err.len(), 1, "{err:?}");
-        assert!(err[0].starts_with("line 9: api: env file "), "{err:?}");
+        assert!(err[0].starts_with("line 14: api: env file "), "{err:?}");
         assert!(err[0].contains(".env.staging does not exist"), "{err:?}");
         assert!(validate_env_name("../x").is_err() && validate_env_name("").is_err());
     }
@@ -409,11 +527,11 @@ mod tests {
         let err = p.parse(&text, None).unwrap_err();
         let want = [
             "line 2: a: 'exec' names the command 'nod'",
-            "line 7: kill-timeout-ms must be at most",
-            "line 14: b: 'cwd' is not a directory",
-            "line 15: active must be #true or #false",
-            "line 16: unknown setting 'colour'",
-            "line 22: process \"a\" is already defined on line 1",
+            "line 8: kill-timeout-ms must be at most",
+            "line 19: b: 'cwd' is not a directory",
+            "line 20: active must be #true or #false",
+            "line 21: unknown setting 'colour'",
+            "line 32: process \"a\" is already defined on line 1",
         ];
         assert_eq!(err.len(), want.len(), "{err:#?}");
         for (e, w) in err.iter().zip(want) {
@@ -425,10 +543,10 @@ mod tests {
     fn what_belongs_to_the_daemon_is_refused() {
         let p = Project::new("refused");
         for (from, to, want) in [
-            ("format=3", "format=3 id=1", "remove id="),
-            ("format=3", "format=2", "has format=2; an infra file needs"),
-            (" format=3", "", "has no format; an infra file needs"),
-            ("format=3", "format=9", "newer pm3"),
+            ("format=4", "format=4 id=1", "remove id="),
+            ("format=4", "format=2", "has format=2; an infra file needs"),
+            (" format=4", "", "has no format; an infra file needs"),
+            ("format=4", "format=9", "newer pm3"),
             (
                 "env-file \".env\"",
                 "env-file \".env\"\n infra-file \"/x\"",
@@ -440,6 +558,116 @@ mod tests {
         }
         assert!(p.parse("// nothing\n", None).is_err());
         assert!(p.parse(&block("api")[..60], None).is_err());
+    }
+
+    #[test]
+    fn format_3_blocks_are_read_and_marked() {
+        let p = Project::new("format3");
+        let source = |file: &Path| {
+            let file = file.to_path_buf();
+            move |text: &str| {
+                parse(
+                    text,
+                    &Source {
+                        file: &file,
+                        env: None,
+                        which: &|_| None,
+                    },
+                )
+            }
+        };
+        let read = source(&p.0.join(FILE_NAME));
+        let text =
+            format!("{}{}", block_3("old"), block("new")).replace("\"node\"", "\"./bin/run\"");
+        let parsed = read(&text).unwrap();
+        assert_eq!(parsed.outdated, ["old"]);
+        assert_eq!(parsed.processes[0].stop_exit_codes, Vec::<i32>::new());
+        assert_eq!(parsed.processes[0].restart, parsed.processes[1].restart);
+        // A format 3 block is still strict about its own settings.
+        let lost = block_3("old").replace("    active #true\n", "");
+        let err = p.parse(&lost, None).unwrap_err();
+        assert!(err[0].contains("missing 'active'"), "{err:?}");
+    }
+
+    #[test]
+    fn new_settings_are_read_and_checked() {
+        let p = Project::new("new");
+        std::fs::create_dir_all(p.0.join("logs")).unwrap();
+        let text = block("api")
+            .replace("stop-exit-codes #null", "stop-exit-codes 0 2")
+            .replace("max-memory #null", "max-memory \"500M\"")
+            .replace("cron #null", "cron \"0 3 * * *\"")
+            .replace("log-timestamps #false", "log-timestamps #true")
+            .replace("log-dir #null", "log-dir \"./logs/api\"")
+            .replace("delay-ms=0", "delay-ms=2000");
+        let cfg = &p.parse(&text, None).unwrap()[0];
+        assert_eq!(cfg.stop_exit_codes, [0, 2]);
+        assert_eq!(cfg.max_memory, Some(500 << 20));
+        assert_eq!(cfg.cron.as_deref(), Some("0 3 * * *"));
+        assert!(cfg.log_timestamps);
+        assert_eq!(cfg.log_dir, Some(p.0.join("logs").join("api")));
+        assert_eq!(cfg.restart.delay_ms, 2000);
+        for (from, to, want) in [
+            (
+                "max-memory #null",
+                "max-memory \"500 megs\"",
+                "line 9: max-memory: '500 megs' is not a size",
+            ),
+            (
+                "cron #null",
+                "cron \"0 3 * *\"",
+                "line 10: cron: a schedule has 5 fields",
+            ),
+            (
+                "stop-exit-codes #null",
+                "stop-exit-codes 0 300",
+                "line 7: stop-exit-codes: 300",
+            ),
+            (
+                "stop-exit-codes #null",
+                "stop-exit-codes",
+                "line 7: 'stop-exit-codes' needs codes",
+            ),
+            (
+                "log-dir #null",
+                "log-dir \"./no/such/dir\"",
+                "line 13: api: 'log-dir'",
+            ),
+            ("delay-ms=0", "", "line 6: 'restart' is missing delay-ms"),
+        ] {
+            let err = p.parse(&block("api").replace(from, to), None).unwrap_err();
+            assert!(
+                err.len() == 1 && err[0].starts_with(want),
+                "{want}: {err:?}"
+            );
+        }
+        let twice = format!(
+            "{}{}",
+            block("a").replace("log-dir #null", "log-dir \"./logs\""),
+            block("b").replace("log-dir #null", "log-dir \"./logs\"")
+        );
+        let err = p.parse(&twice, None).unwrap_err();
+        assert!(err[0].contains("also the log-dir of \"a\""), "{err:?}");
+    }
+
+    #[test]
+    fn a_block_can_be_found_and_replaced() {
+        let text = format!(
+            "// my notes\n{}\n// between\n{}// end\n",
+            block("a"),
+            block("b")
+        );
+        let span = block_span(&text, "b").unwrap();
+        assert!(text[span.clone()].starts_with("process \"b\""));
+        assert!(text[span.clone()].ends_with('}'));
+        let mut new = text.clone();
+        new.replace_range(span, "process \"b\" {}");
+        assert!(
+            new.contains("// between\nprocess \"b\" {}\n// end"),
+            "{new}"
+        );
+        assert!(new.starts_with("// my notes\nprocess \"a\""));
+        assert!(block_span(&text, "c").is_none());
     }
 
     #[test]
@@ -456,6 +684,7 @@ mod tests {
                 c.exec_name = relative_to(&p.0, &c.exec_name);
                 c.exec_dir = relative_to(&p.0, &c.exec_dir);
                 c.env_file = c.env_file.map(|f| relative_to(&p.0, &f));
+                c.log_dir = c.log_dir.map(|f| relative_to(&p.0, &f));
                 c
             })
             .collect();

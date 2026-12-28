@@ -43,6 +43,24 @@ systemctl status pm3-ubuntu
 pm3 list
 ```
 
+## Updating from 0.5 to 0.6
+
+Run the installer again, as above. It also writes a new systemd unit, so that at shutdown each process gets its own `kill-timeout-ms` instead of a fixed 10 seconds. See [systemd and multiple users](/docs/configuration/systemd/#managing-the-service).
+
+Saved process files keep working: `format=3` (0.5) and `format=2` (0.4) files are read as they are, with the new settings off. The next `pm3 save` or `pm3 apply` writes them as `format=4`, with every new line. pm3 0.5 cannot read `format=4`, so after a save or an apply you cannot go back to 0.5 with those files; copy `~/.pm3/configs` first if you may want to.
+
+An `infra.pm3.kdl` with `format=3` blocks still applies, and `pm3 apply` prints a hint to write it anew with every setting:
+
+```sh
+pm3 export infra.pm3.kdl --only api,worker --force
+```
+
+`pm3 check` shows the state of each file.
+
+CPU and memory now count the whole process tree, so an app started through `npm start` or a shell script shows more than before: what it really uses.
+
+The wire protocol has not changed: a 0.6 CLI works with a 0.5 daemon for the commands both know. `pm3 reset` sent to a 0.5 daemon asks you to restart the daemon.
+
 ## Updating from 0.4 to 0.5
 
 Saved process files keep working: `format=2` files are read as they are. The next `pm3 save` or `pm3 apply` writes them as `format=3`, with two more settings that say which [infra file](/docs/process-management/infra-file/) a process belongs to. pm3 0.4 cannot read `format=3`, so copy `~/.pm3/configs` first if you may want to go back.

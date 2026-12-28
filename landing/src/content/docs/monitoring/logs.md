@@ -1,6 +1,6 @@
 ---
 title: Logs
-description: Stream, clear and rotate process logs.
+description: Stream, search, clear and rotate process logs, with timestamps in the files and a log directory of your choice.
 order: 1
 ---
 
@@ -17,7 +17,33 @@ Each process has its own directory under your PM3 home:
 ~/.pm3/processes/NAME/stderr.log
 ```
 
-They are plain text files, so `tail`, `grep` and `less` work on them directly. Rotated output is kept next to them as gzip archives; see [Log rotation](#log-rotation).
+They are plain text files, so `tail`, `grep` and `less` work on them directly. Rotated output is kept next to them as gzip archives; see [Log rotation](#log-rotation). `pm3 describe NAME` shows where the files of a process are.
+
+### Another log directory
+
+`--log-dir DIR` on `pm3 start`, or `log-dir` in the [saved file](/docs/process-management/save-and-revive/#the-saved-files) or an [infra file](/docs/process-management/infra-file/#the-file), puts `stdout.log`, `stderr.log` and their `.gz` archives in that directory instead:
+
+```sh
+pm3 start server.js --name api --log-dir /srv/api/logs
+```
+
+In an infra file the path is relative to the file: `log-dir "./logs"`. The directory, or at least its parent, must exist; this is checked by `pm3 start` and `pm3 apply`. Two processes cannot share one log directory, since both would write `stdout.log`.
+
+### Timestamps in the files
+
+By default a log line is exactly what the program printed. With `--log-timestamps` on `pm3 start`, or `log-timestamps #true` in the file, every line starts with the local time it was written, in ISO 8601 with the offset:
+
+```text
+2026-12-27T14:03:05.123+03:00 server listening
+```
+
+The files then show when each line was written, and [`pm3 logs --since`](#searching-logs) can pick lines by their time.
+
+pm3 also writes a line of its own into the stdout log when it restarts a process, with the [reason](/docs/process-management/start/#automatic-restarts):
+
+```text
+[pm3] restarted: memory 812.0 MiB over max-memory 500M for 3 samples in a row
+```
 
 ## Streaming logs
 
@@ -52,6 +78,9 @@ worker   ┃ retrying job 812: timeout
 | `-t`, `--timestamp` | Prefix live lines with the time they were written, `HH:MM:SS` in UTC. Past lines read from the files have no time and show `--:--:--`. |
 | `--nostream` | Print the past lines and exit instead of following. |
 | `--raw` | Print the lines only, without the name prefix. |
+| `--since DURATION` | Search: lines of the last `30s`, `15m`, `2h`, `7d`. See [Searching logs](#searching-logs). |
+| `--grep TEXT` | Search: lines that contain `TEXT`. |
+| `-i`, `--ignore-case` | With `--grep`: ignore case. |
 
 ```sh
 pm3 logs api --err --nostream -n 50   # why did it crash?
@@ -60,6 +89,26 @@ pm3 logs api --raw --nostream | grep ERROR
 ```
 
 Colours are turned off with `--no-color`, `NO_COLOR=1`, or when the output is not a terminal.
+
+## Searching logs
+
+```sh
+pm3 logs api --since 2h --grep error
+pm3 logs api --grep timeout -i
+pm3 logs --since 30m
+```
+
+With `--since` or `--grep`, `pm3 logs` searches instead of following: it reads the current files **and** the gzip archives of each process, oldest first, prints the lines that match and exits.
+
+- `--grep TEXT` keeps lines that contain `TEXT`; `-i` ignores case.
+- `--since DURATION` keeps lines of the last `30s`, `15m`, `2h` or `7d`.
+- `--err` and `--out` search one stream; `--raw` leaves out the name prefix.
+
+The CLI reads the files itself; it asks the daemon only where they are, so a `log-dir` works too. A line at the end tells how many lines matched.
+
+`--since` is exact for a process with [timestamps in its files](#timestamps-in-the-files). Without them, a line has no time, so `--since` takes whole files by the time they were last written, and pm3 warns that the result is approximate.
+
+With `--json` you get `{"ok":true,"matches":[...],"approximate":[...]}`: each match has `name`, `stream` and `line`, and `approximate` names the processes whose files have no timestamps.
 
 ## Clearing logs
 
@@ -82,7 +131,7 @@ Logs are rotated by size. When `stdout.log` or `stderr.log` would grow past the 
 └─ stdout.5.log.gz     oldest archive
 ```
 
-Read archives with `zless` or `zcat`. `pm3 logs` reads only the current files.
+Read archives with `zless` or `zcat`, or search them with [`pm3 logs --grep`](#searching-logs). `pm3 logs` without `--since` or `--grep` reads only the current files. With a [`log-dir`](#another-log-directory) the archives are in that directory.
 
 Set another limit, in whole megabytes, with `--max-size` when you start the process:
 

@@ -11,6 +11,8 @@ pub struct LogMsg {
     pub idx: u64,
     pub stream: StreamKind,
     pub bytes: Vec<u8>,
+    /// A line from pm3 itself (`[pm3] restarted: ...`): starts a line of its own.
+    pub note: bool,
 }
 
 pub struct LoggingInstance {
@@ -57,6 +59,7 @@ impl LoggingInstance {
                                 idx,
                                 stream,
                                 bytes: buf[..n].to_vec(),
+                                note: false,
                             })
                             .is_err()
                         {

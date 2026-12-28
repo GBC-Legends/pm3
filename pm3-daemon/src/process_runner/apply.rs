@@ -20,7 +20,7 @@ use super::runner::{ProcessRunner, batch, forget};
 use super::{env_file, idx};
 use crate::metrics::metrics_service::MetricsService;
 use crate::models::pm3_config::PmProcessConfig;
-use crate::process_runner::pm3_process::PmProcess;
+use crate::process_runner::pm3_process::{PmProcess, RestartReason};
 use crate::utils::pm3_safe_cfg_handler::{
     Staged, configs_dir, recover_interrupted_save, remove_config, stage_config, sync_dir,
 };
@@ -152,11 +152,11 @@ impl ProcessRunner {
                                 "created and started"
                             }
                             Step::Restart(grace) => {
-                                p.cycle(Some(grace)).await?;
+                                p.cycle(Some(grace), RestartReason::Apply).await?;
                                 "restarted"
                             }
                             Step::Start => {
-                                p.cycle(None).await?;
+                                p.cycle(None, RestartReason::Apply).await?;
                                 "was not running; started"
                             }
                             Step::Stop(grace) => {
@@ -221,6 +221,31 @@ impl ProcessRunner {
                 }
             }
             wanted.push(self.compare(config, from_file, existing, req.restart).await);
+        }
+        // Two processes writing the same log files would mix them up.
+        for w in &wanted {
+            let Some(dir) = &w.config.log_dir else {
+                continue;
+            };
+            for p in &self.processes {
+                if *p.proc_name == *w.config.proc_name
+                    || wanted.iter().any(|o| *o.config.proc_name == *p.proc_name)
+                {
+                    continue;
+                }
+                if p.config().await.log_dir.as_ref() == Some(dir) {
+                    return Err(ErrorReport::new(
+                        "two processes would share log files; nothing was changed",
+                    )
+                    .detail(&w.config.proc_name, format!("log-dir {}", dir.display()))
+                    .detail(
+                        format!("{} ({})", p.proc_name, p.idx),
+                        "already writes its logs there",
+                    )
+                    .hint("give each process its own log-dir")
+                    .into());
+                }
+            }
         }
         if !taken.is_empty() {
             let mut report = ErrorReport::new(format!(

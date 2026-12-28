@@ -1,6 +1,7 @@
 pub mod apply;
 pub mod env_file;
 pub mod pm3_process;
+pub mod proc_tree;
 pub mod runner;
 
 mod idx {

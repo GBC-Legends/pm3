@@ -28,15 +28,21 @@ fn clock(ts_ms: u64) -> String {
 }
 
 pub struct Printer {
-    names: HashMap<u64, String>,
-    name_width: usize,
-    opts_timestamp: bool,
-    raw: bool,
-    stderr_only: Option<bool>,
+    pub(crate) names: HashMap<u64, String>,
+    pub(crate) name_width: usize,
+    pub(crate) opts_timestamp: bool,
+    pub(crate) raw: bool,
+    pub(crate) stderr_only: Option<bool>,
 }
 
 impl Printer {
-    fn line(&self, id: u64, stderr: bool, ts_ms: Option<u64>, text: &str) -> Option<String> {
+    pub(crate) fn line(
+        &self,
+        id: u64,
+        stderr: bool,
+        ts_ms: Option<u64>,
+        text: &str,
+    ) -> Option<String> {
         if self.stderr_only.is_some_and(|only_err| only_err != stderr) {
             return None;
         }
@@ -156,7 +162,7 @@ pub fn run(opts: LogsOptions) -> Result<()> {
 }
 
 /// id → name of every process.
-fn process_names() -> Result<HashMap<u64, String>> {
+pub(crate) fn process_names() -> Result<HashMap<u64, String>> {
     let reply = send_command(Command::ListPrograms)?;
     let mut names = HashMap::new();
     let mut parts = reply.split_whitespace();

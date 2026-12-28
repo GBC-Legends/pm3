@@ -20,6 +20,7 @@ In the commands below, `TARGET` is a process name, a process ID, or `all`.
 | `pm3 delete TARGET... [--yes]` | `remove`, `rm` | Stop processes and remove them from the list. `delete all` asks first; `-y`, `--yes` skips the question. |
 | `pm3 list` | `ls`, `status` | Show all processes. See [Listing processes](/docs/process-management/list/). |
 | `pm3 describe TARGET` | `show` | Show the details of one process. See [below](#pm3-describe). |
+| `pm3 reset TARGET...` | | Set the restart counters back to zero. Starts and stops nothing. See [Reset](/docs/process-management/stop-and-restart/#reset). |
 
 ### pm3 start options
 
@@ -33,13 +34,22 @@ pm3's own options, the ones below and the [global options](#global-options), are
 | `-e`, `--env KEY=VALUE` | Set a variable in the process's `.env` file, its whole environment. Repeatable. See [Environment variables](/docs/configuration/environment/). |
 | `--env-file FILE` | Add the variables of a `KEY=value` file to the process's `.env`. `--env` values win over the file. |
 | `-m`, `--max-size MB` | Rotate each log file when it would grow past this many megabytes (whole number, 1 to 65 535; default 10). |
+| `--log-timestamps` | Start every line in the log files with the local time. |
+| `--log-dir DIR` | Keep `stdout.log`, `stderr.log` and their archives in `DIR` instead of `~/.pm3/processes/NAME`. It, or its parent, must exist. |
 | `--no-autorestart` | Do not restart the program when it exits on its own. |
+| `--max-restarts N` | Give up after this many quick crashes in a row. Default 15. |
+| `--restart-delay DURATION` | Wait at least this long before each automatic restart, such as `5s`. Default `0`, at most `1h`. |
+| `--stop-exit-codes CODE...` | Exit codes that mean "done": not restarted, shown as stopped. `0 2` or `0,2`. |
+| `--max-memory SIZE` | Restart when the whole process tree stays above this memory for 3 samples in a row: `500M`, `1.5G`, `2GiB`. At least `1M`. |
+| `--cron SCHEDULE` | Restart a running process on this schedule, in server time: `"0 3 * * *"`, `@daily`. |
 | `--kill-timeout DURATION` | How long `pm3 stop` waits after `SIGTERM` before `SIGKILL`, such as `10s` or `500ms`. Default `5s`. |
 | `--no-wait` | Return at once instead of watching the first second for a crash. |
 
+See [Starting processes](/docs/process-management/start/#automatic-restarts) for restarts, the memory limit and schedules.
+
 ### Batch results
 
-`start`, `stop`, `restart`, `delete`, `flush` and `revive` print one line per process, with the time it took or a note:
+`start`, `stop`, `restart`, `delete`, `flush`, `reset` and `revive` print one line per process, with the time it took or a note:
 
 ```text
 ✔ api (1) restarted in 412 ms
@@ -60,12 +70,25 @@ pm3 describe api
 pm3 show 3
 ```
 
-`pm3 describe` takes one process name or ID and prints its name, ID, status, PID, start time, restart count, last exit code, CPU and memory, user, command line, working directory, the names of its environment variables (not their values), the path of its `.env` file, its restart settings and kill timeout, and its log files with the rotation size.
+`pm3 describe` takes one process name or ID and prints its name, ID, status, PID, start time, restart count, last exit, the reason and time of the last restart, CPU and memory, user, command line, working directory, the names of its environment variables (not their values), the path of its `.env` file, its restart settings, stop exit codes, memory limit, schedule with its next run and kill timeout, and its log files with the rotation size.
+
+CPU and memory are for the whole process tree; with more than one process the part of the first one is added:
+
+```text
+last restart  memory 812.0 MiB over max-memory 500M for 3 samples in a row · 2m 3s ago
+         cpu  12.0% (first process 0.1%)
+      memory  120.4 MiB for 3 processes (first one 3.3 MiB)
+  max memory  500M (restart after 3 samples in a row above it)
+        cron  0 3 * * * · next 2026-12-28 03:00
+```
+
+A full example is under [Inspecting a process](/docs/process-management/start/#inspecting-a-process).
 
 ## Projects
 
 | Command | Description |
 | --- | --- |
+| `pm3 init [FILE]` | Write `infra.pm3.kdl` by answering questions, show the plan, then apply it. Options: `--add`, `-y`/`--yes`. See [Start with pm3 init](/docs/process-management/infra-file/#start-with-pm3-init). |
 | `pm3 apply [FILE] [OPTIONS]` | Make the processes match `infra.pm3.kdl`: show the plan, then carry it out. Options: `--dry-run`, `--env NAME`, `--prune`, `--restart`, `--adopt`, `--no-wait`. |
 | `pm3 export [FILE]` | Write `infra.pm3.kdl` from the processes pm3 has now; `-` prints it. Options: `--only NAME,...`, `--with-env`, `--force`. |
 
@@ -75,7 +98,7 @@ See [infra.pm3.kdl and pm3 apply](/docs/process-management/infra-file/).
 
 | Command | Aliases | Description |
 | --- | --- | --- |
-| `pm3 logs [TARGET...]` | | Print recent lines and follow new output. See [Logs](/docs/monitoring/logs/). |
+| `pm3 logs [TARGET...]` | | Print recent lines and follow new output, or search the files and archives with `--since` and `--grep`. See [Logs](/docs/monitoring/logs/). |
 | `pm3 flush [TARGET...]` | `clear` | Empty log files. All processes when no target is given. |
 | `pm3 monit` | `monitor` | Open the [terminal monitor](/docs/monitoring/monit/). |
 | `pm3 metrics TARGET [--since SECS]` | | Print recent CPU and memory samples for one process. |
@@ -90,6 +113,15 @@ See [infra.pm3.kdl and pm3 apply](/docs/process-management/infra-file/).
 | `-t`, `--timestamp` | Prefix live lines with the time they were written (`HH:MM:SS`, UTC). |
 | `--nostream` | Print the past lines and exit instead of following. |
 | `--raw` | Lines only, without the name prefix. |
+| `--since DURATION` | Search the files and their gzip archives for lines of the last `30s`, `15m`, `2h` or `7d`, print them and exit. |
+| `--grep TEXT` | Search for lines that contain `TEXT`, print them and exit. |
+| `-i`, `--ignore-case` | With `--grep`: ignore case. |
+
+```sh
+pm3 logs api --since 2h --grep error
+```
+
+`--since` is exact only for processes with `--log-timestamps`; for the others it takes whole files by their modification time and says that the result is approximate. See [Searching logs](/docs/monitoring/logs/#searching-logs).
 
 ### Metrics
 
@@ -98,7 +130,7 @@ pm3 metrics api
 pm3 metrics 2 --since 300
 ```
 
-`pm3 metrics` takes one process name or ID and prints the samples from the last `--since` seconds (default 60), oldest first, with a bar for CPU and memory and a footer with the average and peak:
+`pm3 metrics` takes one process name or ID and prints the samples from the last `--since` seconds (default 60), oldest first, for the whole process tree, with a bar for CPU and memory and a footer with the average and peak:
 
 ```text
 TIME (UTC)   CPU            MEM
@@ -175,7 +207,7 @@ A `stop` or `restart` waits up to `kill-timeout-ms` for each process, so with ma
 
 ### JSON output
 
-`--json` is supported by `list`, `describe`, `metrics`, `check`, `apply`, `export`, `import --dry-run` and the batch commands (`start`, `stop`, `restart`, `delete`, `flush`, `revive`). The batch commands print `{"ok": ..., "action": ..., "results": [...]}` with one entry per target; `apply` adds the `plan`.
+`--json` is supported by `list`, `describe`, `metrics`, `check`, `apply`, `export`, `import --dry-run`, the log search (`logs --since`/`--grep`) and the batch commands (`start`, `stop`, `restart`, `delete`, `flush`, `reset`, `revive`). The batch commands print `{"ok": ..., "action": ..., "results": [...]}` with one entry per target; `apply` adds the `plan`.
 
 ```sh
 pm3 list --json | jq -r '.[] | select(.status != "running") | .name'
@@ -219,7 +251,8 @@ Other cases are explained the same way:
 - **The interpreter of a script is missing** (`node` for a `.js` file, say): the searched `PATH` and a hint to install it or to name one with `--interpreter`.
 - **The file is not executable, or has no `#!` line**: a hint to `chmod +x` it, or to start it through its interpreter with `--interpreter`. A `#!` line that names a missing interpreter is shown.
 - **The program exits right after `pm3 start`**: `pm3 start` watches the first second and prints the status, exit code, the last lines of standard error and the log file. `--no-wait` skips the watch.
-- **The CLI and the daemon are different versions**: a hint to update; the installer replaces both together.
+- **The CLI and the daemon are different versions**: a hint to update; the installer replaces both together. `pm3 reset` sent to a daemon older than 0.6 says to restart the daemon.
+- **A schedule or size is invalid**: the reason, such as `hour 25 is out of range (0-23)` or `'lots' is not a size; write it like 500M or 1G`.
 - **A saved file is invalid**: the file, the line and what is wrong. See [Save and revive](/docs/process-management/save-and-revive/#what-counts-as-an-error).
 
 ## Installer

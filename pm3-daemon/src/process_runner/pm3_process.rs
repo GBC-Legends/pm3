@@ -1,23 +1,88 @@
+use super::proc_tree::{Sampler, TreeStats, uid_of};
 use crate::logging::logging_service::LoggingService;
 use crate::metrics::metrics_service::MetricsLog;
 use crate::metrics::metrics_service::MetricsService;
 use crate::models::pm3_config::PmProcessConfig;
 use crate::utils::get_process_users::username_by_user_id;
 use crate::utils::pm3_safe_cfg_handler;
+use pm3_common::config::format_size;
+use pm3_common::cron::Cron;
 use pm3_common::protocol::ErrorReport;
+use pm3_common::time::Civil;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use sysinfo::{Pid, ProcessRefreshKind, System, UpdateKind};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
 use tokio::process::{Child, Command};
 
-/// Grace period for applications when the daemon itself shuts down.
-pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 const BACKOFF_BASE: Duration = Duration::from_millis(100);
 const BACKOFF_MAX: Duration = Duration::from_secs(15);
+/// Samples in a row over `max-memory` before a restart.
+pub const MEMORY_SAMPLES: u32 = 3;
+
+/// Why the application was (or is about to be) started again.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RestartReason {
+    /// Exited on its own: its code, or the signal that killed it.
+    Exited {
+        code: i32,
+        signal: Option<i32>,
+    },
+    /// The tree stayed above `max-memory`.
+    Memory {
+        used: u64,
+        limit: u64,
+    },
+    Cron(String),
+    Apply,
+    ByHand,
+}
+
+impl std::fmt::Display for RestartReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Exited {
+                signal: Some(sig), ..
+            } => write!(f, "killed by signal {}", signal_name(*sig)),
+            Self::Exited { code, .. } => write!(f, "exited with code {code}"),
+            Self::Memory { used, limit } => write!(
+                f,
+                "memory {} over max-memory {} for {MEMORY_SAMPLES} samples in a row",
+                mib(*used),
+                format_size(*limit)
+            ),
+            Self::Cron(expr) => write!(f, "cron \"{expr}\""),
+            Self::Apply => f.write_str("pm3 apply"),
+            Self::ByHand => f.write_str("pm3 restart"),
+        }
+    }
+}
+
+fn mib(bytes: u64) -> String {
+    format!("{:.1} MiB", bytes as f64 / 1024.0 / 1024.0)
+}
+
+/// `SIGKILL (9)`; just the number for others.
+pub fn signal_name(sig: i32) -> String {
+    let name = match sig {
+        1 => "SIGHUP",
+        2 => "SIGINT",
+        3 => "SIGQUIT",
+        4 => "SIGILL",
+        6 => "SIGABRT",
+        7 => "SIGBUS",
+        8 => "SIGFPE",
+        9 => "SIGKILL",
+        11 => "SIGSEGV",
+        13 => "SIGPIPE",
+        14 => "SIGALRM",
+        15 => "SIGTERM",
+        _ => return sig.to_string(),
+    };
+    format!("{name} ({sig})")
+}
 
 #[derive(Debug)]
 pub struct PmProcess {
@@ -41,6 +106,22 @@ struct PmProcessInner {
     started_unix: Option<u64>,
     /// Exit code of the previous run, kept while the process runs again.
     last_exit: Option<i32>,
+    /// The signal that ended the previous run, if one did.
+    last_signal: Option<i32>,
+    /// The last restart: why, and when (Unix seconds).
+    last_restart: Option<(RestartReason, u64)>,
+    /// Why the scheduled automatic restart happens.
+    pending: Option<RestartReason>,
+    /// The last sample of the tree, and its owner, for the current run.
+    stats: Option<TreeStats>,
+    user: Option<String>,
+    /// Samples in a row above `max-memory`.
+    over_memory: u32,
+    cron: Option<Cron>,
+    /// When the schedule restarts the process next (Unix seconds).
+    next_cron: Option<i64>,
+    /// The local minute of the last scheduled restart.
+    last_cron: Option<Civil>,
     /// Automatic restarts since the process was added or last started by hand.
     restarts: u32,
     /// Consecutive exits that happened before `min_uptime`.
@@ -66,6 +147,8 @@ pub enum PmProcessStatus {
     Finished(i32),
     /// Kept crashing; gave up after `max_restarts`.
     Errored(i32),
+    /// Exited with one of its `stop-exit-codes`: done, not restarted.
+    StoppedWithCode(i32),
 }
 
 #[derive(Debug, Default)]
@@ -81,6 +164,12 @@ pub struct PmProcessStatusInfo {
     restarts: u32,
     started_at: Option<u64>,
     last_exit: Option<i32>,
+    last_signal: Option<i32>,
+    procs: Option<u32>,
+    root_cpu: Option<f32>,
+    root_mem: Option<u64>,
+    last_restart: Option<(RestartReason, u64)>,
+    next_cron: Option<i64>,
 }
 
 impl PmProcessStatusInfo {
@@ -143,6 +232,7 @@ impl PmProcessStatusInfo {
         }
 
         push_opt(&mut s, "mem", self.memory_usage);
+        push_opt(&mut s, "procs", self.procs);
 
         if let Some(user) = &self.user {
             push_kv(&mut s, "user", user);
@@ -169,6 +259,15 @@ impl PmProcessStatusInfo {
             "cpu": self.cpu_usage,
             "mem": self.memory_usage,
             "user": self.user,
+            "procs": self.procs,
+            "root_cpu": self.root_cpu,
+            "root_mem": self.root_mem,
+            "last_signal": self.last_signal,
+            "last_restart": self.last_restart.as_ref().map(|(reason, at)| serde_json::json!({
+                "reason": reason.to_string(),
+                "at": at,
+            })),
+            "next_cron": self.next_cron,
         })
     }
 }
@@ -183,6 +282,7 @@ impl PmProcessStatus {
                 ("exited", Some(code))
             }
             PmProcessStatus::Errored(code) => ("errored", Some(code)),
+            PmProcessStatus::StoppedWithCode(code) => ("stopped", Some(code)),
             _ => ("stopped", None),
         }
     }
@@ -207,13 +307,64 @@ pub fn restart_backoff(fast_exits: u32) -> Duration {
 }
 
 impl PmProcessInner {
+    fn new(config: PmProcessConfig, status: PmProcessStatus) -> Self {
+        let mut inner = PmProcessInner {
+            config,
+            handle: None,
+            process_status: status,
+            #[cfg(unix)]
+            process_group: None,
+            started_at: None,
+            started_unix: None,
+            last_exit: None,
+            last_signal: None,
+            last_restart: None,
+            pending: None,
+            stats: None,
+            user: None,
+            over_memory: 0,
+            cron: None,
+            next_cron: None,
+            last_cron: None,
+            restarts: 0,
+            fast_exits: 0,
+            restart_at: None,
+        };
+        inner.schedule();
+        inner
+    }
+
+    /// Reads the schedule of the definition and when it is due next.
+    fn schedule(&mut self) {
+        self.cron = self
+            .config
+            .cron
+            .as_deref()
+            .and_then(|c| Cron::parse(c).ok());
+        self.next_cron = self
+            .cron
+            .as_ref()
+            .and_then(|c| c.next_run(unix_now() as i64, self.last_cron.as_ref()));
+    }
+
     /// Records an exit (or a failed automatic start) and decides what happens next.
-    fn on_exit(&mut self, code: i32, uptime: Option<Duration>, name: &str) {
+    fn on_exit(&mut self, code: i32, signal: Option<i32>, uptime: Option<Duration>, name: &str) {
         self.handle = None;
         self.started_at = None;
         self.started_unix = None;
+        self.stats = None;
+        self.over_memory = 0;
         self.last_exit = Some(code);
+        self.last_signal = signal;
         let policy = &self.config.restart;
+        if signal.is_none() && self.config.stop_exit_codes.contains(&code) {
+            self.process_status = PmProcessStatus::StoppedWithCode(code);
+            self.restart_at = None;
+            println!(
+                "Process {name} exited with code {code}, one of its stop-exit-codes; not restarting"
+            );
+            return;
+        }
         if !(self.config.active && policy.autorestart) {
             self.process_status = if code == 0 {
                 PmProcessStatus::Finished(code)
@@ -234,9 +385,10 @@ impl PmProcessInner {
             );
             return;
         }
-        let delay = restart_backoff(self.fast_exits);
+        let delay = restart_backoff(self.fast_exits).max(Duration::from_millis(policy.delay_ms));
         self.process_status = PmProcessStatus::Restarting;
         self.restart_at = Some(Instant::now() + delay);
+        self.pending = Some(RestartReason::Exited { code, signal });
         println!("Process {name} exited with code {code}; restarting in {delay:?}");
     }
 }
@@ -255,19 +407,7 @@ impl PmProcess {
             idx,
             proc_name,
             cycling: Mutex::new(()),
-            inner: Mutex::new(PmProcessInner {
-                config: cfg,
-                handle: None,
-                process_status: starting_status,
-                #[cfg(unix)]
-                process_group: None,
-                started_at: None,
-                started_unix: None,
-                last_exit: None,
-                restarts: 0,
-                fast_exits: 0,
-                restart_at: None,
-            }),
+            inner: Mutex::new(PmProcessInner::new(cfg, starting_status)),
         }
     }
 
@@ -313,23 +453,15 @@ impl PmProcess {
                 .into());
         }
 
-        let (stdout, stderr) =
-            LoggingService::get_logging_pair(self.idx, &cfg.proc_name, cfg.max_log_size).map_err(
-                |e| {
-                    failure(&format_args!("cannot open its log files: {e:#}"))
-                .detail(
-                    "logs",
-                    LoggingService::log_paths(&cfg.proc_name)
-                        .0
-                        .parent()
-                        .map(|d| d.display().to_string())
-                        .unwrap_or_default(),
-                )
-                .hint(
-                    "check that ~/.pm3/processes is writable by this user and the disk is not full",
-                )
-                },
-            )?;
+        let (stdout, stderr) = LoggingService::get_logging_pair(self.idx, cfg).map_err(|e| {
+            let dir = LoggingService::log_dir(cfg);
+            failure(&format_args!("cannot open its log files: {e:#}"))
+                .detail("logs", dir.display())
+                .hint(format!(
+                    "check that {} can be created and written by this user and the disk is not full",
+                    dir.display()
+                ))
+        })?;
 
         // The process's whole environment is its `.env` file.
         let env = super::env_file::load(&cfg.proc_name).map_err(|e| {
@@ -366,8 +498,27 @@ impl PmProcess {
         guard.started_at = Some(Instant::now());
         guard.started_unix = Some(unix_now());
         guard.restart_at = None;
+        guard.stats = None;
+        guard.user = None;
+        guard.over_memory = 0;
         guard.process_status = PmProcessStatus::Running;
         Ok(())
+    }
+
+    /// Notes a restart: `[pm3] restarted: REASON` in the process's log, the
+    /// reason for `describe`.
+    async fn record_restart(&self, reason: RestartReason) {
+        LoggingService::note(self.idx, &format!("[pm3] restarted: {reason}")).await;
+        self.inner.lock().await.last_restart = Some((reason, unix_now()));
+    }
+
+    /// Starts restart counting over (`pm3 reset`); the application is not
+    /// touched.
+    pub async fn reset_counters(&self) {
+        let mut guard = self.inner.lock().await;
+        guard.fast_exits = 0;
+        guard.restarts = 0;
+        guard.over_memory = 0;
     }
 
     /// Marks the process as wanted (or not) by the user. Starting by hand also
@@ -414,6 +565,7 @@ impl PmProcess {
             Ok(()) => {
                 guard.started_at = None;
                 guard.started_unix = None;
+                guard.stats = None;
                 guard.process_status = PmProcessStatus::Stopped;
                 Ok(true)
             }
@@ -430,52 +582,61 @@ impl PmProcess {
         }
     }
 
-    /// Graceful daemon shutdown: same as `terminate`, with the daemon's grace period.
+    /// Daemon shutdown: same as `terminate`, with the process's own
+    /// `kill-timeout-ms`.
     pub async fn shutdown(&self) -> anyhow::Result<()> {
-        self.terminate(Some(SHUTDOWN_GRACE)).await.map(|_| ())
+        self.terminate(None).await.map(|_| ())
+    }
+
+    /// The longest stop grace period of `processes`, in milliseconds.
+    pub async fn max_kill_timeout(processes: &[Arc<PmProcess>]) -> u64 {
+        let mut max = 0;
+        for p in processes {
+            max = max.max(p.inner.lock().await.config.kill_timeout_ms);
+        }
+        max
     }
 
     pub async fn get_current_status(
         &self,
-        sys: &mut System,
+        sampler: &mut Sampler,
     ) -> anyhow::Result<PmProcessStatusInfo> {
-        let process_guard = self.inner.lock().await;
+        let mut guard = self.inner.lock().await;
         let base = PmProcessStatusInfo {
             id: self.idx,
             name: self.proc_name.to_string(),
-            status: process_guard.process_status.clone(),
-            restarts: process_guard.restarts,
-            started_at: process_guard.started_unix,
-            last_exit: process_guard.last_exit,
+            status: guard.process_status.clone(),
+            restarts: guard.restarts,
+            started_at: guard.started_unix,
+            last_exit: guard.last_exit,
+            last_signal: guard.last_signal,
+            last_restart: guard.last_restart.clone(),
+            next_cron: guard.next_cron,
             ..Default::default()
         };
 
-        let Some(pid_u32) = process_guard.handle.as_ref().and_then(|c| c.id()) else {
+        let Some(pid) = guard.handle.as_ref().and_then(|c| c.id()) else {
             return Ok(base);
         };
-
-        let pid = Pid::from_u32(pid_u32);
-
-        // The runner refreshes every process each second; reuse that sample
-        // (its CPU figure covers the last full second). Only a process started
-        // since the last tick is read here.
-        if sys.process(pid).is_none() {
-            refresh_one(sys, pid);
-        }
-
-        let Some(p) = sys.process(pid) else {
-            return Ok(PmProcessStatusInfo {
-                pid: Some(pid_u32),
-                ..base
-            });
+        // The runner samples every tree each second; a process started since
+        // the last tick has only its first PID read, without CPU.
+        let stats = match guard.stats {
+            Some(stats) => Some(stats),
+            None => sampler.root_only(pid),
         };
-
+        if guard.user.is_none() {
+            guard.user = user_of(pid);
+        }
+        let uptime = guard.started_at.map(|t| t.elapsed().as_secs());
         Ok(PmProcessStatusInfo {
-            pid: Some(pid_u32),
-            uptime: Some(p.run_time()),
-            cpu_usage: Some(p.cpu_usage()),
-            memory_usage: Some(p.memory()),
-            user: p.user_id().and_then(username_by_user_id),
+            pid: Some(pid),
+            uptime,
+            cpu_usage: stats.map(|s| s.cpu),
+            memory_usage: stats.map(|s| s.mem),
+            procs: stats.map(|s| s.procs),
+            root_cpu: stats.map(|s| s.root_cpu),
+            root_mem: stats.map(|s| s.root_mem),
+            user: guard.user.clone(),
             ..base
         })
     }
@@ -483,19 +644,37 @@ impl PmProcess {
     /// Stops (if needed) and starts the application again, by hand.
     pub async fn restart(&self) -> anyhow::Result<()> {
         self.set_desired_active(true).await;
-        self.cycle(None).await
+        self.cycle(None, RestartReason::ByHand).await
     }
 
     /// Stops the application (if it runs), waiting `grace` or its
     /// `kill-timeout-ms`, and starts it again unless it was stopped or
     /// deleted meanwhile.
-    pub async fn cycle(&self, grace: Option<Duration>) -> anyhow::Result<()> {
+    pub async fn cycle(
+        &self,
+        grace: Option<Duration>,
+        reason: RestartReason,
+    ) -> anyhow::Result<()> {
         let _cycling = self.cycling.lock().await;
         self.terminate(grace).await?;
         if !self.config().await.active {
             return Ok(());
         }
+        self.record_restart(reason).await;
         self.awake().await
+    }
+
+    /// A restart the daemon decided on (memory limit, schedule): counted
+    /// like one after a crash.
+    fn restart_in_background(self: &Arc<Self>, reason: RestartReason) {
+        println!("[pm3] restarting {}: {reason}", self.proc_name);
+        let p = Arc::clone(self);
+        tokio::spawn(async move {
+            match p.cycle(None, reason).await {
+                Ok(()) => p.inner.lock().await.restarts += 1,
+                Err(e) => eprintln!("[pm3] {} restart failed: {e:#}", p.proc_name),
+            }
+        });
     }
 
     /// Replaces the definition; the running application keeps the old one
@@ -506,6 +685,8 @@ impl PmProcess {
         guard.config = config;
         guard.fast_exits = 0;
         guard.restarts = 0;
+        guard.over_memory = 0;
+        guard.schedule();
         if !guard.config.active {
             guard.restart_at = None;
         }
@@ -529,30 +710,67 @@ impl PmProcess {
     }
 
     /// One runner tick: performs a due automatic restart, or checks whether the
-    /// application has exited and reports its metrics.
-    pub async fn tick(&self, sys: &mut System) {
+    /// application has exited, reports its metrics and applies its memory
+    /// limit and schedule.
+    pub async fn tick(self: &Arc<Self>, sampler: &mut Sampler) {
         let due = {
             let guard = self.inner.lock().await;
             guard.process_status == PmProcessStatus::Restarting
                 && guard.restart_at.is_some_and(|at| at <= Instant::now())
         };
         if due {
+            // Never while a restart by hand is under way; nor wait for it here.
+            let Ok(_cycling) = self.cycling.try_lock() else {
+                return;
+            };
+            let reason = {
+                let mut guard = self.inner.lock().await;
+                if guard.process_status != PmProcessStatus::Restarting {
+                    return;
+                }
+                guard.pending.take().unwrap_or(RestartReason::Exited {
+                    code: guard.last_exit.unwrap_or(-1),
+                    signal: guard.last_signal,
+                })
+            };
+            self.record_restart(reason).await;
             match self.awake().await {
                 Ok(()) => self.inner.lock().await.restarts += 1,
                 Err(e) => {
                     eprintln!("[pm3] {} automatic restart failed: {e}", self.proc_name);
-                    self.inner.lock().await.on_exit(-1, None, &self.proc_name);
+                    self.inner
+                        .lock()
+                        .await
+                        .on_exit(-1, None, None, &self.proc_name);
                 }
             }
             return;
         }
-        self.monitor(sys).await;
+        self.monitor(sampler).await;
     }
 
-    async fn monitor(&self, sys: &mut System) {
+    async fn monitor(self: &Arc<Self>, sampler: &mut Sampler) {
         let name = self.proc_name.clone();
 
         let mut guard = self.inner.lock().await;
+
+        // The schedule runs whether or not the process does; only a running
+        // one is restarted, and missed times are not made up for.
+        let now = unix_now() as i64;
+        let mut cron_due = None;
+        if let Some(at) = guard.next_cron
+            && at <= now
+        {
+            let fired = pm3_common::time::local(at);
+            guard.last_cron = Some(fired);
+            guard.next_cron = guard
+                .cron
+                .as_ref()
+                .and_then(|c| c.next_run(now.max(at), Some(&fired)));
+            if guard.handle.is_some() && guard.process_status == PmProcessStatus::Running {
+                cron_due = guard.config.cron.clone();
+            }
+        }
 
         let Some(child) = guard.handle.as_mut() else {
             return;
@@ -563,16 +781,20 @@ impl PmProcess {
         match child.try_wait() {
             Ok(Some(status)) => {
                 let code = status.code().unwrap_or(-1);
+                #[cfg(unix)]
+                let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+                #[cfg(not(unix))]
+                let signal = None;
 
                 #[cfg(unix)]
-                if let Some(group) = guard.process_group.take() {
-                    if let Err(error) = signal_group(group, libc::SIGKILL) {
-                        eprintln!("[pm3] descendant cleanup failed: {error}");
-                    }
+                if let Some(group) = guard.process_group.take()
+                    && let Err(error) = signal_group(group, libc::SIGKILL)
+                {
+                    eprintln!("[pm3] descendant cleanup failed: {error}");
                 }
 
                 let uptime = guard.started_at.map(|t| t.elapsed());
-                guard.on_exit(code, uptime, &name);
+                guard.on_exit(code, signal, uptime, &name);
                 return;
             }
             Ok(None) => {}
@@ -582,21 +804,44 @@ impl PmProcess {
             }
         }
 
+        if let Some(expr) = cron_due {
+            drop(guard);
+            self.restart_in_background(RestartReason::Cron(expr));
+            return;
+        }
+
+        let Some(stats) = sampler.tree(pid_u32) else {
+            return;
+        };
+        guard.stats = Some(stats);
+        let over_limit = match guard.config.max_memory {
+            Some(limit) if stats.mem > limit => {
+                guard.over_memory += 1;
+                (guard.over_memory >= MEMORY_SAMPLES).then_some(limit)
+            }
+            _ => {
+                guard.over_memory = 0;
+                None
+            }
+        };
+        if over_limit.is_some() {
+            guard.over_memory = 0;
+        }
         drop(guard);
 
-        let pid = Pid::from_u32(pid_u32);
-        refresh_one(sys, pid);
-
-        if let Some(proc_) = sys.process(pid) {
-            let metrics_log = MetricsLog {
-                external_id: self.idx,
-                cpu_usage: proc_.cpu_usage(),
-                memory_usage: proc_.memory(),
-            };
-
-            if let Err(e) = MetricsService::get_metrics_handle().send(metrics_log).await {
-                eprintln!("Failed to send metrics log: {e}");
-            }
+        let metrics_log = MetricsLog {
+            external_id: self.idx,
+            cpu_usage: stats.cpu,
+            memory_usage: stats.mem,
+        };
+        if let Err(e) = MetricsService::get_metrics_handle().send(metrics_log).await {
+            eprintln!("Failed to send metrics log: {e}");
+        }
+        if let Some(limit) = over_limit {
+            self.restart_in_background(RestartReason::Memory {
+                used: stats.mem,
+                limit,
+            });
         }
     }
 
@@ -623,16 +868,20 @@ impl PmProcess {
     }
 }
 
-/// Reads CPU, memory and (once) the owner of one process: `/proc/PID/stat`,
-/// `statm` and `status`, not `io` or the executable path.
-fn refresh_one(sys: &mut System, pid: Pid) {
-    sys.refresh_process_specifics(
-        pid,
-        ProcessRefreshKind::new()
-            .with_cpu()
-            .with_memory()
-            .with_user(UpdateKind::OnlyIfNotSet),
-    );
+/// The name of the account that runs `pid`.
+fn user_of(pid: u32) -> Option<String> {
+    let uid = uid_of(pid)?;
+    #[cfg(unix)]
+    {
+        sysinfo::Uid::try_from(uid as usize)
+            .ok()
+            .and_then(|uid| username_by_user_id(&uid))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (uid, username_by_user_id);
+        None
+    }
 }
 
 fn unix_now() -> u64 {
@@ -790,19 +1039,7 @@ mod tests {
         let mut config = PmProcessConfig::new("t".into(), root.into(), root.into(), vec![]);
         config.restart.min_uptime_ms = min_uptime_ms;
         config.restart.max_restarts = max_restarts;
-        PmProcessInner {
-            config,
-            handle: None,
-            process_status: PmProcessStatus::Running,
-            #[cfg(unix)]
-            process_group: None,
-            started_at: None,
-            started_unix: None,
-            last_exit: None,
-            restarts: 0,
-            fast_exits: 0,
-            restart_at: None,
-        }
+        PmProcessInner::new(config, PmProcessStatus::Running)
     }
 
     #[test]
@@ -818,10 +1055,10 @@ mod tests {
     async fn crash_loop_gives_up_after_max_restarts() {
         let mut p = inner(1_000, 2);
         for _ in 0..2 {
-            p.on_exit(1, Some(Duration::from_millis(10)), "t");
+            p.on_exit(1, None, Some(Duration::from_millis(10)), "t");
             assert_eq!(p.process_status, PmProcessStatus::Restarting);
         }
-        p.on_exit(1, Some(Duration::from_millis(10)), "t");
+        p.on_exit(1, None, Some(Duration::from_millis(10)), "t");
         assert_eq!(p.process_status, PmProcessStatus::Errored(1));
         assert_eq!(p.last_exit, Some(1));
         assert!(
@@ -833,8 +1070,8 @@ mod tests {
     #[tokio::test]
     async fn healthy_runs_reset_the_crash_counter() {
         let mut p = inner(1_000, 1);
-        p.on_exit(1, Some(Duration::from_millis(10)), "t");
-        p.on_exit(1, Some(Duration::from_secs(5)), "t");
+        p.on_exit(1, None, Some(Duration::from_millis(10)), "t");
+        p.on_exit(1, None, Some(Duration::from_secs(5)), "t");
         assert_eq!(p.fast_exits, 0);
         assert_eq!(p.process_status, PmProcessStatus::Restarting);
     }
@@ -843,11 +1080,60 @@ mod tests {
     async fn stopped_or_non_autorestart_processes_just_exit() {
         let mut p = inner(1_000, 5);
         p.config.restart.autorestart = false;
-        p.on_exit(0, None, "t");
+        p.on_exit(0, None, None, "t");
         assert_eq!(p.process_status, PmProcessStatus::Finished(0));
         let mut p = inner(1_000, 5);
         p.config.active = false;
-        p.on_exit(3, None, "t");
+        p.on_exit(3, None, None, "t");
         assert_eq!(p.process_status, PmProcessStatus::Exited(3));
+    }
+
+    #[tokio::test]
+    async fn stop_exit_codes_end_the_process_without_a_restart() {
+        let mut p = inner(1_000, 5);
+        p.config.stop_exit_codes = vec![0, 2];
+        p.on_exit(2, None, Some(Duration::from_secs(5)), "t");
+        assert_eq!(p.process_status, PmProcessStatus::StoppedWithCode(2));
+        assert_eq!(p.process_status.label(), ("stopped", Some(2)));
+        assert!(!p.process_status.is_active());
+        // Other codes and signals still restart it.
+        p.on_exit(3, None, Some(Duration::from_secs(5)), "t");
+        assert_eq!(p.process_status, PmProcessStatus::Restarting);
+        p.on_exit(0, Some(9), Some(Duration::from_secs(5)), "t");
+        assert_eq!(p.process_status, PmProcessStatus::Restarting);
+        assert_eq!(
+            p.pending.as_ref().map(ToString::to_string).as_deref(),
+            Some("killed by signal SIGKILL (9)")
+        );
+    }
+
+    #[tokio::test]
+    async fn restart_delay_is_a_floor_under_the_backoff() {
+        let mut p = inner(1_000, 5);
+        p.config.restart.delay_ms = 3_000;
+        let before = Instant::now();
+        p.on_exit(1, None, Some(Duration::from_secs(5)), "t");
+        let wait = p.restart_at.unwrap() - before;
+        assert!(wait >= Duration::from_millis(3_000), "{wait:?}");
+        assert_eq!(
+            p.pending.as_ref().map(ToString::to_string).as_deref(),
+            Some("exited with code 1")
+        );
+    }
+
+    #[test]
+    fn reasons_read_well() {
+        let memory = RestartReason::Memory {
+            used: 600 << 20,
+            limit: 500 << 20,
+        };
+        assert_eq!(
+            memory.to_string(),
+            "memory 600.0 MiB over max-memory 500M for 3 samples in a row"
+        );
+        assert_eq!(
+            RestartReason::Cron("0 3 * * *".into()).to_string(),
+            "cron \"0 3 * * *\""
+        );
     }
 }

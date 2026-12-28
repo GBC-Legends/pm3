@@ -16,11 +16,13 @@ PM3 has two parts:
 ## What you can do today
 
 - Start any executable or script and give it a name — see [Starting processes](/docs/process-management/start/).
-- List, stop, restart and delete processes by name or ID, and inspect one with `pm3 describe`.
+- List, stop, restart and delete processes by name or ID, and inspect one with `pm3 describe`, which also says why it last restarted.
+- Restart a process when its whole process tree uses too much memory, or on a cron schedule, and decide how crashes are retried — see [Starting processes](/docs/process-management/start/#automatic-restarts).
 - Give each process its own, isolated set of environment variables — see [Environment variables](/docs/configuration/environment/).
-- Stream logs live and clear them; they are rotated into gzip archives by size — see [Logs](/docs/monitoring/logs/).
+- Stream logs live, search them and their archives by time and text, and clear them; they are rotated into gzip archives by size — see [Logs](/docs/monitoring/logs/).
 - Watch CPU, memory and logs in a terminal dashboard with [`pm3 monit`](/docs/monitoring/monit/), and read 24 hours of per-second CPU and memory history with [`pm3 metrics`](/docs/reference/cli/#metrics).
 - Save your process list as one strict KDL file per process, check the files with `pm3 check`, and have them restored at boot — see [Save and revive](/docs/process-management/save-and-revive/).
+- Describe a project's processes in one `infra.pm3.kdl`, written for you by `pm3 init` and deployed with `pm3 apply` — see [infra.pm3.kdl and pm3 apply](/docs/process-management/infra-file/).
 - Move your apps over from PM2 one at a time with `pm3 import` — see [Migrating from PM2](/docs/getting-started/migrating-from-pm2/).
 - Read every state as JSON with `--json`, for scripts and monitoring — see the [CLI reference](/docs/reference/cli/#global-options).
 - Run separate, isolated daemons for several accounts on one host — see [systemd and multiple users](/docs/configuration/systemd/).

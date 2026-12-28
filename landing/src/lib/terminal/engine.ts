@@ -9,7 +9,7 @@ import {
 	type CommandSpec,
 	type OptionSpec
 } from '#lib/data/commands.ts';
-import { DEMO_ENV_FILES, DEMO_INFRA, INFRA_FILE, renderInfra, settingsOf, type Def } from './infra.ts';
+import { DEFAULTS, DEMO_ENV_FILES, DEMO_INFRA, INFRA_FILE, renderInfra, settingsOf, type Def } from './infra.ts';
 
 export type Tone = 'ok' | 'err' | 'warn' | 'dim' | 'brand' | 'head' | 'cyan' | 'bold';
 /** `pre` on the first segment keeps the line from wrapping (tables). */
@@ -22,7 +22,8 @@ export type Token = {
 	note: string;
 };
 
-type LogLine = { text: string; err: boolean };
+/** `at` is when it was written (ms), for the search. */
+type LogLine = { text: string; err: boolean; at?: number };
 
 type Proc = {
 	id: number;
@@ -37,19 +38,34 @@ type Proc = {
 	env: Record<string, string>;
 	running: boolean;
 	autorestart: boolean;
+	maxRestarts: number;
+	delayMs: number;
+	stopExitCodes: number[];
+	/** Bytes, or undefined for no limit. */
+	maxMemory?: number;
+	cron?: string;
 	killTimeoutMs: number;
+	logTimestamps: boolean;
+	/** Absolute path, or undefined for ~/.pm3/processes/NAME. */
+	logDir?: string;
 	/** Absolute paths, for a process that pm3 apply created or took over. */
 	infraFile?: string;
 	envFile?: string;
 	pid: number;
 	startedAt: number;
+	/** CPU and memory (MB) of the whole process tree. */
 	cpu: number;
 	mem: number;
+	/** Processes in the tree, and the part of the first one. */
+	tree: number;
+	rootShare: number;
 	restarts: number;
+	lastExit?: string;
+	lastRestart?: { reason: string; at: number };
 	logs: LogLine[];
 };
 
-type Saved = Omit<Proc, 'pid' | 'startedAt' | 'logs' | 'cpu' | 'restarts'>;
+type Saved = Omit<Proc, 'pid' | 'startedAt' | 'logs' | 'cpu' | 'restarts' | 'lastExit' | 'lastRestart' | 'tree' | 'rootShare'>;
 
 type Report = { message: string; details: [string, string][]; hints: string[] };
 
@@ -80,7 +96,7 @@ const INTERPRETERS: Record<string, string> = {
 /** Files in the demo's ~/app directory. */
 const FILES = ['server.js', 'app.py', 'package.json', 'bin/worker', 'bin/sync'];
 /** Commands found in the demo's PATH. */
-const PATH_COMMANDS = ['node', 'python3', 'bash', 'bun', 'ruby', 'redis-server', 'sleep'];
+const PATH_COMMANDS = ['node', 'npm', 'python3', 'bash', 'bun', 'ruby', 'redis-server', 'sleep'];
 const PATH_DIRS = '/usr/local/bin\n/usr/bin\n/bin';
 const SHELLS = ['bash', 'zsh', 'fish', 'powershell', 'elvish'];
 const COMPLETION_INSTALL: Record<string, string> = {
@@ -141,10 +157,137 @@ function nearest(word: string, candidates: string[]) {
 }
 
 function parseDuration(v: string): number | undefined {
-	const m = /^(\d+)(ms|s|m|h)?$/.exec(v);
+	const m = /^(\d+)(ms|s|m|h|d)?$/.exec(v);
 	if (!m) return undefined;
 	const n = Number(m[1]);
-	return n * { ms: 1, s: 1000, m: 60000, h: 3600000 }[(m[2] ?? 's') as 'ms' | 's' | 'm' | 'h'];
+	return n * { ms: 1, s: 1000, m: 60000, h: 3600000, d: 86400000 }[(m[2] ?? 's') as 'ms' | 's' | 'm' | 'h' | 'd'];
+}
+
+const KIB = 1024;
+const MIB = 1024 * KIB;
+const GIB = 1024 * MIB;
+
+/** `500M`, `1.5G`, `512k`, `200MB`, `2GiB` or bytes, as max-memory takes them. */
+function parseSize(v: string): number | string {
+	const m = /^(\d+(?:\.\d+)?)\s*([kmgt]?)(i?b)?$/i.exec(v.trim());
+	if (!m || (m[3] && !m[2] && m[3].toLowerCase() !== 'b')) return `'${v}' is not a size; write it like 500M or 1G`;
+	const unit = { '': 1, k: KIB, m: MIB, g: GIB, t: 1024 * GIB }[m[2].toLowerCase() as '' | 'k' | 'm' | 'g' | 't'];
+	const bytes = Math.round(Number(m[1]) * unit);
+	if (bytes < MIB) return `max-memory must be between 1M and 1P, not ${formatSize(bytes)}`;
+	return bytes;
+}
+
+/** Bytes the way pm3 writes them back: `500M`, `1G`. */
+function formatSize(bytes: number) {
+	for (const [unit, size] of [['G', GIB], ['M', MIB], ['K', KIB]] as const) {
+		if (bytes >= size && bytes % size === 0) return `${bytes / size}${unit}`;
+	}
+	return String(bytes);
+}
+
+const two = (n: number) => String(n).padStart(2, '0');
+const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+/** Local time as describe prints it: `2026-12-28 03:00`. */
+function localTime(ms: number) {
+	const d = new Date(ms);
+	return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`;
+}
+
+/** Local time with milliseconds and offset, as `log-timestamps` writes it. */
+function isoLocal(ms: number) {
+	const d = new Date(ms);
+	const off = -d.getTimezoneOffset();
+	const sign = off >= 0 ? '+' : '-';
+	const zone = `${sign}${two(Math.floor(Math.abs(off) / 60))}:${two(Math.abs(off) % 60)}`;
+	return `${localTime(ms).replace(' ', 'T')}:${two(d.getSeconds())}.${String(d.getMilliseconds()).padStart(3, '0')}${zone}`;
+}
+
+// A small cron, the way the daemon reads it: five fields, lists, ranges,
+// steps, month and day names, Sunday as 0 or 7, and the @ shortcuts.
+const CRON_FIELDS = [
+	{ name: 'minute', min: 0, max: 59 },
+	{ name: 'hour', min: 0, max: 23 },
+	{ name: 'day', min: 1, max: 31 },
+	{ name: 'month', min: 1, max: 12 },
+	{ name: 'weekday', min: 0, max: 7 }
+];
+const CRON_NAMES: Record<number, string[]> = {
+	3: ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'],
+	4: ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat']
+};
+const CRON_MACROS: Record<string, string> = {
+	'@hourly': '0 * * * *',
+	'@daily': '0 0 * * *',
+	'@midnight': '0 0 * * *',
+	'@weekly': '0 0 * * 0',
+	'@monthly': '0 0 1 * *',
+	'@yearly': '0 0 1 1 *',
+	'@annually': '0 0 1 1 *'
+};
+
+type Cron = { sets: Set<number>[]; anyDay: boolean; anyWeekday: boolean };
+
+function parseCron(text: string): Cron | string {
+	const expr = CRON_MACROS[text.trim().toLowerCase()] ?? text.trim();
+	const parts = expr.split(/\s+/).filter(Boolean);
+	if (parts.length !== 5) {
+		return `a schedule has 5 fields (minute hour day month weekday), like "0 3 * * *"; '${text}' has ${parts.length}`;
+	}
+	const sets: Set<number>[] = [];
+	for (const [i, part] of parts.entries()) {
+		const { name, min, max } = CRON_FIELDS[i];
+		const value = (s: string) => {
+			const named = CRON_NAMES[i]?.indexOf(s.toLowerCase()) ?? -1;
+			if (named >= 0) return named + (i === 3 ? 1 : 0);
+			if (!/^\d+$/.test(s)) return `'${s}' is not a ${name} (${min}-${max})`;
+			const n = Number(s);
+			return n < min || n > max ? `${name} ${n} is out of range (${min}-${max})` : n;
+		};
+		const set = new Set<number>();
+		for (const item of part.split(',')) {
+			const [range, stepText] = item.split('/');
+			const step = stepText === undefined ? 1 : Number(stepText);
+			if (!Number.isInteger(step) || step < 1) return `'${stepText}' is not a step in the ${name} field`;
+			let from = min;
+			let to = max;
+			if (range !== '*') {
+				const [a, b] = range.split('-');
+				const lo = value(a);
+				if (typeof lo === 'string') return lo;
+				const hi = b === undefined ? (stepText === undefined ? lo : max) : value(b);
+				if (typeof hi === 'string') return hi;
+				[from, to] = [lo, hi];
+			}
+			for (let n = from; n <= to; n += step) set.add(i === 4 && n === 7 ? 0 : n);
+		}
+		sets.push(set);
+	}
+	return { sets, anyDay: parts[2] === '*', anyWeekday: parts[4] === '*' };
+}
+
+/** The next `count` runs after `from`, in local time, minute by minute. */
+function cronRuns(c: Cron, from: number, count: number): number[] {
+	const out: number[] = [];
+	const d = new Date(from);
+	d.setSeconds(0, 0);
+	for (let i = 0; i < 366 * 24 * 60 && out.length < count; i++) {
+		d.setMinutes(d.getMinutes() + 1);
+		const [mi, h, day, mo, wd] = c.sets;
+		if (!mi.has(d.getMinutes()) || !h.has(d.getHours()) || !mo.has(d.getMonth() + 1)) continue;
+		const dayOk = day.has(d.getDate());
+		const wdOk = wd.has(d.getDay());
+		const ok = c.anyDay || c.anyWeekday ? dayOk && wdOk : dayOk || wdOk;
+		if (ok) out.push(d.getTime());
+	}
+	return out;
+}
+
+/** The next runs of a valid schedule as local times; none if it never runs. */
+function nextRuns(cron: string, count: number, days = false): string[] {
+	const parsed = parseCron(cron);
+	if (typeof parsed === 'string') return [];
+	return cronRuns(parsed, Date.now(), count).map((ms) => (days ? `${DAYS[new Date(ms).getDay()]} ` : '') + localTime(ms));
 }
 
 const report = (message: string, details: [string, string][] = [], hints: string[] = []): Report => ({
@@ -156,6 +299,7 @@ const report = (message: string, details: [string, string][] = [], hints: string
 const SAMPLE_LOGS: LogLine[] = [
 	{ text: 'listening on 0.0.0.0:3000', err: false },
 	{ text: 'GET /health 200 1.2ms', err: false },
+	{ text: 'error: redis 10.0.0.5:6379 refused the connection, retrying', err: true },
 	{ text: 'connected to postgres', err: false },
 	{ text: 'warn: slow query (412 ms): SELECT * FROM users', err: true },
 	{ text: 'GET /api/users 200 8.4ms', err: false },
@@ -178,9 +322,25 @@ export class Pm3Sim {
 
 	constructor(seed = true) {
 		if (seed) {
-			this.spawn({ program: `${this.cwd}/server.js`, args: [], name: 'api', interpreter: '/usr/bin/node' });
-			this.spawn({ program: `${this.cwd}/bin/worker`, args: ['--queue', 'emails'], name: 'worker' });
-			this.procs.forEach((p) => (p.startedAt -= 3 * 3600 * 1000 + p.id * 60000));
+			const api = this.spawn({
+				program: `${this.cwd}/server.js`,
+				args: [],
+				name: 'api',
+				interpreter: '/usr/bin/node',
+				maxMemory: 500 * MIB,
+				cron: '0 3 * * *'
+			});
+			// node server.js with two children of its own.
+			Object.assign(api, { tree: 3, rootShare: 0.3, mem: 118.6 });
+			const worker = this.spawn({ program: `${this.cwd}/bin/worker`, args: ['--queue', 'emails'], name: 'worker' });
+			this.procs.forEach((p) => {
+				p.startedAt -= 3 * 3600 * 1000 + p.id * 60000;
+				p.logs.forEach((l, i) => (l.at = p.startedAt + i * 41000));
+			});
+			// The worker crashed once and was started again.
+			const crash = Date.now() - 3 * 3600 * 1000 - 2 * 60000;
+			Object.assign(worker, { restarts: 1, lastExit: '1', lastRestart: { reason: 'exited with code 1', at: crash } });
+			worker.logs.unshift({ text: '[pm3] restarted: exited with code 1', err: false, at: crash });
 		}
 	}
 
@@ -198,15 +358,24 @@ export class Pm3Sim {
 			env: o.env ?? this.baseEnv(),
 			running: o.running ?? true,
 			autorestart: o.autorestart ?? true,
+			maxRestarts: o.maxRestarts ?? 15,
+			delayMs: o.delayMs ?? 0,
+			stopExitCodes: o.stopExitCodes ?? [],
+			maxMemory: o.maxMemory,
+			cron: o.cron,
 			killTimeoutMs: o.killTimeoutMs ?? 5000,
+			logTimestamps: o.logTimestamps ?? false,
+			logDir: o.logDir,
 			infraFile: o.infraFile,
 			envFile: o.envFile,
 			pid: (this.nextPid += 3 + Math.floor(Math.random() * 9)),
 			startedAt: Date.now(),
 			cpu: Math.round(Math.random() * 25) / 10,
 			mem: o.mem ?? 30 + Math.round(Math.random() * 300) / 10,
+			tree: 1,
+			rootShare: 1,
 			restarts: 0,
-			logs: SAMPLE_LOGS.slice(0, 2 + (o.name.length % 4) + 1)
+			logs: SAMPLE_LOGS.slice(0, 2 + (o.name.length % 4) + 1).map((l, i) => ({ ...l, at: Date.now() - (6 - i) * 1000 }))
 		};
 		this.procs.push(p);
 		this.procs.sort((a, b) => a.id - b.id);
@@ -319,6 +488,13 @@ export class Pm3Sim {
 		return { procs, missing };
 	}
 
+	/** Every restart has a reason: in describe, and as a line in the stdout log. */
+	private recordRestart(p: Proc, reason: string) {
+		const at = Date.now();
+		p.lastRestart = { reason, at };
+		p.logs.push({ text: `[pm3] restarted: ${reason}`, err: false, at });
+	}
+
 	// ── Running a line ─────────────────────────────────────────────
 
 	/** Run one line. Returns output lines, or 'clear'. */
@@ -362,7 +538,7 @@ export class Pm3Sim {
 		}
 		const rest = all.slice(i);
 
-		if (rest[0] === '--version' || rest[0] === '-V') return [line('pm3 0.5.1')];
+		if (rest[0] === '--version' || rest[0] === '-V') return [line('pm3 0.6.0')];
 		if (rest.length === 0 || rest[0] === '--help' || rest[0] === '-h' || rest[0] === 'help') {
 			const sub = rest[0] === 'help' ? rest[1] : undefined;
 			const spec = sub ? findCommand(sub) : undefined;
@@ -387,6 +563,11 @@ export class Pm3Sim {
 		if (spec.name === 'start') {
 			// pm3 start parses its own words: options may follow the program.
 			return this.start(rest.slice(1));
+		}
+		if (spec.name === 'init' && !rest.includes('--help') && !rest.includes('-h')) {
+			const extra = rest.slice(1).filter((w) => !['--add', '--yes', '-y', '--json', '--no-color'].includes(w));
+			if (extra.some((w) => w.startsWith('-'))) return this.unexpected(spec, extra.find((w) => w.startsWith('-'))!);
+			return this.init(extra[0], rest.includes('--add'), rest.includes('--yes') || rest.includes('-y'));
 		}
 		if (rest.includes('--help') || rest.includes('-h')) return this.commandHelp(spec);
 
@@ -449,6 +630,7 @@ export class Pm3Sim {
 			case 'restart':
 			case 'delete':
 			case 'flush':
+			case 'reset':
 				return this.targets(spec.name, args, opts['--yes'] === true);
 			case 'logs':
 				return this.logs(args, opts);
@@ -477,8 +659,8 @@ export class Pm3Sim {
 		return [];
 	}
 
-	private targets(action: 'stop' | 'restart' | 'delete' | 'flush', args: string[], yes: boolean): Line[] {
-		const done = { stop: 'stopped', restart: 'restarted', delete: 'deleted', flush: 'flushed' }[action];
+	private targets(action: 'stop' | 'restart' | 'delete' | 'flush' | 'reset', args: string[], yes: boolean): Line[] {
+		const done = { stop: 'stopped', restart: 'restarted', delete: 'deleted', flush: 'flushed', reset: 'reset' }[action];
 		if (args.length === 0 && action !== 'flush') {
 			return this.error(
 				report(`${action} needs a process`, [['usage', `pm3 ${action} NAME|ID ... | all`]], ['see the names with: pm3 list'])
@@ -503,10 +685,13 @@ export class Pm3Sim {
 				p.running = false;
 			} else if (action === 'restart') {
 				o.ms = p.running ? between(300, 650) : between(6, 14);
-				if (!p.running) o.note = 'was stopped';
+				if (p.running) this.recordRestart(p, 'pm3 restart');
+				else o.note = 'was stopped';
 				p.running = true;
 				p.pid = this.nextPid += 5;
 				p.startedAt = Date.now();
+			} else if (action === 'reset') {
+				p.restarts = 0;
 			} else if (action === 'delete') {
 				if (p.running) o.ms = between(180, 460);
 				this.procs = this.procs.filter((x) => x !== p);
@@ -525,6 +710,13 @@ export class Pm3Sim {
 		let cwd: string | undefined;
 		let killTimeoutMs = 5000;
 		let autorestart = true;
+		let maxRestarts: number | undefined;
+		let delayMs: number | undefined;
+		const stopExitCodes: number[] = [];
+		let maxMemory: number | undefined;
+		let cron: string | undefined;
+		let logTimestamps = false;
+		let logDir: string | undefined;
 		let wait = true;
 		const env: Record<string, string> = {};
 		let fileEnv: Record<string, string> | undefined;
@@ -563,11 +755,52 @@ export class Pm3Sim {
 				if (a === '--json') this.json = true;
 				if (a === '--no-autorestart') autorestart = false;
 				if (a === '--no-wait') wait = false;
+				if (a === '--log-timestamps') logTimestamps = true;
 				continue;
 			}
 			const v = inline ?? args[++i];
 			if (v === undefined) return this.missingValue(o);
+			const invalid = (why: string) => [line(t('error:', 'err'), ` invalid value '${v}' for '${o.flag} <${o.value}>': ${why}`)];
 			switch (o.flag) {
+				case '--max-restarts': {
+					const n = Number(v);
+					if (!/^\d+$/.test(v) || n > 10000) return invalid('0..=10000');
+					maxRestarts = n;
+					break;
+				}
+				case '--restart-delay': {
+					const ms = parseDuration(v);
+					if (ms === undefined) return invalid('use a number with ms, s, m, h or d');
+					if (ms > 3600000) return invalid('at most 1h');
+					delayMs = ms;
+					break;
+				}
+				case '--stop-exit-codes': {
+					// `0,2`, or `0 2`: every number that follows belongs to it.
+					const words = [v];
+					while (inline === undefined && /^\d+$/.test(args[i + 1] ?? '')) words.push(args[++i]);
+					for (const w of words.flatMap((w) => w.split(','))) {
+						const n = Number(w);
+						if (!/^\d+$/.test(w) || n > 255) return [line(t('error:', 'err'), ` invalid value '${w}' for '${o.flag} <${o.value}>': 0..=255`)];
+						if (!stopExitCodes.includes(n)) stopExitCodes.push(n);
+					}
+					break;
+				}
+				case '--max-memory': {
+					const bytes = parseSize(v);
+					if (typeof bytes === 'string') return invalid(bytes);
+					maxMemory = bytes;
+					break;
+				}
+				case '--cron': {
+					const parsed = parseCron(v);
+					if (typeof parsed === 'string') return invalid(parsed);
+					cron = v.trim();
+					break;
+				}
+				case '--log-dir':
+					logDir = this.abs(v);
+					break;
 				case '--name':
 					name = v;
 					break;
@@ -685,6 +918,29 @@ export class Pm3Sim {
 			);
 		}
 
+		if (logDir) {
+			const parent = logDir.slice(0, logDir.lastIndexOf('/')) || '/';
+			const known = [this.home, this.cwd, '/srv', '/tmp', '/var/log'];
+			if (!known.some((d) => logDir === d || parent === d || parent.startsWith(`${d}/`))) {
+				return this.error(
+					report(`'log-dir' ${logDir} does not exist, and neither does its parent directory`, [], ['create it first: mkdir -p ' + logDir])
+				);
+			}
+			const user = this.procs.find((p) => p.logDir === logDir && p.name !== finalName);
+			if (user) {
+				return this.error(
+					report(
+						`cannot start ${finalName}: another process writes its logs to that directory`,
+						[
+							['log-dir', logDir],
+							['used by', `${user.name} (${user.id})`]
+						],
+						['give each process its own --log-dir']
+					)
+				);
+			}
+		}
+
 		const existing = this.procs.find((p) => p.name === finalName);
 		if (existing) {
 			Object.assign(existing.env, fileEnv, env);
@@ -718,12 +974,25 @@ export class Pm3Sim {
 			cwd: base,
 			env: { ...this.baseEnv(), ...fileEnv, ...env },
 			autorestart,
+			maxRestarts,
+			delayMs,
+			stopExitCodes,
+			maxMemory,
+			cron,
+			logTimestamps,
+			logDir,
 			killTimeoutMs
 		});
 		const out = this.batch('started', [{ target: finalName, id: p.id, name: finalName, ms: between(5, 15) }]);
 		if (this.json) return out;
 		const how = [p.interpreter ?? p.program, ...(p.interpreter ? [p.program] : []), ...programArgs].join(' ');
 		out.push(line(t(`# runs \`${how}\` in ${p.cwd}${wait ? '; pm3 watched the first second and it stayed up' : ''}`, 'dim')));
+		const extras = [
+			maxMemory !== undefined && `restarts when its process tree stays above ${formatSize(maxMemory)}`,
+			cron && `restarts on "${cron}"${nextRuns(cron, 1).map((r) => `, next ${r}`).join('')}`,
+			stopExitCodes.length > 0 && `exit code ${stopExitCodes.join(' or ')} means done`
+		].filter(Boolean);
+		if (extras.length) out.push(line(t(`# ${extras.join('; ')}. See pm3 describe ${p.name}`, 'dim')));
 		return out;
 	}
 
@@ -734,8 +1003,10 @@ export class Pm3Sim {
 		const p = this.procs.find((p) => p.name === args[0] || String(p.id) === args[0]);
 		if (!p) return this.error(this.notFound(args[0]));
 		const dir = `~/.pm3/processes/${p.name}`;
+		const logs = this.logFiles(p);
 		const command = [p.interpreter ?? p.program, ...(p.interpreter ? [p.program] : []), ...p.args].join(' ');
 		const mb = p.maxSize ?? 10;
+		const next = p.cron ? nextRuns(p.cron, 1)[0] : undefined;
 		if (this.json) {
 			return [
 				line(
@@ -745,20 +1016,41 @@ export class Pm3Sim {
 						status: p.running ? 'running' : 'stopped',
 						pid: p.running ? p.pid : null,
 						restarts: p.restarts,
+						last_exit: p.lastExit ?? null,
+						last_restart: p.lastRestart ? { reason: p.lastRestart.reason, at: Math.floor(p.lastRestart.at / 1000) } : null,
+						procs: p.running ? p.tree : null,
+						cpu: p.running ? p.cpu : null,
+						mem: p.running ? Math.round(p.mem * MIB) : null,
 						cwd: p.cwd,
-						env: Object.keys(p.env).sort()
+						env: Object.keys(p.env).sort(),
+						max_memory: p.maxMemory ?? null,
+						cron: p.cron ?? null,
+						logs: { stdout: logs.stdout, stderr: logs.stderr }
 					})
 				)
 			];
 		}
+		const delay = p.delayMs ? `, ${p.delayMs} ms before each restart` : '';
 		const rows: [string, string][] = [
 			['name', p.name],
 			['id', String(p.id)],
 			['status', p.running ? 'running' : 'stopped'],
 			['pid', p.running ? String(p.pid) : '-'],
+			['started', p.running ? `${localTime(p.startedAt)} (${uptime(Date.now() - p.startedAt)} ago)` : '-'],
 			['restarts', String(p.restarts)],
-			['last exit code', '-'],
-			['memory', p.running ? `${p.mem.toFixed(1)} MB` : '-'],
+			['last exit', p.lastExit ?? '-'],
+			...(p.lastRestart
+				? ([['last restart', `${p.lastRestart.reason} · ${uptime(Date.now() - p.lastRestart.at)} ago`]] as [string, string][])
+				: []),
+			...(p.running
+				? ([
+						['cpu', `${p.cpu.toFixed(1)}%${p.tree > 1 ? ` (first process ${(p.cpu * p.rootShare).toFixed(1)}%)` : ''}`],
+						[
+							'memory',
+							`${p.mem.toFixed(1)} MiB${p.tree > 1 ? ` for ${p.tree} processes (first one ${(p.mem * p.rootShare).toFixed(1)} MiB)` : ''}`
+						]
+					] as [string, string][])
+				: []),
 			['user', this.user],
 			['command', command],
 			['cwd', p.cwd],
@@ -770,14 +1062,26 @@ export class Pm3Sim {
 						['variables from', p.envFile ?? '- (no env-file)']
 					] as [string, string][])
 				: []),
-			['autorestart', p.autorestart ? 'true (max 15 quick restarts, min uptime 1000 ms)' : 'false'],
+			['autorestart', `${p.autorestart} (max ${p.maxRestarts} quick restarts, min uptime 1000 ms${delay})`],
+			...(p.stopExitCodes.length ? ([['stop exit codes', p.stopExitCodes.join(' ')]] as [string, string][]) : []),
+			...(p.maxMemory !== undefined
+				? ([['max memory', `${formatSize(p.maxMemory)} (restart after 3 samples in a row above it)`]] as [string, string][])
+				: []),
+			...(p.cron ? ([['cron', `${p.cron}${next ? ` · next ${next}` : ''}`]] as [string, string][]) : []),
 			['kill timeout', `${p.killTimeoutMs} ms`],
-			['stdout log', `${dir}/stdout.log`],
-			['stderr log', `${dir}/stderr.log`],
+			...(p.logTimestamps ? ([['log timestamps', 'yes (local time at the start of each line)']] as [string, string][]) : []),
+			['stdout log', logs.stdout],
+			['stderr log', logs.stderr],
 			['log rotation', `at ${mb} MiB, keeps 5 gzip archives`]
 		];
 		const width = Math.max(...rows.map(([k]) => k.length));
 		return rows.map(([k, v]) => line(t(k.padStart(width), 'cyan'), `  ${v}`));
+	}
+
+	/** Where a process's log files are. */
+	private logFiles(p: Proc) {
+		const dir = p.logDir ?? `~/.pm3/processes/${p.name}`;
+		return { stdout: `${dir}/stdout.log`, stderr: `${dir}/stderr.log` };
 	}
 
 	list(): Line[] {
@@ -863,6 +1167,10 @@ export class Pm3Sim {
 			if (missing.length) return this.error(missing[0].error!);
 			procs = found;
 		}
+		if (opts['--ignore-case'] && opts['--grep'] === undefined) {
+			return [line(t('error:', 'err'), " the following required arguments were not provided:"), line(t('  --grep <TEXT>', 'ok'))];
+		}
+		if (opts['--since'] !== undefined || opts['--grep'] !== undefined) return this.searchLogs(procs, opts, only);
 		const width = Math.max(...procs.map((p) => p.name.length));
 		const out: Line[] = [];
 		for (const p of procs) {
@@ -872,7 +1180,7 @@ export class Pm3Sim {
 				(l) => (only !== 'err' && outLines.includes(l)) || (only !== 'out' && errLines.includes(l))
 			);
 			for (const l of shown) {
-				const body = t(l.text, l.err ? 'err' : undefined);
+				const body = t(this.inFile(p, l), l.err ? 'err' : undefined);
 				if (opts['--raw']) {
 					out.push([body]);
 					continue;
@@ -897,6 +1205,67 @@ export class Pm3Sim {
 				)
 			);
 		}
+		return out;
+	}
+
+	/** A log line as it is in the file: with the time in front under log-timestamps. */
+	private inFile(p: Proc, l: LogLine) {
+		return p.logTimestamps && l.at !== undefined ? `${isoLocal(l.at)} ${l.text}` : l.text;
+	}
+
+	/** `pm3 logs --since/--grep`: the files and their archives, then exit. */
+	private searchLogs(procs: Proc[], opts: Record<string, string | true>, only: 'err' | 'out' | undefined): Line[] {
+		let cutoff: number | undefined;
+		if (typeof opts['--since'] === 'string') {
+			const ms = parseDuration(opts['--since']);
+			if (ms === undefined) {
+				return [
+					line(t('error:', 'err'), ` invalid value '${opts['--since']}' for '--since <DURATION>': use a number with ms, s, m, h or d`)
+				];
+			}
+			cutoff = Date.now() - ms;
+		}
+		const grep = typeof opts['--grep'] === 'string' ? opts['--grep'] : undefined;
+		const ignoreCase = opts['--ignore-case'] === true;
+		const has = (text: string) =>
+			grep === undefined || (ignoreCase ? text.toLowerCase().includes(grep.toLowerCase()) : text.includes(grep));
+		const width = Math.max(4, ...procs.map((p) => p.name.length));
+		const out: Line[] = [];
+		const matches: { name: string; stream: string; line: string }[] = [];
+		const approximate: string[] = [];
+		for (const p of procs) {
+			// Without times in the file, --since can only keep whole files by
+			// their modification time; the demo's files were all written lately.
+			if (cutoff !== undefined && !p.logTimestamps) approximate.push(p.name);
+			for (const stream of ['out', 'err'] as const) {
+				if (only && only !== stream) continue;
+				for (const l of p.logs) {
+					if (l.err !== (stream === 'err')) continue;
+					if (cutoff !== undefined && p.logTimestamps && (l.at ?? 0) < cutoff) continue;
+					const text = this.inFile(p, l);
+					if (!has(text)) continue;
+					matches.push({ name: p.name, stream: stream === 'err' ? 'stderr' : 'stdout', line: text });
+					const body = t(text, l.err ? 'err' : undefined);
+					out.push(
+						opts['--raw']
+							? [body]
+							: [
+									t(p.name.padEnd(width), NAME_TONES[(p.id - 1) % NAME_TONES.length]),
+									t(' '),
+									l.err ? t('┃', 'err') : t('│', 'dim'),
+									t(' '),
+									body
+								]
+					);
+				}
+			}
+		}
+		if (this.json) return [line(JSON.stringify({ ok: true, matches, approximate }))];
+		const n = matches.length;
+		const rough = approximate.length
+			? ` · ${approximate.join(', ')}: lines without a time (log-timestamps #false), so --since kept whole files written in that time; the result is approximate`
+			: '';
+		out.push(line(t(`${n} line${n === 1 ? '' : 's'}${rough}`, 'dim')));
 		return out;
 	}
 
@@ -946,8 +1315,19 @@ export class Pm3Sim {
 		return out;
 	}
 
-	private snapshot({ pid: _pid, startedAt: _at, logs: _logs, cpu: _cpu, restarts: _n, ...saved }: Proc): Saved {
-		return { ...saved, env: { ...saved.env } };
+	private snapshot({
+		pid: _pid,
+		startedAt: _at,
+		logs: _logs,
+		cpu: _cpu,
+		restarts: _n,
+		lastExit: _exit,
+		lastRestart: _why,
+		tree: _tree,
+		rootShare: _share,
+		...saved
+	}: Proc): Saved {
+		return { ...saved, env: { ...saved.env }, stopExitCodes: [...saved.stopExitCodes] };
 	}
 
 	private save(): Line[] {
@@ -1039,7 +1419,7 @@ export class Pm3Sim {
 		return d.envFile.replace(/^\.\//, '') + (env ? `.${env}` : '');
 	}
 
-	private missingEnvFiles(defs: Def[], env: string | undefined): Report | undefined {
+	private missingEnvFiles(defs: readonly Def[], env: string | undefined): Report | undefined {
 		const text = renderInfra(defs);
 		const details: [string, string][] = [];
 		for (const d of defs) {
@@ -1066,13 +1446,21 @@ export class Pm3Sim {
 			cwd: p.cwd,
 			active: p.running,
 			autorestart: p.autorestart,
+			maxRestarts: p.maxRestarts,
+			delayMs: p.delayMs,
+			stopExitCodes: p.stopExitCodes,
 			killTimeoutMs: p.killTimeoutMs,
+			maxMemory: p.maxMemory === undefined ? null : formatSize(p.maxMemory),
+			cron: p.cron ?? null,
 			maxSize: p.maxSize ?? 10,
+			logTimestamps: p.logTimestamps,
+			logDir: p.logDir ?? null,
 			envFile: p.envFile ?? null
 		};
 	}
 
-	private apply(args: string[], opts: Record<string, string | true>): Line[] {
+	/** `defs` and `showPlan` are for pm3 init, which shows the plan itself. */
+	private apply(args: string[], opts: Record<string, string | true>, defs: readonly Def[] = this.infra, showPlan = true): Line[] {
 		const given = args[0] ?? INFRA_FILE;
 		if (this.inProject(given) !== INFRA_FILE) {
 			return this.error(
@@ -1084,11 +1472,11 @@ export class Pm3Sim {
 			);
 		}
 		const env = typeof opts['--env'] === 'string' ? opts['--env'] : undefined;
-		const bad = this.missingEnvFiles(this.infra, env);
+		const bad = this.missingEnvFiles(defs, env);
 		if (bad) return this.error(bad);
 		const infraFile = `${this.cwd}/${INFRA_FILE}`;
 
-		const taken = this.procs.filter((p) => p.infraFile !== infraFile && this.infra.some((d) => d.name === p.name));
+		const taken = this.procs.filter((p) => p.infraFile !== infraFile && defs.some((d) => d.name === p.name));
 		if (taken.length && !opts['--adopt']) {
 			return this.error(
 				report(
@@ -1116,7 +1504,7 @@ export class Pm3Sim {
 		};
 		const steps: Step[] = [];
 		const none = { added: [], changed: [], removed: [] };
-		for (const d of this.infra) {
+		for (const d of defs) {
 			const file = this.envFileOf(d, env);
 			const own = file ? this.envFiles[file] : {};
 			const vars = { ...this.baseEnv(), ...own };
@@ -1124,16 +1512,25 @@ export class Pm3Sim {
 				...d,
 				exec: d.exec.includes('/') ? this.abs(d.exec) : `/usr/bin/${d.exec}`,
 				cwd: this.abs(d.cwd),
+				logDir: d.logDir === null ? null : this.abs(d.logDir),
 				envFile: file ? `${this.cwd}/${file}` : null
 			};
+			const memory = want.maxMemory === null ? undefined : parseSize(want.maxMemory);
 			const target = {
 				program: want.exec,
 				args: want.args,
 				interpreter: undefined,
 				cwd: want.cwd,
 				autorestart: want.autorestart,
+				maxRestarts: want.maxRestarts,
+				delayMs: want.delayMs,
+				stopExitCodes: [...want.stopExitCodes],
+				maxMemory: typeof memory === 'number' ? memory : undefined,
+				cron: want.cron ?? undefined,
 				killTimeoutMs: want.killTimeoutMs,
 				maxSize: want.maxSize,
+				logTimestamps: want.logTimestamps,
+				logDir: want.logDir ?? undefined,
 				envFile: want.envFile ?? undefined,
 				infraFile,
 				env: vars
@@ -1184,6 +1581,7 @@ export class Pm3Sim {
 						? () => {
 								const wasRunning = p.running;
 								Object.assign(p, target, { running: d.active });
+								if (restart && wasRunning) this.recordRestart(p, 'pm3 apply');
 								if (restart) Object.assign(p, { pid: (this.nextPid += 5), startedAt: Date.now() });
 								const note = restart ? 'restarted' : wasRunning && !d.active ? 'stopped (active #false)' : 'updated; not restarted';
 								const ms = wasRunning && (restart || !d.active) ? between(180, 460) : restart ? between(4, 12) : 0;
@@ -1194,7 +1592,7 @@ export class Pm3Sim {
 		}
 		const prune = opts['--prune'] === true;
 		for (const p of this.procs) {
-			if (p.infraFile !== infraFile || this.infra.some((d) => d.name === p.name)) continue;
+			if (p.infraFile !== infraFile || defs.some((d) => d.name === p.name)) continue;
 			steps.push({
 				sign: prune ? '-' : '?',
 				name: p.name,
@@ -1257,18 +1655,92 @@ export class Pm3Sim {
 
 		const results = steps.flatMap((s) => (s.run ? [s.run()] : []));
 		// Like the real one, it saves its own processes and leaves the rest alone.
-		const mine = this.procs.filter((p) => p.infraFile === infraFile && this.infra.some((d) => d.name === p.name));
+		const mine = this.procs.filter((p) => p.infraFile === infraFile && defs.some((d) => d.name === p.name));
 		const touched = new Set([...mine.map((p) => p.name), ...steps.filter((s) => s.sign === '-').map((s) => s.name)]);
 		this.saved = [...(this.saved ?? []).filter((s) => !touched.has(s.name)), ...mine.map((p) => this.snapshot(p))];
 		if (this.json) {
 			return [line(JSON.stringify({ ok: true, ...head, dry_run: false, plan, action: 'applied', results }))];
 		}
+		if (!showPlan) out.length = 0;
 		if (!results.length) {
 			out.push(line(t('✔ ', 'ok'), 'nothing to do: the processes already match the file'));
 			return out;
 		}
-		out.push(line(''), ...this.batch('applied', results));
+		if (showPlan) out.push(line(''));
+		out.push(...this.batch('applied', results));
 		out.push(line(t('saved to ~/.pm3/configs; they start at boot with pm3', 'dim')));
+		return out;
+	}
+
+	/**
+	 * `pm3 init`. The real one asks in the terminal (arrow keys, Enter); the demo
+	 * plays a recording of one run and then does what that run would do.
+	 */
+	private init(file: string | undefined, add: boolean, yes: boolean): Line[] {
+		const given = file ?? INFRA_FILE;
+		if (this.inProject(given) !== INFRA_FILE) {
+			return this.error(report(`this demo can only write ${INFRA_FILE}`, [['given', given]], ['run it without a file name: pm3 init']));
+		}
+		const path = `${this.cwd}/${INFRA_FILE}`;
+		const present = this.infra.map((d) => d.name);
+		const free = (n: string) => !present.includes(n) && !this.procs.some((p) => p.name === n && p.infraFile !== path);
+		let name = 'app';
+		for (let n = 2; !free(name); n++) name = `app-${n}`;
+		// What the demo project has: package.json with a start script, server.js and app.py.
+		const found = ['npm run start', 'node server.js', 'python3 app.py'];
+		const base: Def = { ...DEFAULTS, stopExitCodes: [], name, exec: 'npm', args: ['run', 'start'], envFile: './.env' };
+
+		if (yes) {
+			const defs = [...this.infra, base];
+			this.infra = defs;
+			const applied = this.apply([], {}, defs, false);
+			if (this.json) return applied;
+			return [line(t('✔ ', 'ok'), `${path} written: ${name} (${found[0]})`), ...applied];
+		}
+
+		const def: Def = { ...base, maxMemory: '512M', cron: '0 3 * * *' };
+		const defs = [...this.infra, def];
+		const bar = t('│', 'dim');
+		const gap = line(bar);
+		const ask = (question: string, answer: string, aside = ''): Line[] => [
+			line(t('◇', 'ok'), '  ', t(question, 'bold')),
+			line(bar, '  ', t(answer), ...(aside ? [t(`  ${aside}`, 'dim')] : [])),
+			gap
+		];
+		const note = (title: string, body: Line[]): Line[] => [
+			line(t('◇', 'ok'), '  ', t(title, 'bold'), t(` ${'─'.repeat(Math.max(4, 44 - title.length))}`, 'dim')),
+			gap,
+			...body.map((l) => pre([t('│  ', 'dim'), ...l])),
+			gap,
+			line(t(`├${'─'.repeat(47)}`, 'dim')),
+			gap
+		];
+		const plan = this.apply([], { '--dry-run': true }, defs).filter(
+			(l) => !l.some((s) => s.text === 'dry run: nothing was changed')
+		);
+		const out: Line[] = [
+			line(t('# A recording of one pm3 init. In a real terminal you pick each answer with the arrow keys and Enter.', 'dim')),
+			line(t('┌', 'dim'), '  ', t('pm3 init', 'brand')),
+			gap,
+			...(add ? [] : ask(`${INFRA_FILE} exists (${present.join(', ')}). What now?`, 'Add a process')),
+			...ask('Process name', name, '(the name of the directory)'),
+			...ask('What to run?', found[0], `(found: ${found.join(', ')}, Custom command…)`),
+			...ask('Restart', 'Always', '(recommended: after a crash or exit)'),
+			...ask('Memory limit (restart above it)', '512M', '(None, 256M, 512M, 1G, Other…)'),
+			...ask('Restart on a schedule', 'Every night at 03:00', '(No, Every night at 03:00, Own cron…)'),
+			line(bar, '  ', t(`next restarts: ${nextRuns('0 3 * * *', 3, true).join(' · ')}`, 'dim')),
+			gap,
+			...ask('Variables file', '.env', '(.env, .env.production, No file)'),
+			...ask('Add another process?', 'No'),
+			...note(INFRA_FILE, renderInfra(defs).map((l) => [t(l, l.startsWith('//') ? 'dim' : undefined)])),
+			...note('pm3 apply --dry-run', plan),
+			...ask('What next?', `Write ${INFRA_FILE} and run pm3 apply`, '(Only write it, Cancel)').slice(0, 2),
+			line(t('└', 'dim'), '  ', `${INFRA_FILE} written · applying`),
+			line('')
+		];
+		this.infra = defs;
+		out.push(...this.apply([], {}, defs, false));
+		out.push(line(t(`# cat ${INFRA_FILE} shows the file; pm3 describe ${name} shows its memory limit and next restart`, 'dim')));
 		return out;
 	}
 
@@ -1317,6 +1789,7 @@ export class Pm3Sim {
 				exec: d.exec.startsWith('/usr/bin/') ? d.exec.slice('/usr/bin/'.length) : near(d.exec),
 				args: d.args.map(near),
 				cwd: near(d.cwd),
+				logDir: d.logDir === null ? null : near(d.logDir),
 				envFile
 			};
 		});
@@ -1448,7 +1921,9 @@ export class Pm3Sim {
 			line('  ', t('pm3 start --name ml app.py', 'brand'), '   start something (python3 is picked for .py)'),
 			line('  ', t('pm3 logs api', 'brand'), '                 read logs'),
 			line('  ', t('pm3 stop api wrker', 'brand'), '           one result line per process'),
-			line('  ', t('pm3 describe api', 'brand'), '             command, cwd, env names and log files'),
+			line('  ', t('pm3 describe api', 'brand'), '             memory limit, schedule, why it last restarted'),
+			line('  ', t('pm3 logs api --grep error', 'brand'), '    search the log files and their archives'),
+			line('  ', t('pm3 init', 'brand'), '                     write a project file by answering questions'),
 			line('  ', t(`cat ${INFRA_FILE}`, 'brand'), '            a project file: every process in one place'),
 			line('  ', t('pm3 apply --dry-run', 'brand'), '          what it would change; drop --dry-run to do it'),
 			line('  ', t('pm3 help <command>', 'brand'), '           options and examples'),
@@ -1503,7 +1978,9 @@ export class Pm3Sim {
 		}
 		if (spec.name === 'completions') return SHELLS.filter((s) => s.startsWith(current));
 		if (spec.name === 'check') return (this.saved ?? []).map((s) => `${s.name}.kdl`).filter((n) => n.startsWith(current));
-		if (spec.name === 'apply' || spec.name === 'export') return [INFRA_FILE].filter((n) => n.startsWith(current) && !words.includes(n));
+		if (spec.name === 'apply' || spec.name === 'export' || spec.name === 'init') {
+			return [INFRA_FILE].filter((n) => n.startsWith(current) && !words.includes(n));
+		}
 		if (spec.name === 'start') return ['server.js', 'app.py', './bin/worker'].filter((n) => n.startsWith(current));
 		return [];
 	}
@@ -1565,6 +2042,10 @@ export class Pm3Sim {
 				tokens.push({ text: w, role: 'option', note: opt.help });
 				if (opt.kind !== 'flag' && flag === w && rest[j + 1] !== undefined) {
 					tokens.push({ text: rest[++j], role: 'value', note: `Value for ${opt.flag} (${opt.value}).` });
+					// --stop-exit-codes 0 2: every number that follows belongs to it.
+					while (opt.flag === '--stop-exit-codes' && /^\d+$/.test(rest[j + 1] ?? '')) {
+						tokens.push({ text: rest[++j], role: 'value', note: `Another exit code for ${opt.flag}.` });
+					}
 				}
 				continue;
 			}

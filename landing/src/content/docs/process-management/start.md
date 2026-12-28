@@ -1,6 +1,6 @@
 ---
 title: Starting processes
-description: Start executables and scripts with pm3 start, name them, pass arguments, set their environment and limit log size.
+description: Start executables and scripts with pm3 start, name them, pass arguments, set their environment, restart rules, memory limit, schedule and logs.
 order: 1
 ---
 
@@ -58,7 +58,14 @@ Before anything is sent to the daemon, `pm3 start` checks that the program exist
 | `-e`, `--env KEY=VALUE` | Set a variable in the process's `.env`. Repeatable. |
 | `--env-file FILE` | Add the variables of a `KEY=value` file to the process's `.env`. |
 | `-m`, `--max-size MB` | Rotate each log file at this size, in whole MiB (1 to 65 535; default 10). |
+| `--log-timestamps` | Start every line in the log files with the local time. See [Logs](/docs/monitoring/logs/#timestamps-in-the-files). |
+| `--log-dir DIR` | Keep `stdout.log`, `stderr.log` and their archives in `DIR` instead of `~/.pm3/processes/NAME`. |
 | `--no-autorestart` | Do not restart the program when it exits on its own. |
+| `--max-restarts N` | Give up after this many quick crashes in a row (default 15). |
+| `--restart-delay DURATION` | Wait at least this long before each automatic restart (`5s`; default `0`, at most `1h`). |
+| `--stop-exit-codes CODE...` | Exit codes that mean "done": not restarted, shown as stopped (`0 2` or `0,2`). |
+| `--max-memory SIZE` | Restart when the whole process tree stays above this memory (`500M`, `1G`). |
+| `--cron SCHEDULE` | Restart on this schedule, in server time (`"0 3 * * *"`: every night at 3:00). |
 | `--kill-timeout DURATION` | How long `pm3 stop` waits after `SIGTERM` before `SIGKILL` (`10s`, `500ms`; default `5s`). |
 | `--no-wait` | Do not watch the first second for a crash. |
 
@@ -155,9 +162,71 @@ Starting a process does not save it. Run [`pm3 save`](/docs/process-management/s
 
 When a process exits on its own, PM3 starts it again. The first restart waits 100 ms and the wait doubles after each quick exit, up to 15 seconds. A run that lasts longer than a second resets the count. After 15 quick exits in a row the process is marked `errored` and left alone until you run `pm3 restart`. `pm3 list` shows the number of restarts in the `↺` column.
 
-`--no-autorestart` turns this off: the process is shown as `exited` with its exit code instead. `--kill-timeout` sets how long a stop waits for the process to exit.
+Each part of this can be changed when you start the process:
 
-The limits live in the process's saved definition, `~/.pm3/configs/NAME.kdl`, on the `restart` line (`autorestart`, `max-restarts`, `min-uptime-ms`) and the `kill-timeout-ms` line. Edit the file after `pm3 save`, check it with `pm3 check` and run `pm3 revive` to apply it. See [Save and revive](/docs/process-management/save-and-revive/#the-saved-files).
+```sh
+pm3 start worker.js --max-restarts 5 --restart-delay 5s
+pm3 start job.sh --stop-exit-codes 0 2
+pm3 start once.sh --no-autorestart
+```
+
+- `--max-restarts N` sets how many quick exits in a row are allowed before the process is marked `errored`. `0` gives up after the first one.
+- `--restart-delay DURATION` puts a floor under the wait: every restart waits at least this long, and longer while the back-off is above it. At most `1h`.
+- `--stop-exit-codes 0 2` (or `0,2`) lists exit codes that mean the program is done. Such an exit is not restarted: the process is shown as `○ stopped` with its code. Other exits are restarted as usual.
+- `--no-autorestart` turns restarts off: the process is shown as `exited` with its exit code instead.
+
+`pm3 reset NAME` (or `all`) sets the restart counters back to zero. It starts and stops nothing; use it after you fixed the cause of a crash loop, so the `↺` column and the give-up count start fresh.
+
+Every restart has a reason. `pm3 describe` shows the last one, and the process's stdout log gets a line with it:
+
+```text
+[pm3] restarted: exited with code 1
+```
+
+The reasons are `exited with code N`, `killed by signal SIGKILL (9)`, `memory … over max-memory …`, `cron "…"`, `pm3 apply` and `pm3 restart`.
+
+The limits live in the process's saved definition, `~/.pm3/configs/NAME.kdl`: the `restart` line (`autorestart`, `max-restarts`, `min-uptime-ms`, `delay-ms`) and the `stop-exit-codes` and `kill-timeout-ms` lines. Edit the file after `pm3 save`, check it with `pm3 check` and run `pm3 revive` to apply it. See [Save and revive](/docs/process-management/save-and-revive/#the-saved-files).
+
+## Memory limit
+
+```sh
+pm3 start server.js --name api --max-memory 500M
+```
+
+`--max-memory` restarts a process that uses too much memory. The size is written like `500M`, `1.5G`, `512k`, `200MB`, `2GiB` or a number of bytes, and must be at least `1M`.
+
+The memory counted is that of the [whole process tree](/docs/process-management/list/#cpu-and-memory): the program and every process it started. When it stays above the limit for 3 samples in a row (one sample per second), PM3 restarts the process the normal way: `SIGTERM`, then `SIGKILL` after the kill timeout. The reason is shown in `pm3 describe` and written to the log, for example `memory 812.0 MiB over max-memory 500M for 3 samples in a row`.
+
+## Restart on a schedule
+
+```sh
+pm3 start server.js --name api --cron "0 3 * * *"
+```
+
+`--cron` restarts a running process at set times. Quote the schedule so the shell does not expand the `*`. It has the five fields of system cron: minute, hour, day of the month, month and day of the week.
+
+| Field | Values |
+| --- | --- |
+| minute | 0 to 59 |
+| hour | 0 to 23 |
+| day of the month | 1 to 31 |
+| month | 1 to 12, or `jan` to `dec` |
+| day of the week | 0 to 7 (0 and 7 are Sunday), or `sun` to `sat` |
+
+Each field takes `*`, a list (`1,15`), a range (`1-5`) and a step (`*/10`, `0-30/5`). `@hourly`, `@daily`, `@midnight`, `@weekly`, `@monthly`, `@yearly` and `@annually` work too. An invalid schedule is refused with the reason, for example `hour 25 is out of range (0-23)`.
+
+- Times are the server's local time. `pm3 describe` shows the next run: `cron  0 3 * * * · next 2026-12-28 03:00`.
+- Only running processes are restarted. A stopped process stays stopped.
+- Runs missed while the daemon was down are not caught up.
+- Daylight saving works as in system cron: a job at a fixed time in the hour that is skipped in spring runs at the first minute after the jump; in the hour that repeats in autumn it runs once.
+
+## Log files
+
+`--log-timestamps` starts every line in the log files with the local time, so you can see when something was written and search by time with `pm3 logs --since`. `--log-dir DIR` keeps the log files in another directory, for example next to your app. See [Logs](/docs/monitoring/logs/).
+
+```sh
+pm3 start server.js --name api --log-timestamps --log-dir /srv/api/logs
+```
 
 ## Inspecting a process
 
@@ -165,4 +234,31 @@ The limits live in the process's saved definition, `~/.pm3/configs/NAME.kdl`, on
 pm3 describe api
 ```
 
-`pm3 describe` (alias `show`) prints one process's status, last exit code, command line, working directory, the names of its environment variables (not their values), its `.env` file and its log files.
+`pm3 describe` (alias `show`) prints one process's status, last exit, the reason of its last restart, CPU and memory, command line, working directory, the names of its environment variables (not their values), its `.env` file, its restart settings, memory limit and schedule, and its log files:
+
+```text
+        name  api
+          id  1
+      status  running
+         pid  4121
+     started  2026-12-27 11:02 (2h 4m ago)
+    restarts  2
+   last exit  1
+last restart  exited with code 1 · 2h 4m ago
+         cpu  12.0% (first process 0.1%)
+      memory  120.4 MiB for 3 processes (first one 3.3 MiB)
+        user  deploy
+     command  /usr/bin/npm start
+         cwd  /srv/api
+         env  HOME, LANG, PATH, PORT, USER
+    env file  /home/deploy/.pm3/processes/api/.env
+ autorestart  true (max 15 quick restarts, min uptime 1000 ms)
+  max memory  500M (restart after 3 samples in a row above it)
+        cron  0 3 * * * · next 2026-12-28 03:00
+kill timeout  5000 ms
+  stdout log  /home/deploy/.pm3/processes/api/stdout.log
+  stderr log  /home/deploy/.pm3/processes/api/stderr.log
+log rotation  at 10 MiB, keeps 5 gzip archives
+```
+
+`cpu` and `memory` are for the whole process tree; the part of the first process is shown when there are more. A process killed by a signal shows `last exit  killed by signal 9`.

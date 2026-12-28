@@ -17,7 +17,6 @@ export const ROADMAP_STATUS: Record<RoadmapStatus, { label: string; note: string
 
 /** What each planned release is about. */
 export const RELEASES: { version: string; theme: string }[] = [
-	{ version: '0.6.0', theme: 'Reliability without surprises' },
 	{ version: '0.7.0', theme: 'Zero downtime' },
 	{ version: '0.8.0', theme: 'Alerts and metrics, free' },
 	{ version: 'Platforms', theme: 'Beyond Linux with systemd' },
@@ -52,7 +51,7 @@ export const ROADMAP: RoadmapItem[] = [
 	{
 		status: 'shipped',
 		title: 'Graceful stops',
-		body: 'SIGTERM to the whole process group, a 10 second grace period, and remaining output drained into the logs.',
+		body: "SIGTERM to the whole process group, each process's kill timeout (5 s by default), and remaining output drained into the logs.",
 		tags: ['signals']
 	},
 	{
@@ -225,41 +224,53 @@ export const ROADMAP: RoadmapItem[] = [
 		tags: ['deploy', 'automation', '0.5.0']
 	},
 
-	// 0.6.0
 	{
-		status: 'planned',
-		release: '0.6.0',
+		status: 'shipped',
 		title: 'CPU and memory of the whole process tree',
-		body: 'Count children too, so npm start or a shell wrapper shows what the app really uses, in pm3 list, metrics and monit.',
-		tags: ['metrics']
+		body: 'pm3 list, metrics and monit add up the process and everything it started, read in one /proc pass per second, so npm start or a shell wrapper shows what the app really uses. pm3 describe shows the tree and the first process apart.',
+		tags: ['metrics', '0.6.0']
 	},
 	{
-		status: 'planned',
-		release: '0.6.0',
+		status: 'shipped',
 		title: 'Memory limit with restart',
-		body: 'max-memory 500M restarts a process whose tree stays above the limit, with the reason in describe and the logs.',
-		tags: ['reliability']
+		body: 'max-memory 500M restarts a process whose whole tree stays above the limit for 3 samples in a row: SIGTERM, the kill timeout, then SIGKILL. The reason is in describe and the log.',
+		tags: ['reliability', '0.6.0']
 	},
 	{
-		status: 'planned',
-		release: '0.6.0',
+		status: 'shipped',
 		title: 'Restarts on a schedule',
-		body: 'cron "0 3 * * *" restarts a process at set times, run inside the daemon.',
-		tags: ['reliability']
+		body: 'cron "0 3 * * *" restarts a running process at set times, in server time, with a parser inside the daemon: lists, ranges, steps, names and @daily. describe shows the next run.',
+		tags: ['reliability', '0.6.0']
 	},
 	{
-		status: 'planned',
-		release: '0.6.0',
+		status: 'shipped',
 		title: 'Restart policy flags',
-		body: '--max-restarts, --restart-delay and --stop-exit-codes 0 2 on pm3 start and in KDL, plus pm3 reset to clear the restart counter.',
-		tags: ['reliability', 'cli']
+		body: '--max-restarts, --restart-delay and --stop-exit-codes 0 2 on pm3 start and in KDL, and pm3 reset to clear the restart counters. Every restart records its reason, shown in describe and written to the log.',
+		tags: ['reliability', 'cli', '0.6.0']
 	},
 	{
-		status: 'planned',
-		release: '0.6.0',
+		status: 'shipped',
 		title: 'Log search and timestamps on disk',
-		body: 'pm3 logs --since 2h --grep error across current files and gzip archives, optional timestamps written into the log files, and custom log paths.',
-		tags: ['logs']
+		body: 'pm3 logs --since 2h --grep error searches the current files and the gzip archives. --log-timestamps writes the local time at the start of each line, and --log-dir puts the files where you want them.',
+		tags: ['logs', '0.6.0']
+	},
+	{
+		status: 'shipped',
+		title: 'Stop timeouts honoured at shutdown',
+		body: 'systemctl stop, a restart of the service or a reboot give each process its own kill-timeout-ms instead of a fixed 10 seconds. The daemon asks systemd for the time it needs.',
+		tags: ['signals', 'systemd', '0.6.0']
+	},
+	{
+		status: 'shipped',
+		title: 'format=4 process files',
+		body: 'Saved and infra files gain stop-exit-codes, max-memory, cron, log-timestamps, log-dir and delay-ms, all required; #null turns one off. format=3 and format=2 files are still read and rewritten on the next save or apply.',
+		tags: ['config', '0.6.0']
+	},
+	{
+		status: 'shipped',
+		title: 'pm3 init',
+		body: 'An interactive builder for infra.pm3.kdl: it finds what the project can run, asks about restarts, a memory limit and a schedule, checks every answer on the spot, shows the file and the plan, and applies it.',
+		tags: ['deploy', 'cli', '0.6.0']
 	},
 
 	// 0.7.0

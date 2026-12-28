@@ -1,6 +1,6 @@
 ---
 title: Stopping and restarting
-description: Stop and restart processes by name, ID, or all at once.
+description: Stop, restart and reset processes by name, ID, or all at once.
 order: 3
 ---
 
@@ -37,6 +37,8 @@ On Linux, PM3 sends `SIGTERM` to the process's whole **process group**, so child
 
 Handle `SIGTERM` in your app to close connections and flush buffers cleanly.
 
+The same kill timeout applies when the whole daemon stops — `systemctl stop`, a restart of the service or a reboot. All processes are stopped at once, and each gets its own `kill-timeout-ms`. See [systemd and multiple users](/docs/configuration/systemd/#managing-the-service).
+
 `pm3` waits up to 2 minutes for the daemon to answer a `stop`, `restart`, `delete` or `revive`. If many processes take long to exit, raise it with `--timeout`, for example `pm3 stop all --timeout 5m`.
 
 ## Restart
@@ -54,6 +56,24 @@ $ pm3 restart api
 ```
 
 `pm3 reload` is an alias of `pm3 restart`. It does not provide a zero-downtime reload.
+
+A restart you ask for is recorded as the reason `pm3 restart`, shown in `pm3 describe` and written to the log. Restarts by pm3 itself — after a crash, over the [memory limit](/docs/process-management/start/#memory-limit) or on a [schedule](/docs/process-management/start/#restart-on-a-schedule) — are recorded the same way.
+
+## Reset
+
+```sh
+pm3 reset api
+pm3 reset all
+```
+
+`pm3 reset` sets the restart counters of the processes back to zero: the `↺` column of `pm3 list` and the count of quick crashes that leads to `errored`. It does not start, stop or restart anything.
+
+```text
+$ pm3 reset api
+✔ api (1) reset
+```
+
+Use it after you fixed the cause of a crash loop. A daemon older than 0.6 does not know `pm3 reset`; the error says to restart it after the update.
 
 ## Selecting processes
 

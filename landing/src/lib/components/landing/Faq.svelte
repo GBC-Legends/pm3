@@ -5,7 +5,7 @@
 	const faqs = [
 		{
 			q: 'Is PM3 a drop-in replacement for PM2?',
-			a: 'The everyday verbs are the same — start, stop, restart, delete, list, logs, save, monit — so muscle memory carries over. It is not a clone: there is no cluster mode and no watch mode, and instead of a JavaScript ecosystem file a project has infra.pm3.kdl, a strict KDL file that pm3 apply carries out; pm3 import --to writes it from your PM2 apps. pm3 start reads its own options before or after the program, like pm2 start, and passes other flags to the program. Check the comparison table above before you migrate.'
+			a: 'The everyday verbs are the same — start, stop, restart, delete, list, logs, save, monit — so muscle memory carries over. It is not a clone: there is no cluster mode and no watch mode, and instead of a JavaScript ecosystem file a project has infra.pm3.kdl, a strict KDL file that pm3 apply carries out; pm3 init writes it by asking a few questions, and pm3 import --to writes it from your PM2 apps. pm3 start reads its own options before or after the program, like pm2 start, and passes other flags to the program. Check the comparison table above before you migrate.'
 		},
 		{
 			q: 'Can I switch from PM2?',
@@ -21,7 +21,11 @@
 		},
 		{
 			q: 'Where do logs go?',
-			a: 'Plain files in ~/.pm3/processes/NAME/stdout.log and stderr.log, so grep and tail work. pm3 logs follows them. At 10 MiB, or the size set with --max-size, they are rotated into up to five gzip archives.'
+			a: 'Plain files in ~/.pm3/processes/NAME/stdout.log and stderr.log, or in a --log-dir you choose, so grep and tail work. pm3 logs follows them, and pm3 logs --since 2h --grep error searches them and their archives. At 10 MiB, or the size set with --max-size, they are rotated into up to five gzip archives.'
+		},
+		{
+			q: 'Can it restart an app that leaks memory, or every night?',
+			a: 'Yes. pm3 start --max-memory 500M restarts the app when it and everything it started stay above 500 MiB for three seconds, and --cron "0 3 * * *" restarts it every night at 3:00, server time. pm3 describe shows the reason of the last restart.'
 		},
 		{
 			q: 'How do I set environment variables?',

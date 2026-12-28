@@ -12,6 +12,8 @@ pub struct ProcLogMeta {
     pub stdout_path: PathBuf,
     pub stderr_path: PathBuf,
     pub max_log_size: Option<u64>,
+    /// Start each line in the files with the local time.
+    pub timestamps: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

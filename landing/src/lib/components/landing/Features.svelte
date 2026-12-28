@@ -9,7 +9,7 @@
 		{
 			icon: Power,
 			title: 'Graceful shutdown',
-			text: 'On stop, apps get SIGTERM and up to 10 seconds to exit. Remaining output is drained to disk first.'
+			text: 'On stop, apps get SIGTERM and their own kill timeout, 5 seconds by default, to exit. Remaining output is drained to disk first.'
 		},
 		{
 			icon: ShieldCheck,
@@ -96,8 +96,8 @@
 			<article class="card lg:col-span-2">
 				{@render heading(ScrollText, 'Logs that stay small')}
 				<p class="text-sm leading-relaxed text-ink-200">
-					stdout and stderr are kept per process, followed live with <code class="inline-code">pm3 logs</code>, and rotated into
-					gzip archives at 10 MiB or the size you set with <code class="inline-code">--max-size</code>.
+					stdout and stderr are kept per process, followed live with <code class="inline-code">pm3 logs</code>, searched with
+					<code class="inline-code">--since 2h --grep error</code>, and rotated into gzip archives at 10 MiB or the size you set.
 				</p>
 				<pre class="mt-6 font-mono text-[13px] leading-relaxed text-ink-200">~/.pm3/processes/api/
 ├─ <span class="text-ink-50">stdout.log</span>
@@ -109,8 +109,8 @@
 			<article class="card lg:col-span-2">
 				{@render heading(Activity, 'Terminal monitor')}
 				<p class="text-sm leading-relaxed text-ink-200">
-					<code class="inline-code">pm3 monit</code> charts CPU and memory per process, tails its logs, and stops or restarts it from
-					the keyboard.
+					<code class="inline-code">pm3 monit</code> charts CPU and memory of each process and everything it started, tails its logs,
+					and stops or restarts it from the keyboard.
 				</p>
 				<div class="mt-6 space-y-3" aria-hidden="true">
 					{#each [{ label: 'CPU', data: cpu, color: 'bg-brand-400/80' }, { label: 'MEM', data: mem, color: 'bg-accent-400/70' }] as chart (chart.label)}

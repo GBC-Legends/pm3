@@ -1,4 +1,4 @@
-//! `start`, `stop`, `restart`, `delete`, `flush` and `revive`: one request,
+//! `start`, `stop`, `restart`, `delete`, `flush`, `reset` and `revive`: one request,
 //! then one line per process, with the error explained under it.
 
 use crate::tcp_connector::{Result, send_command};
@@ -122,9 +122,20 @@ pub fn run_targets(action: &str, targets: Vec<String>, yes: bool) -> Result<()> 
         "stop" => (Command::Stop { targets }, "stopping"),
         "restart" => (Command::Restart { targets }, "restarting"),
         "delete" => (Command::Delete { targets }, "deleting"),
+        "reset" => (Command::Reset { targets }, "resetting"),
         _ => (Command::Flush { targets }, "flushing logs"),
     };
-    let reply = request(cmd, waiting)?;
+    let reply = request(cmd, waiting).map_err(|e| {
+        if action == "reset" && e.details.iter().any(|(_, v)| v.contains("unknown variant")) {
+            ErrorReport::new("the running daemon is older than pm3 0.6 and does not know reset")
+                .hint(format!(
+                    "restart it: sudo systemctl restart pm3-{}",
+                    super::user_name()
+                ))
+        } else {
+            e
+        }
+    })?;
     finish(&reply);
     Ok(())
 }

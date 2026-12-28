@@ -24,7 +24,7 @@
 
 <Seo
 	title="Roadmap — PM3"
-	description="What comes to PM3 next: memory limits and cron restarts, zero-downtime reloads, and free alerts and metrics."
+	description="What comes to PM3 next: zero-downtime reloads, free alerts and metrics, and more platforms."
 	path="/roadmap/"
 />
 
@@ -36,7 +36,7 @@
 			Where PM3 is, and where it is going.
 		</h1>
 		<p class="mt-4 max-w-2xl text-lg text-ink-200">
-			No dates, just order. 0.5.0 is out: one file in your repository and <code class="font-mono text-base text-white">pm3 apply</code> to deploy it. Next is 0.6.0.
+			No dates, just order. 0.6.0 is out: memory limits, cron restarts, the whole process tree in metrics, log search and <code class="font-mono text-base text-white">pm3 init</code>. Next is 0.7.0.
 		</p>
 		<div class="mt-8 max-w-2xl">
 			<div class="flex h-2 overflow-hidden rounded-full bg-ink-700">

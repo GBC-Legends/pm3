@@ -1,6 +1,6 @@
 ---
 title: infra.pm3.kdl and pm3 apply
-description: Describe every process of a project in one strict file in its repository and deploy it with git pull && pm3 apply.
+description: Describe every process of a project in one strict file in its repository, write it with pm3 init, and deploy it with git pull && pm3 apply.
 order: 6
 ---
 
@@ -9,33 +9,139 @@ order: 6
 `infra.pm3.kdl` is a file in your repository that describes every process of the project. `pm3 apply` reads it, shows what would change and makes the processes match it. New processes start, changed ones restart, the rest keep running.
 
 ```sh
+pm3 init               # write the file by answering a few questions
 pm3 apply --dry-run    # show the plan, change nothing
 pm3 apply              # carry it out
 ```
+
+## Start with pm3 init
+
+Run `pm3 init` in the project's directory. It looks at what is there, asks a few questions and writes `infra.pm3.kdl` for you:
+
+```text
+$ cd /srv/shop
+$ pm3 init
+┌  pm3 init
+│
+◇  Process name
+│  shop
+│
+◇  What to run?
+│  npm run start
+│
+◇  Restart
+│  Always
+│
+◇  Memory limit (restart above it)
+│  512M
+│
+◇  Restart on a schedule
+│  Every night at 03:00
+│
+│  next restarts: Mon 2026-12-28 03:00 · Tue 2026-12-29 03:00 · Wed 2026-12-30 03:00
+│
+◇  Variables file
+│  .env
+│
+◇  Add another process?
+│  No
+```
+
+The questions, in order:
+
+| Question | Choices |
+| --- | --- |
+| Process name | The name of the directory, or your own. |
+| What to run? | The commands found in the project, or "Custom command…" to type one. |
+| Restart | Always; Do not restart (for a job that runs once); or Set up…, which asks how many quick crashes in a row to allow, how long to wait before each restart and which exit codes mean "done". |
+| Memory limit | None, 256M, 512M, 1G, or Other… for your own size. |
+| Restart on a schedule | No, Every night at 03:00, or Own cron… for your own schedule. The next three runs are shown. |
+| Variables file | The `.env` files found next to the file, or No file. |
+| Add another process? | Yes asks the same questions for the next one. |
+
+Each answer is checked on the spot, with the same checks as `pm3 apply`: a bad name gets "use letters, digits, '.', '_' or '-'", a command that is not installed or a schedule with an hour of 25 is refused before you go on.
+
+The commands it finds:
+
+- `package.json`: the scripts `start`, `serve`, `prod` and `dev` as `npm run NAME` (not `test`, `lint` or `build`), and `main`;
+- `server.js`, `index.js`, `app.js` or `main.js`, run with `node`;
+- Python files such as `main.py` or `app.py`, with the interpreter of `.venv` or `venv` if there is one, else `python3`;
+- `Cargo.toml`: the built binaries, or `cargo run --release`;
+- `go.mod`: the built binary, or `go run .`;
+- executable `*.sh` scripts.
+
+Then it shows the whole file, with every setting, and the plan of `pm3 apply --dry-run`, and asks what to do:
+
+```text
+◇  infra.pm3.kdl ─────────────────────────────────────────────────╮
+│                                                                 │
+│  process "shop" format=4 {                                      │
+│      exec "npm"                                                 │
+│      args "run" "start"                                         │
+│      ...                                                        │
+│                                                                 │
+├─────────────────────────────────────────────────────────────────╯
+│
+◇  pm3 apply --dry-run ──────────────────────╮
+│                                            │
+│  /srv/shop/infra.pm3.kdl                   │
+│    + shop  new · env .env (PORT)           │
+│  plan: 1 new, 0 changed, 0 unchanged       │
+│                                            │
+├────────────────────────────────────────────╯
+│
+◆  What next?
+│  ● Write infra.pm3.kdl and run pm3 apply
+│  ○ Only write it
+│  ○ Cancel
+└
+```
+
+If the file already exists, `pm3 init` asks whether to add a process, change one of those in it, or cancel. Comments and other processes in the file are kept.
+
+| Option | Meaning |
+| --- | --- |
+| `FILE` | The file to write. Default: `infra.pm3.kdl` in the current directory. |
+| `--add` | Go straight to adding a process to the file that exists. |
+| `-y`, `--yes` | Ask nothing: take the first command found and every default, write the file and apply it. |
+
+`pm3 init` needs a terminal for its questions. Without one, in a script, it stops and points to `pm3 init --yes` and to [`pm3 export`](#start-from-what-you-have).
+
+You can also write the file by hand, or let `pm3 export` write it from the processes that run now.
 
 ## The file
 
 ```kdl
 // infra.pm3.kdl
-process "api" format=3 {
+process "api" format=4 {
     exec "node"
     args "server.js" "--port" "3000"
     cwd "."
     active #true
-    restart autorestart=#true max-restarts=15 min-uptime-ms=1000
+    restart autorestart=#true max-restarts=15 min-uptime-ms=1000 delay-ms=0
+    stop-exit-codes #null
     kill-timeout-ms 5000
+    max-memory "500M"
+    cron #null
     max-log-size-mb 10
-    env-file ".env"
+    log-timestamps #true
+    log-dir "./logs"
+    env-file "./.env"
 }
 
-process "worker" format=3 {
+process "worker" format=4 {
     exec "./bin/worker"
     args "--queue" "emails"
     cwd "."
     active #true
-    restart autorestart=#true max-restarts=15 min-uptime-ms=1000
+    restart autorestart=#true max-restarts=15 min-uptime-ms=1000 delay-ms=2000
+    stop-exit-codes 0 2
     kill-timeout-ms 30000
+    max-memory #null
+    cron "0 3 * * *"
     max-log-size-mb 10
+    log-timestamps #false
+    log-dir #null
     env-file #null
 }
 ```
@@ -49,13 +155,24 @@ It is the format of the [saved files](/docs/process-management/save-and-revive/#
 | `cwd` | The working directory. `"."` is the directory of the file. |
 | `active` | Whether the process should be running. `#false` creates it stopped, or stops it. |
 | `env-file` | The file with its [variables](#environments), or `#null` for none. |
-| `restart`, `kill-timeout-ms`, `max-log-size-mb` | As in the [saved files](/docs/process-management/save-and-revive/#the-saved-files). |
+| `log-dir` | Where its log files go, or `#null` for `~/.pm3/processes/NAME`. `"./logs"` is relative to the file. |
+| `restart`, `stop-exit-codes`, `kill-timeout-ms`, `max-memory`, `cron`, `max-log-size-mb`, `log-timestamps` | As in the [saved files](/docs/process-management/save-and-revive/#the-saved-files). `#null` turns a setting off. |
 
-Relative `exec`, `cwd` and `env-file` paths start at the directory of the file, so a checkout works anywhere.
+Relative `exec`, `cwd`, `env-file` and `log-dir` paths start at the directory of the file, so a checkout works anywhere.
 
 Two things in the saved files are not allowed here. `id=` is the daemon's to give: a process keeps its id through every apply. `infra-file` is this file itself.
 
 `active` is part of the file on purpose: the file says what should run. If someone ran `pm3 stop api` and the file says `active #true`, the next apply shows that difference and starts it.
+
+### Files from 0.5
+
+Blocks written for pm3 0.5 say `format=3` and do not have the lines added in 0.6. They still apply, with those settings off, and `pm3 apply` prints a hint to write the file anew with every line:
+
+```sh
+pm3 export infra.pm3.kdl --only api,worker --force
+```
+
+A `format=4` block must have every line, the new ones included: a block that says `format=4` and lacks `cron`, say, is an error with its line number.
 
 ## The plan
 
@@ -142,7 +259,7 @@ Because the path is the owner, moving the checkout to another directory also nee
 
 ## Start from what you have
 
-`pm3 export` writes the file from the processes pm3 runs now:
+If your processes already run under pm3, `pm3 export` writes the file from them instead:
 
 ```sh
 pm3 export                          # ./infra.pm3.kdl, every process

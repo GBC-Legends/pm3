@@ -40,13 +40,16 @@ What is carried over:
 - the interpreter and its arguments (`node_args`), the script and its arguments;
 - the working directory;
 - the environment, without the variables PM2 adds for itself (`PM2_*`, `pm_*`, `NODE_APP_INSTANCE` and similar);
-- `autorestart`, `max_restarts`, `min_uptime` and `kill_timeout`.
+- `autorestart`, `max_restarts`, `min_uptime`, `restart_delay` and `kill_timeout`;
+- `stop_exit_codes`;
+- `max_memory_restart`, in bytes or as `"500M"`, becomes [`max-memory`](/docs/process-management/start/#memory-limit);
+- `cron_restart` becomes [`cron`](/docs/process-management/start/#restart-on-a-schedule). PM2 also takes a sixth field for seconds in front; `"0 0 3 * * *"`, with seconds `0`, becomes `"0 3 * * *"`. A schedule with other seconds is left out, with a warning.
 
 What is not, with a warning in the plan:
 
 - **cluster mode** and `instances`: PM3 runs one process;
 - **watch mode**: restart the app with `pm3 restart` after a deploy;
-- `max_memory_restart` and `cron_restart`.
+- a value pm3 cannot take, such as a memory size it cannot read.
 
 A PM2 name that PM3 does not allow is renamed (PM3 names use letters, digits, `.`, `_` and `-`), with a warning. If PM3 already has a process with the same name, that app is not imported.
 

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 /// Turns a file stem into a valid process name: characters outside
 /// `[A-Za-z0-9._-]` become `-`.
-fn default_proc_name(stem: &str) -> String {
+pub(crate) fn default_proc_name(stem: &str) -> String {
     let name: String = stem
         .chars()
         .map(|c| {
@@ -44,7 +44,31 @@ pub struct StartOptions {
     pub cwd: Option<PathBuf>,
     pub no_autorestart: bool,
     pub kill_timeout: Option<Duration>,
+    pub max_restarts: Option<u32>,
+    pub restart_delay: Option<Duration>,
+    pub stop_exit_codes: Vec<i32>,
+    pub max_memory: Option<u64>,
+    pub cron: Option<String>,
+    pub log_timestamps: bool,
+    pub log_dir: Option<PathBuf>,
     pub wait: bool,
+}
+
+/// `--log-dir` against the current directory: an existing directory, or one
+/// whose parent exists (the daemon creates it).
+pub(crate) fn resolve_log_dir(current: &Path, dir: &Path) -> Result<PathBuf> {
+    let dir = start_helpers::normalize_path(&current.join(dir));
+    if dir.exists() && !dir.is_dir() {
+        return Err(ErrorReport::new("--log-dir is not a directory")
+            .detail("--log-dir", dir.display())
+            .hint("name a directory; stdout.log and stderr.log are written into it"));
+    }
+    if !dir.exists() && !dir.parent().is_some_and(Path::is_dir) {
+        return Err(ErrorReport::new("--log-dir does not exist")
+            .detail("--log-dir", dir.display())
+            .hint("create it first (mkdir -p), or name an existing directory"));
+    }
+    Ok(dir)
 }
 
 /// PATH as a list, for "not found" reports: duplicates dropped, at most 12.
@@ -142,8 +166,22 @@ pub fn start(opts: StartOptions) -> Result<()> {
         cwd,
         no_autorestart,
         kill_timeout,
+        max_restarts,
+        restart_delay,
+        stop_exit_codes,
+        max_memory,
+        cron,
+        log_timestamps,
+        log_dir,
         wait,
     } = opts;
+    let has_settings = max_restarts.is_some()
+        || restart_delay.is_some()
+        || !stop_exit_codes.is_empty()
+        || max_memory.is_some()
+        || cron.is_some()
+        || log_timestamps
+        || log_dir.is_some();
 
     let current = std::env::current_dir().map_err(|e| {
         ErrorReport::new("cannot read the current directory")
@@ -167,6 +205,7 @@ pub fn start(opts: StartOptions) -> Result<()> {
     // before, unless `api` is also a file here.
     if args.is_empty()
         && name.is_none()
+        && !has_settings
         && !start_helpers::has_path_separators(&program)
         && !current.join(&program).exists()
         && let Ok(list) = super::status::fetch()
@@ -250,6 +289,19 @@ pub fn start(opts: StartOptions) -> Result<()> {
     config.restart.autorestart = !no_autorestart;
     if let Some(t) = kill_timeout {
         config.kill_timeout_ms = t.as_millis() as u64;
+    }
+    if let Some(n) = max_restarts {
+        config.restart.max_restarts = n;
+    }
+    if let Some(t) = restart_delay {
+        config.restart.delay_ms = t.as_millis() as u64;
+    }
+    config.stop_exit_codes = stop_exit_codes;
+    config.max_memory = max_memory;
+    config.cron = cron;
+    config.log_timestamps = log_timestamps;
+    if let Some(dir) = log_dir {
+        config.log_dir = Some(resolve_log_dir(&current, &dir)?);
     }
     config.validate().map_err(|e| {
         ErrorReport::new("the process definition is not valid")

@@ -27,7 +27,11 @@ systemctl list-units --all 'pm3-*.service'
 
 Stopping or restarting the service stops every process that account's daemon manages. Starting it again restores the [saved list](/docs/process-management/save-and-revive/).
 
-When the service stops, the daemon sends `SIGTERM` to each app's process group, waits up to 10 seconds, kills what is left, and finishes writing logs before it exits. The unit uses `KillMode=mixed` so the daemon can do this before systemd steps in; systemd's 30-second stop timeout is the final limit. A failure during shutdown is reported as a non-zero exit of the daemon.
+When the service stops — `systemctl stop`, `systemctl restart` or a reboot — the daemon stops every app at once. Each one gets `SIGTERM` to its process group, then its own [kill timeout](/docs/process-management/stop-and-restart/#how-a-process-is-stopped) (`kill-timeout-ms`, 5 seconds by default) before what is left is killed. Then the daemon finishes writing logs and exits. A failure during shutdown is reported as a non-zero exit of the daemon.
+
+The unit uses `KillMode=mixed` so the daemon can do this before systemd steps in, and `NotifyAccess=main` so the daemon can ask for more time: when it stops, it tells systemd to wait for the longest kill timeout plus 15 seconds (`EXTEND_TIMEOUT_USEC`). As a fallback, the installer sets `TimeoutStopSec` to the longest `kill-timeout-ms` among the saved processes plus 15 seconds, and at least 30 seconds. If you raise a kill timeout a lot, run the installer again to update it.
+
+> Before 0.6 the daemon gave every process 10 seconds at shutdown, whatever its `kill-timeout-ms`. Re-running the installer, the normal way to [update](/docs/getting-started/updating/), writes the new unit.
 
 ## Adding another account
 

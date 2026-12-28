@@ -42,7 +42,7 @@ pm3 list
 2 running   CPU 1.5%   MEM 70.2 MB
 ```
 
-The table shows each process's ID, name, status, restarts, CPU, memory, uptime, PID and user. `pm3 describe api` shows the details of one process.
+The table shows each process's ID, name, status, restarts, CPU, memory, uptime, PID and user. CPU and memory include every process your app started. `pm3 describe api` shows the details of one process.
 
 ## 3. Read its logs
 
@@ -68,9 +68,20 @@ pm3 save
 
 `pm3 save` records your current process list, one file per process in `~/.pm3/configs`. When the server boots, your `pm3-USER.service` starts and restores it. Run `pm3 save` again whenever you add, remove or rename processes.
 
+## 6. Or describe the whole project in one file
+
+Instead of `pm3 start` and `pm3 save`, a project can keep its processes in an [`infra.pm3.kdl`](/docs/process-management/infra-file/) in its repository. `pm3 init` writes it for you: it finds what can be run in the directory, asks about restarts, a memory limit and a restart schedule, shows the file and the plan, and applies it.
+
+```sh
+cd /srv/api
+pm3 init
+```
+
+After that, a deploy is `git pull && pm3 apply`.
+
 ## What next
 
-- [Starting processes](/docs/process-management/start/) covers interpreters, arguments, working directories and log size limits.
+- [Starting processes](/docs/process-management/start/) covers interpreters, arguments, working directories, restart rules, memory limits, restart schedules and log settings.
 - [Environment variables](/docs/configuration/environment/) explains how each app gets its own `.env` file.
 - [Migrating from PM2](/docs/getting-started/migrating-from-pm2/) moves your PM2 apps over with `pm3 import`.
 - [Shell completions](/docs/reference/cli/#shell-completions) for bash, zsh and fish.

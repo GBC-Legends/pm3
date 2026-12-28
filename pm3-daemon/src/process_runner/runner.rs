@@ -7,6 +7,7 @@ use crate::models::pm3_config::PmProcessConfig;
 use crate::process_runner::env_file;
 use crate::process_runner::idx;
 use crate::process_runner::pm3_process::PmProcess;
+use crate::process_runner::proc_tree::Sampler;
 use crate::utils::pm3_safe_dir;
 use anyhow::Result;
 use pm3_common::config::LOG_ARCHIVES;
@@ -14,13 +15,13 @@ use pm3_common::protocol::{BatchReply, ErrorReport, MAX_LOG_LINES, TargetOutcome
 use rand::{Rng, distributions::Alphanumeric};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use sysinfo::System;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::{Duration, interval};
 
-/// Entries of exited applications sysinfo may keep before its table is rebuilt.
-const STALE_PROCESS_ENTRIES: usize = 64;
+/// Time the daemon needs after the processes stop: log pipes are drained
+/// and files flushed (each step is bounded by 5 s).
+pub const SHUTDOWN_MARGIN_MS: u64 = 15_000;
 
 pub struct ProcessRunner {
     pub subs_sender: mpsc::Sender<LoggingSubscriptionAction>,
@@ -267,7 +268,7 @@ impl ProcessRunner {
         mut shutdown: oneshot::Receiver<()>,
     ) {
         println!("Dispatching processes...");
-        let mut sys = System::new();
+        let mut sampler = Sampler::new();
         let mut tick = interval(Duration::from_secs(1));
 
         loop {
@@ -278,14 +279,11 @@ impl ProcessRunner {
                     break;
                 }
                 _ = tick.tick() => {
-                    for p in &self.processes {
-                        p.tick(&mut sys).await;
+                    if !self.processes.is_empty() {
+                        sampler.refresh();
                     }
-                    // Exited applications stay in sysinfo's table (it has no way
-                    // to drop one entry); start over once enough have piled up.
-                    // The next sample shows 0% CPU, as after any start.
-                    if sys.processes().len() > self.processes.len() + STALE_PROCESS_ENTRIES {
-                        sys = System::new();
+                    for p in &self.processes {
+                        p.tick(&mut sampler).await;
                     }
                 }
 
@@ -295,7 +293,7 @@ impl ProcessRunner {
                         break;
                     };
 
-                    if let Err(e) = self.handle_command(cmd, &mut sys).await {
+                    if let Err(e) = self.handle_command(cmd, &mut sampler).await {
                         eprintln!("[pm3] handle_command error: {e:?}");
                     }
                 }
@@ -303,7 +301,11 @@ impl ProcessRunner {
         }
     }
 
+    /// Stops every application at once, each allowed its own
+    /// `kill-timeout-ms`; systemd is told to wait that long.
     pub async fn shutdown(&self) -> Result<()> {
+        let longest = PmProcess::max_kill_timeout(&self.processes).await;
+        crate::utils::systemd::extend_stop_timeout(longest + SHUTDOWN_MARGIN_MS);
         let mut tasks = JoinSet::new();
         for process in &self.processes {
             let process = Arc::clone(process);
@@ -346,7 +348,7 @@ impl ProcessRunner {
     async fn handle_command(
         &mut self,
         cmd: RunnerCommand,
-        system: &mut System,
+        system: &mut Sampler,
     ) -> anyhow::Result<()> {
         match cmd {
             RunnerCommand::Ping { reply } => {
@@ -364,6 +366,23 @@ impl ProcessRunner {
                 // Only `apply` makes processes that belong to a file.
                 config.env_file = None;
                 config.infra_file = None;
+                if let Some(dir) = &config.log_dir {
+                    for p in &self.processes {
+                        if *p.proc_name != *config.proc_name
+                            && p.config().await.log_dir.as_ref() == Some(dir)
+                        {
+                            let report = ErrorReport::new(format!(
+                                "cannot start {}: another process writes its logs to that directory",
+                                config.proc_name
+                            ))
+                            .detail("log-dir", dir.display())
+                            .detail("used by", format!("{} ({})", p.proc_name, p.idx))
+                            .hint("give each process its own --log-dir");
+                            let _ = reply.send(Err(report.into()));
+                            return Ok(());
+                        }
+                    }
+                }
                 let overrides_created_env = !env_file::path(&config.proc_name).exists();
                 if let Err(e) = env_file::prepare(&config.proc_name, &overrides) {
                     let _ = reply.send(Err(e));
@@ -592,6 +611,14 @@ impl ProcessRunner {
                 });
                 Ok(())
             }
+            RunnerCommand::Reset { programs, reply } => {
+                let (procs, missing) = self.resolve(&programs);
+                Self::spawn_batch(procs, missing, "reset", reply, |p| async move {
+                    p.reset_counters().await;
+                    Ok(None)
+                });
+                Ok(())
+            }
             RunnerCommand::Flush { programs, reply } => {
                 let (procs, missing) = self.resolve(&programs);
                 let mut results: Vec<TargetOutcome> = procs
@@ -647,7 +674,7 @@ impl ProcessRunner {
     }
 
     /// Status, full definition and log locations of one process, as JSON.
-    async fn describe(&self, target: &str, system: &mut System) -> anyhow::Result<String> {
+    async fn describe(&self, target: &str, system: &mut Sampler) -> anyhow::Result<String> {
         if target.is_empty() || target == "all" {
             anyhow::bail!("describe takes one process id or name");
         }
@@ -657,7 +684,7 @@ impl ProcessRunner {
         };
         let mut out = p.get_current_status(system).await?.to_json();
         let config = p.config().await;
-        let (stdout, stderr) = LoggingService::log_paths(&config.proc_name);
+        let (stdout, stderr) = LoggingService::log_paths(&config);
         out["logs"] = serde_json::json!({
             "stdout": stdout,
             "stderr": stderr,

@@ -21,6 +21,8 @@ pub struct ApplyOptions {
     pub restart: bool,
     pub dry_run: bool,
     pub wait: bool,
+    /// Show the plan before applying (`pm3 init` has shown it already).
+    pub show_plan: bool,
 }
 
 /// An infra file that passed every check.
@@ -28,6 +30,8 @@ pub struct Infra {
     /// Its canonical path, which is also the owner of its processes.
     pub file: PathBuf,
     pub processes: Vec<ProcessConfig>,
+    /// Processes written in an older format.
+    pub outdated: Vec<String>,
 }
 
 /// Absolute, symlinks resolved, without Windows' `\\?\` prefix.
@@ -71,9 +75,10 @@ pub fn read(file: &Path, env: Option<&str>) -> Result<Infra> {
         which: &which,
     };
     match infra::parse(&text, &source) {
-        Ok(processes) => Ok(Infra {
+        Ok(parsed) => Ok(Infra {
             file: path,
-            processes,
+            processes: parsed.processes,
+            outdated: parsed.outdated,
         }),
         Err(problems) => {
             let mut report = ErrorReport::new(format!(
@@ -167,7 +172,7 @@ fn render_entry(e: &PlanEntry, dir: &Path, width: usize) -> String {
     out
 }
 
-fn render_plan(plan: &[PlanEntry], infra: &Infra, env: Option<&str>) -> String {
+pub(crate) fn render_plan(plan: &[PlanEntry], infra: &Infra, env: Option<&str>) -> String {
     let dir = infra.file.parent().unwrap_or(&infra.file);
     let mut out = ui::bold(infra.file.display().to_string());
     if let Some(env) = env {
@@ -227,9 +232,23 @@ pub fn run(opts: ApplyOptions) -> Result<()> {
         dry_run,
     };
 
+    if !infra.outdated.is_empty() && !ui::json() {
+        println!(
+            "{} {} in the pm3 0.5 format (format=3): read with the new settings off.\n  After this apply, write the file anew with every setting: pm3 export {} --only {} --force",
+            ui::paint(ui::WARN, Color::Yellow),
+            infra.outdated.join(", "),
+            opts.file.display(),
+            infra
+                .processes
+                .iter()
+                .map(|c| c.proc_name.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+    }
     // People see the plan before anything stops; a script gets both at the end.
     let mut shown = None;
-    if opts.dry_run || !ui::json() {
+    if opts.dry_run || (!ui::json() && opts.show_plan) {
         let plan = request(make(true), "comparing")?.plan;
         if !ui::json() {
             println!("{}", render_plan(&plan, &infra, env));
@@ -342,6 +361,7 @@ mod tests {
         let infra = Infra {
             file: "/srv/shop/infra.pm3.kdl".into(),
             processes: vec![],
+            outdated: vec![],
         };
         let text = render_plan(&plan, &infra, Some("production"));
         for want in [
