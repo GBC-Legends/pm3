@@ -461,8 +461,6 @@ impl LoggingService {
         let mut subscriptions_open = true;
         let mut closing = false;
 
-        let mut bytes_last_15s: u64 = 0;
-
         let mut file_cache: FileCache = HashMap::new();
         let mut buf_cache: BufCache = HashMap::new();
         let mut activity_15s: Activity15s = HashMap::new();
@@ -481,7 +479,6 @@ impl LoggingService {
                     match msg {
                         Some(msg) => {
                             let n = msg.bytes.len() as u64;
-                            bytes_last_15s += n;
 
                             let act = activity_15s.entry(msg.idx).or_insert((0,0));
                             match msg.stream {
@@ -610,24 +607,12 @@ impl LoggingService {
                 }
 
                 _ = tick.tick() => {
-                    if bytes_last_15s > 0 {
-                        println!(
-                            "[pm3][stats] received {} bytes in last 15s (~{} B/s)",
-                            bytes_last_15s,
-                            bytes_last_15s / FLUSH_SECS
-                        );
-                    }
-
-
                     let _ = Self::flush_all(&mut buf_cache, &mut file_cache, true).await;
                     // Free the buffers of processes that wrote nothing this period.
                     buf_cache.retain(|idx, (out, err)| {
                         !out.is_empty() || !err.is_empty() || activity_15s.get(idx).is_some_and(|&(o, e)| o + e > 0)
                     });
                     Self::close_idle_fds(&mut file_cache, &mut activity_15s);
-
-
-                    bytes_last_15s = 0;
                 }
             }
         }
