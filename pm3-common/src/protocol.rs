@@ -170,6 +170,9 @@ pub enum DbAction {
     /// Data from elsewhere: `from` is a URL or `file:PATH`; `arg` the
     /// database inside (none: the first).
     Import,
+    /// A newer release of the engine's major version: say (`arg` none) or
+    /// install it (`arg` "now").
+    Update,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

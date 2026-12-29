@@ -86,6 +86,11 @@ pub async fn run(
                 "lines": &lines[from..],
             })
         }
+        DbAction::Update => {
+            let rt = runtime(&name)?;
+            let note = super::update::run(&rt, arg.as_deref() == Some("now")).await?;
+            json!({ "name": name, "note": note })
+        }
         #[cfg(feature = "backups")]
         DbAction::Import => {
             let rt = runtime(&name)?;

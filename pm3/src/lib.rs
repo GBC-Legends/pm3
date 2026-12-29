@@ -261,6 +261,17 @@ pub enum DbCommand {
     Restore(DbRestoreArgs),
     /// Data from another database (--from URL) or a dump file (--from-file)
     Import(DbImportArgs),
+    /// A newer release of the engine's major version: show it, or install it --now
+    Update(DbUpdateArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct DbUpdateArgs {
+    /// The database: name or id
+    pub db: String,
+    /// Install it now (a backup first, then a restart; back to the old build if it fails)
+    #[arg(long)]
+    pub now: bool,
 }
 
 #[derive(Args, Debug)]
@@ -773,6 +784,7 @@ fn dispatch(cmd: Commands) -> Result<()> {
         Commands::Db(DbCommand::Trust(a)) => tcp_connector::db::trust(a.db),
         Commands::Db(DbCommand::Backup(a)) => tcp_connector::db::backup(a.db, a.name),
         Commands::Db(DbCommand::Backups(a)) => tcp_connector::db::backups(a.db),
+        Commands::Db(DbCommand::Update(a)) => tcp_connector::db::update(a.db, a.now),
         Commands::Db(DbCommand::Import(a)) => {
             tcp_connector::db::import(a.db, a.from, a.from_file, a.database, a.yes)
         }

@@ -810,6 +810,7 @@ impl PmProcess {
                 // Nothing runs: the database is its file.
                 #[cfg(feature = "backups")]
                 crate::databases::backup::schedule(Arc::clone(&rt));
+                crate::databases::update::schedule(Arc::clone(&rt));
                 let mut guard = self.inner.lock().await;
                 guard.db = Some(rt);
                 guard.process_status = PmProcessStatus::Ready;
@@ -831,6 +832,9 @@ impl PmProcess {
         #[cfg(feature = "backups")]
         if let Some(rt) = &db {
             crate::databases::backup::schedule(Arc::clone(rt));
+        }
+        if let Some(rt) = &db {
+            crate::databases::update::schedule(Arc::clone(rt));
         }
         let mut guard = self.inner.lock().await;
         guard.db = db;

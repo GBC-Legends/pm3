@@ -353,6 +353,7 @@ pub async fn provision(rt: &Runtime) -> anyhow::Result<()> {
             if e == "pg_cron" {
                 if i == 0 {
                     sql.push_str("CREATE EXTENSION IF NOT EXISTS pg_cron;\n");
+                    sql.push_str("ALTER EXTENSION pg_cron UPDATE;\n");
                     sql.push_str(&format!(
                         "GRANT USAGE ON SCHEMA cron TO {};\n",
                         ident(&role)
@@ -361,6 +362,8 @@ pub async fn provision(rt: &Runtime) -> anyhow::Result<()> {
                 continue;
             }
             sql.push_str(&format!("CREATE EXTENSION IF NOT EXISTS {};\n", ident(e)));
+            // After a new build: the extension's own scripts move it along.
+            sql.push_str(&format!("ALTER EXTENSION {} UPDATE;\n", ident(e)));
         }
     }
     psql(rt, "postgres", &sql).await.map(|_| ())

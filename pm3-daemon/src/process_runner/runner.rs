@@ -19,6 +19,28 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::{Duration, interval};
 
+/// The runner's queue, for work of the daemon itself (scheduled updates).
+static QUEUE: std::sync::OnceLock<mpsc::Sender<RunnerCommand>> = std::sync::OnceLock::new();
+
+pub fn set_queue(tx: mpsc::Sender<RunnerCommand>) {
+    let _ = QUEUE.set(tx);
+}
+
+/// Sends a command to the runner and waits for its reply.
+pub async fn ask(
+    make: impl FnOnce(oneshot::Sender<anyhow::Result<String>>) -> RunnerCommand,
+) -> anyhow::Result<String> {
+    let tx = QUEUE
+        .get()
+        .ok_or_else(|| anyhow::anyhow!("the runner is not started"))?;
+    let (reply, rx) = oneshot::channel();
+    tx.send(make(reply))
+        .await
+        .map_err(|_| anyhow::anyhow!("the runner stopped"))?;
+    rx.await
+        .map_err(|_| anyhow::anyhow!("the runner did not answer"))?
+}
+
 /// Time the daemon needs after the processes stop: log pipes are drained
 /// and files flushed (each step is bounded by 5 s).
 pub const SHUTDOWN_MARGIN_MS: u64 = 15_000;

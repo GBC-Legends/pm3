@@ -438,3 +438,19 @@ fn redact(url: &str) -> String {
         _ => url.to_string(),
     }
 }
+
+/// `pm3 db update DB [--now]`.
+pub fn update(target: String, now: bool) -> Result<()> {
+    let v = ask_with(
+        DbAction::Update,
+        &target,
+        false,
+        now.then(|| "now".to_string()),
+    )?;
+    if ui::json() {
+        println!("{v}");
+        return Ok(());
+    }
+    println!("{} {target}: {}", ui::ok_mark(), text(&v, "note"));
+    Ok(())
+}

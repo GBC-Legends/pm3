@@ -58,6 +58,7 @@ pub async fn start_application() -> anyhow::Result<()> {
     let metrics_rx = MetricsService::init(processes);
 
     let (tx, mut rx) = mpsc::channel::<RunnerCommand>(5);
+    runner::set_queue(tx.clone());
     let tcp = TcpCommandHandler::new(&pm3_cfg, tx, cli_listener).await?;
     #[cfg(feature = "http-api")]
     let http_api = match api_listener {

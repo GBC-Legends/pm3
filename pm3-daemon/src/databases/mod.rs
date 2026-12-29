@@ -30,6 +30,7 @@ mod mysql;
 mod postgres;
 #[cfg(feature = "backups")]
 mod seal;
+pub mod update;
 mod valkey;
 
 use crate::engines::platform::Platform;
@@ -175,6 +176,21 @@ pub fn base_dir() -> PathBuf {
         let hash = pm3_common::net::sha256_hex(home.to_string_lossy().as_bytes());
         base.join("instances").join(&hash[..12])
     }
+}
+
+/// Extensions from packages come in a build of their own.
+pub(crate) fn variant_of(db: &DbSettings) -> Vec<String> {
+    let mut variant: Vec<String> = Vec::new();
+    if db.engine == Engine::Postgres {
+        for x in &db.extensions {
+            let (pkg, ext, _) = crate::engines::sources::extension_package(x, "0");
+            if pkg.is_some() && !variant.contains(&ext) {
+                variant.push(ext);
+            }
+        }
+        variant.sort();
+    }
+    variant
 }
 
 pub(crate) fn project_of(cfg: &ProcessConfig) -> String {
@@ -511,17 +527,7 @@ pub async fn prepare(cfg: &ProcessConfig) -> anyhow::Result<Arc<Runtime>> {
     }
     let req = db.version_req().map_err(|e| anyhow!("engine: {e}"))?;
     let platform = Platform::detect();
-    // Extensions from packages come in a build of their own.
-    let mut variant: Vec<String> = Vec::new();
-    if db.engine == Engine::Postgres {
-        for x in &db.extensions {
-            let (pkg, ext, _) = crate::engines::sources::extension_package(x, "0");
-            if pkg.is_some() && !variant.contains(&ext) {
-                variant.push(ext);
-            }
-        }
-        variant.sort();
-    }
+    let variant = variant_of(&db);
     let store = Store::new(&pm3_common::paths::pm3_home_dir());
     let build = match db.engine {
         Engine::Sqlite => match store
