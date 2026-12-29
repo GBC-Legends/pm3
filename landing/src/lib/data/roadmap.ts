@@ -391,8 +391,8 @@ export const ROADMAP: RoadmapItem[] = [
 	{
 		status: 'planned',
 		release: '0.8.3',
-		title: 'Databases on Windows',
-		body: 'Databases and backups in the Windows build, which runs processes, projects and jobs today.',
+		title: 'Windows 11',
+		body: 'A release zip with install.ps1 and a Windows service for the daemon, processes, jobs and clusters, then databases and backups.',
 		tags: ['platform', 'databases']
 	},
 	{

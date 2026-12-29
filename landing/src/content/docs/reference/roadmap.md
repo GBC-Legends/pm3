@@ -14,7 +14,7 @@ In release order, without dates.
 
 - **0.8.1, a year of metrics**: seconds for a day, minutes for a month, 15 minutes for a year, each point with its average and maximum. The step and retention of each tier are settings, like log rotation, down to a year of seconds for those who want it. Server CPU, memory and disk in `pm3 monit`.
 - **0.8.2, MongoDB** as a database engine.
-- **0.8.3, Windows**: databases and backups in the Windows build.
+- **0.8.3, Windows 11**: a release zip with `install.ps1` and a Windows service, then databases and backups there.
 - **0.8.x**: backups restored aside on a schedule to verify them (`verify`), and engines built from source where the vendor has no build.
 - **Platforms**: `pm3 run` in containers, macOS (launchd), OpenRC.
 - **Later**: `pm3-web`, a panel for many servers.
@@ -32,7 +32,7 @@ Databases next to your processes, alerts and metrics export. See [Databases](/do
 - **`pm3 schema`, `pm3 explain PATH`** and problems with their fix in `pm3 check --json`, for editors and AI tools.
 - **`pm3 init`** finds the databases a project uses and offers `database` blocks for them; `pm3 describe` shows a database with its users.
 - **`pm3 update`** downloads with resumable transfers, checks `SHA256SUMS` and rolls back if the new daemon cannot read `~/.pm3`.
-- **Windows**: the Windows build runs processes, projects and jobs; a `database` block is an error there until 0.8.3.
+- **Windows**: the code builds for Windows without databases and backups, a step towards 0.8.3; there is no Windows release yet.
 - `import compose` is not planned: pm3 does not run Docker images.
 
 ## 0.7.2
