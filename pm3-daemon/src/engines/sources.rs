@@ -41,6 +41,8 @@ pub struct Resolved {
     pub artifact: Artifact,
     /// `PGDG 18.7-1.pgdg13+5`, `download.valkey.io`.
     pub source: String,
+    /// Extensions packaged with it (postgres): `vector`, `postgis`.
+    pub variant: Vec<String>,
 }
 
 /// Picks the version `req` asks for among `versions` (vendor spelling).
@@ -169,7 +171,11 @@ pub async fn resolve(
     req: &VersionReq,
     p: &Platform,
     cache: &Path,
+    variant: &[String],
 ) -> anyhow::Result<Resolved> {
+    if !variant.is_empty() && engine != Engine::Postgres {
+        bail!("{engine} has no extension packages");
+    }
     match engine {
         Engine::Postgres => {
             let wanted_major = match req {
@@ -208,11 +214,56 @@ pub async fn resolve(
             let libpq = debian::newest(&pkgs, "libpq5")
                 .cloned()
                 .ok_or_else(|| anyhow!("PGDG has no libpq5"))?;
+            let mut debs = vec![server, client, libpq];
+            let mut source = format!("PGDG {}", debs[0].version);
+            let mut queue = Vec::new();
+            for ext in variant {
+                let (Some(name), _, _) = extension_package(ext, &major) else {
+                    continue;
+                };
+                let pkg = debian::newest(&pkgs, &name).cloned().ok_or_else(|| {
+                    anyhow!(
+                        "PGDG has no package {name} for extension {ext} of postgres {major}; give it yourself: extension \"{ext}\" from=\"URL or directory\" sha256=\"…\""
+                    )
+                })?;
+                source.push_str(&format!(" + {} {}", pkg.name, pkg.version));
+                queue.push(pkg.clone());
+                debs.push(pkg);
+            }
+            // What the extensions need from PGDG itself (`-scripts`, libraries
+            // newer than the distribution's); the rest comes from the
+            // distribution at install.
+            let installed = debian::installed();
+            let skip = [
+                "postgresql-common".to_string(),
+                "postgresql-client-common".into(),
+                format!("postgresql-{major}"),
+                format!("postgresql-client-{major}"),
+            ];
+            while let Some(pkg) = queue.pop() {
+                for alts in &pkg.depends {
+                    let name = &alts[0];
+                    if skip.contains(name)
+                        || installed.contains(name)
+                        || debs.iter().any(|d| &d.name == name)
+                    {
+                        continue;
+                    }
+                    if let Some(dep) = debian::newest(&pkgs, name) {
+                        queue.push(dep.clone());
+                        debs.push(dep.clone());
+                    }
+                }
+                if debs.len() > 80 {
+                    bail!("the extensions need more than 80 packages from PGDG");
+                }
+            }
             Ok(Resolved {
+                variant: variant.to_vec(),
                 engine,
-                source: format!("PGDG {}", server.version),
+                source,
                 version,
-                artifact: Artifact::Debs(vec![server, client, libpq]),
+                artifact: Artifact::Debs(debs),
             })
         }
         Engine::Valkey => {
@@ -251,6 +302,7 @@ pub async fn resolve(
                 .ok_or_else(|| anyhow!("{url}.sha256 holds no hash"))?
                 .to_ascii_lowercase();
             Ok(Resolved {
+                variant: Vec::new(),
                 engine,
                 version,
                 artifact: Artifact::Tarball { url, sha256 },
@@ -286,6 +338,7 @@ pub async fn resolve(
                 debs.push(lib.clone());
             }
             Ok(Resolved {
+                variant: Vec::new(),
                 engine,
                 version,
                 artifact: Artifact::Debs(debs),

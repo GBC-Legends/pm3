@@ -69,11 +69,14 @@ fn users(store: &Store, p: &Platform) -> BTreeMap<String, Vec<String>> {
     for base in bases {
         for (project, name, dir) in database_dirs(&base.join("databases")) {
             let s = State::read(&dir);
-            if let (Some(e), Some(v)) = (s.engine, s.version) {
-                out.entry(format!("{e}/{v}-{tag}"))
-                    .or_default()
-                    .push(format!("{project}/{name}"));
-            }
+            let build = match (s.build, s.engine, s.version) {
+                (Some(b), _, _) => b,
+                (None, Some(e), Some(v)) => format!("{e}/{v}-{tag}"),
+                _ => continue,
+            };
+            out.entry(build)
+                .or_default()
+                .push(format!("{project}/{name}"));
         }
     }
     if store.root {

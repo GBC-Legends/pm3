@@ -31,6 +31,8 @@ pub struct Build {
     /// Directories for `LD_LIBRARY_PATH`.
     pub lib_path: Vec<PathBuf>,
     pub source: String,
+    /// Extensions packaged with it (postgres).
+    pub variant: Vec<String>,
 }
 
 impl Build {
@@ -59,6 +61,8 @@ struct Manifest {
     source: String,
     /// `name version sha256` of each package or archive.
     downloads: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    variant: Vec<String>,
 }
 
 pub struct Store {
@@ -145,6 +149,7 @@ impl Store {
                     lib_path: m.lib.iter().map(|l| dir.join(l)).collect(),
                     dir,
                     source: m.source,
+                    variant: m.variant,
                 });
             }
         }
@@ -160,8 +165,13 @@ impl Store {
         req: &VersionReq,
         current: Option<&str>,
         p: &Platform,
+        variant: &[String],
     ) -> Option<Build> {
-        let all = self.installed(engine, p);
+        let all: Vec<Build> = self
+            .installed(engine, p)
+            .into_iter()
+            .filter(|b| b.variant == variant)
+            .collect();
         let fits = |v: &str| match req {
             VersionReq::Default => true,
             VersionReq::Major(m) => major_of(engine, v) == *m,
@@ -214,7 +224,7 @@ impl Store {
     /// [`installing`]).
     pub async fn reinstall(&self, b: &Build, p: &Platform) -> anyhow::Result<Build> {
         let req = VersionReq::Exact(b.version.clone());
-        let resolved = sources::resolve(b.engine, &req, p, &self.cache).await?;
+        let resolved = sources::resolve(b.engine, &req, p, &self.cache, &b.variant).await?;
         self.remove(b)?;
         self.install(resolved, p).await
     }
@@ -265,16 +275,26 @@ impl Store {
         req: &VersionReq,
         current: Option<&str>,
         p: &Platform,
+        variant: &[String],
     ) -> anyhow::Result<Build> {
-        if let Some(b) = self.find(engine, req, current, p) {
+        if let Some(b) = self.find(engine, req, current, p, variant) {
             return Ok(b);
         }
         let _one = INSTALLING.lock().await;
-        let resolved = sources::resolve(engine, req, p, &self.cache).await?;
+        // The version in use stays: another set of extensions is no update.
+        let pinned;
+        let req = match current {
+            Some(cur) if fits(engine, req, cur) => {
+                pinned = VersionReq::Exact(cur.to_string());
+                &pinned
+            }
+            _ => req,
+        };
+        let resolved = sources::resolve(engine, req, p, &self.cache, variant).await?;
         if let Some(b) = self
             .installed(engine, p)
             .into_iter()
-            .find(|b| b.version == resolved.version)
+            .find(|b| b.version == resolved.version && b.variant == variant)
         {
             return Ok(b);
         }
@@ -290,7 +310,9 @@ impl Store {
             .join(".tmp")
             .join(format!("{}-{}-{nanos}", r.engine, r.version));
         let result = self.install_in(&r, p, &root, &tmp).await;
-        let _ = tokio::fs::remove_dir_all(&tmp).await;
+        if std::env::var_os("PM3_KEEP_ENGINE_TMP").is_none() {
+            let _ = tokio::fs::remove_dir_all(&tmp).await;
+        }
         result
     }
 
@@ -311,11 +333,19 @@ impl Store {
         let (bin, lib): (String, Vec<String>) = match r.engine {
             Engine::Postgres => (
                 format!("usr/lib/postgresql/{major}/bin"),
-                vec![format!("usr/lib/{triplet}"), format!("lib/{triplet}")],
+                vec![
+                    format!("usr/lib/{triplet}"),
+                    format!("lib/{triplet}"),
+                    "usr/lib".into(),
+                ],
             ),
             Engine::Sqlite => (
                 "usr/bin".into(),
-                vec![format!("usr/lib/{triplet}"), format!("lib/{triplet}")],
+                vec![
+                    format!("usr/lib/{triplet}"),
+                    format!("lib/{triplet}"),
+                    "usr/lib".into(),
+                ],
             ),
             _ => ("bin".into(), vec!["lib".into()]),
         };
@@ -361,19 +391,37 @@ impl Store {
                 prune(r.engine, &tree)?;
             }
         }
-        // Libraries the system lacks, by what the dynamic linker says.
-        let missing = missing_libraries(
-            &tree.join(&bin),
-            &lib.iter().map(|l| tree.join(l)).collect::<Vec<_>>(),
-        );
+        // ldconfig makes the soname links on a system; here pm3 does.
+        for l in &lib {
+            soname_links(&tree.join(l))?;
+        }
+        // Libraries the system lacks, by what the dynamic linker says: of
+        // the programs, and of the extensions packaged with them.
+        let mut checked = vec![tree.join(&bin)];
+        if !r.variant.is_empty() {
+            checked.push(tree.join(format!("usr/lib/postgresql/{major}/lib")));
+        }
+        let lib_dirs: Vec<PathBuf> = lib.iter().map(|l| tree.join(l)).collect();
+        let missing_in = |dirs: &[PathBuf]| {
+            let mut all: Vec<String> = Vec::new();
+            for d in dirs {
+                for m in missing_libraries(d, &lib_dirs) {
+                    if !all.contains(&m) {
+                        all.push(m);
+                    }
+                }
+            }
+            all
+        };
+        let missing = missing_in(&checked);
         if !missing.is_empty() && p.debian_like() {
             let more = self.add_sonames(&missing, p, &dl, &tree).await?;
             downloads.extend(more);
         }
-        let missing = missing_libraries(
-            &tree.join(&bin),
-            &lib.iter().map(|l| tree.join(l)).collect::<Vec<_>>(),
-        );
+        for l in &lib {
+            soname_links(&tree.join(l))?;
+        }
+        let missing = missing_in(&checked);
         if !missing.is_empty() {
             bail!(
                 "{} {} needs libraries this system does not have: {}; install them with the system's package manager",
@@ -381,6 +429,9 @@ impl Store {
                 r.version,
                 missing.join(", ")
             );
+        }
+        if r.engine == Engine::Postgres {
+            control_links(&tree.join(format!("usr/share/postgresql/{major}/extension")))?;
         }
         open_up(&tree)?;
         let manifest = Manifest {
@@ -391,12 +442,13 @@ impl Store {
             lib: lib.clone(),
             source: r.source.clone(),
             downloads,
+            variant: r.variant.clone(),
         };
         std::fs::write(
             tree.join("build.json"),
             serde_json::to_vec_pretty(&manifest)?,
         )?;
-        let dir_name = format!("{}-{}", r.version, p.tag());
+        let dir_name = format!("{}{}-{}", r.version, variant_tag(&r.variant), p.tag());
         let dest = root.join(r.engine.as_str()).join(&dir_name);
         tokio::fs::create_dir_all(dest.parent().unwrap_or(root)).await?;
         if dest.exists() {
@@ -413,6 +465,7 @@ impl Store {
             lib_path: lib.iter().map(|l| dest.join(l)).collect(),
             dir: dest,
             source: r.source.clone(),
+            variant: r.variant.clone(),
         };
         self.lock.record(&b.name, &lock::scan(&b.dir)?)?;
         Ok(b)
@@ -587,8 +640,111 @@ fn library_keeper(triplet: &str) -> Keep {
     Box::new(move |path: &Path| {
         let s = path.to_string_lossy();
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        (s.starts_with(&a) || s.starts_with(&b)) && name.contains(".so") && !s.contains("/gconv/")
+        ((s.starts_with(&a) || s.starts_with(&b)) && name.contains(".so") && !s.contains("/gconv/"))
+            // Some put theirs straight in usr/lib.
+            || (s.starts_with("usr/lib/") && !s["usr/lib/".len()..].contains('/') && name.contains(".so"))
+            // Data of the libraries PostGIS uses.
+            || s.starts_with("usr/share/proj/")
+            || s.starts_with("usr/share/gdal/")
     })
+}
+
+/// `libx.so.14` → `libx.so.14.2.3` where only the full name is there; and
+/// the libraries the system's alternatives would link into place
+/// (`blas/libblas.so.3`).
+fn soname_links(dir: &Path) -> anyhow::Result<()> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for sub in rd.flatten().filter(|e| e.path().is_dir()) {
+        let Ok(files) = std::fs::read_dir(sub.path()) else {
+            continue;
+        };
+        for f in files.flatten() {
+            let n = f.file_name().to_string_lossy().into_owned();
+            if n.starts_with("lib")
+                && n.contains(".so.")
+                && dir.join(&n).symlink_metadata().is_err()
+            {
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(Path::new(&sub.file_name()).join(&n), dir.join(&n))?;
+            }
+        }
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Ok(());
+    };
+    let names: Vec<String> = rd
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    for n in &names {
+        let Some((stem, ver)) = n.split_once(".so.") else {
+            continue;
+        };
+        let Some(major) = ver.split('.').next().filter(|m| !m.is_empty()) else {
+            continue;
+        };
+        let short = format!("{stem}.so.{major}");
+        if short != *n && dir.join(&short).symlink_metadata().is_err() {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(n, dir.join(&short))?;
+        }
+    }
+    Ok(())
+}
+
+/// `postgis.control` → `postgis-3.control`: the link Debian's alternatives
+/// would make, so `CREATE EXTENSION postgis` finds it.
+fn control_links(dir: &Path) -> anyhow::Result<()> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for e in rd.flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        let Some(stem) = n.strip_suffix(".control") else {
+            continue;
+        };
+        let Some((name, num)) = stem.rsplit_once('-') else {
+            continue;
+        };
+        if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let plain = dir.join(format!("{name}.control"));
+        if plain.symlink_metadata().is_err() {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&n, &plain)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether version `v` is one `req` takes.
+fn fits(engine: Engine, req: &VersionReq, v: &str) -> bool {
+    match req {
+        VersionReq::Default => true,
+        VersionReq::Major(m) => major_of(engine, v) == *m,
+        VersionReq::Exact(x) | VersionReq::Pre(x) => v == x,
+    }
+}
+
+/// `+vector+postgis` in a build's name, or a hash when the list is long.
+fn variant_tag(variant: &[String]) -> String {
+    if variant.is_empty() {
+        return String::new();
+    }
+    let joined = variant.join("+");
+    if joined.len() <= 40
+        && joined
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'+')
+    {
+        format!("+{joined}")
+    } else {
+        let h = pm3_common::net::sha256_hex(joined.as_bytes());
+        format!("+ext{}", &h[..10])
+    }
 }
 
 /// Sonames the dynamic linker does not find for the programs in `bin`.
@@ -686,7 +842,7 @@ mod tests {
             (Engine::Valkey, VersionReq::Major("9".into())),
             (Engine::Sqlite, VersionReq::Default),
         ] {
-            let b = store.ensure(engine, &req, None, &p).await.unwrap();
+            let b = store.ensure(engine, &req, None, &p, &[]).await.unwrap();
             println!(
                 "{} {} in {} ({})",
                 b.engine,
@@ -712,7 +868,7 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
             // Found again without the network.
-            assert_eq!(store.find(engine, &req, Some(&b.version), &p), Some(b));
+            assert_eq!(store.find(engine, &req, Some(&b.version), &p, &[]), Some(b));
         }
     }
 }

@@ -174,6 +174,9 @@ pub struct State {
     /// The version in use: a floating `engine` keeps it until `update`.
     pub version: Option<String>,
     pub port: Option<u16>,
+    /// The build it runs on: `postgres/18.7+vector-debian13-amd64`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
 }
 
 impl State {
@@ -472,10 +475,21 @@ pub async fn prepare(cfg: &ProcessConfig) -> anyhow::Result<Arc<Runtime>> {
     }
     let req = db.version_req().map_err(|e| anyhow!("engine: {e}"))?;
     let platform = Platform::detect();
+    // Extensions from packages come in a build of their own.
+    let mut variant: Vec<String> = Vec::new();
+    if db.engine == Engine::Postgres {
+        for x in &db.extensions {
+            let (pkg, ext, _) = crate::engines::sources::extension_package(x, "0");
+            if pkg.is_some() && !variant.contains(&ext) {
+                variant.push(ext);
+            }
+        }
+        variant.sort();
+    }
     let store = Store::new(&pm3_common::paths::pm3_home_dir());
     let build = match db.engine {
         Engine::Sqlite => match store
-            .ensure(db.engine, &req, state.version.as_deref(), &platform)
+            .ensure(db.engine, &req, state.version.as_deref(), &platform, &[])
             .await
         {
             Ok(b) => Some(b),
@@ -489,13 +503,20 @@ pub async fn prepare(cfg: &ProcessConfig) -> anyhow::Result<Arc<Runtime>> {
         },
         _ => Some(
             store
-                .ensure(db.engine, &req, state.version.as_deref(), &platform)
+                .ensure(
+                    db.engine,
+                    &req,
+                    state.version.as_deref(),
+                    &platform,
+                    &variant,
+                )
                 .await?,
         ),
     };
     if let Some(b) = &build {
         store.verify(b)?;
         state.version = Some(b.version.clone());
+        state.build = Some(b.name.clone());
     }
     let port = choose_port(&db, &state)?;
     state.engine = Some(db.engine);

@@ -60,6 +60,17 @@ pub async fn prepare(rt: &mut Runtime, secrets: &mut Secrets) -> anyhow::Result<
         .build
         .as_ref()
         .ok_or_else(|| anyhow!("no postgres build"))?;
+    if let Some(b) = &rt.build {
+        for (var, dir) in [
+            ("PROJ_DATA", "usr/share/proj"),
+            ("GDAL_DATA", "usr/share/gdal"),
+        ] {
+            if b.dir.join(dir).is_dir() {
+                rt.env
+                    .insert(var.into(), b.dir.join(dir).to_string_lossy().into_owned());
+            }
+        }
+    }
     rt.exec = Some(b.tool("postgres"));
     rt.args = vec![
         "-c".into(),
@@ -370,11 +381,22 @@ pub async fn provision(rt: &Runtime) -> anyhow::Result<()> {
         .map(|x| crate::engines::sources::extension_package(x, &major).1)
         .collect();
     exts.extend(db.custom_extensions.iter().map(|x| x.name.clone()));
-    for name in &names {
+    for (i, name) in names.iter().enumerate() {
         sql.push_str(&format!("\\connect {}\n", ident(name)));
         sql.push_str(&format!("ALTER SCHEMA public OWNER TO {};\n", ident(&role)));
         sql.push_str("REVOKE ALL ON SCHEMA public FROM PUBLIC;\n");
         for e in &exts {
+            // pg_cron lives in one database (cron.database_name, the first).
+            if e == "pg_cron" {
+                if i == 0 {
+                    sql.push_str("CREATE EXTENSION IF NOT EXISTS pg_cron;\n");
+                    sql.push_str(&format!(
+                        "GRANT USAGE ON SCHEMA cron TO {};\n",
+                        ident(&role)
+                    ));
+                }
+                continue;
+            }
             sql.push_str(&format!("CREATE EXTENSION IF NOT EXISTS {};\n", ident(e)));
         }
     }
