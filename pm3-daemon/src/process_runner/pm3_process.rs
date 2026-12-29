@@ -766,6 +766,8 @@ impl PmProcess {
             })?;
             if rt.exec.is_none() {
                 // Nothing runs: the database is its file.
+                #[cfg(feature = "backups")]
+                crate::databases::backup::schedule(Arc::clone(&rt));
                 let mut guard = self.inner.lock().await;
                 guard.db = Some(rt);
                 guard.process_status = PmProcessStatus::Ready;
