@@ -84,6 +84,127 @@ fn quote(arg: &str) -> String {
     }
 }
 
+/// What a database adds: its build, where it listens, its data, who uses
+/// it, backups, updates and logs.
+fn database_rows(db: &Value, rows: &mut Vec<(&str, String)>) {
+    let mut engine = text(&db["engine"]);
+    if let Some(v) = db["version"].as_str() {
+        engine.push_str(&format!(" {v}"));
+    }
+    if let Some(asked) = db["asked"].as_str() {
+        engine.push_str(&format!(" (the file: {asked})"));
+    }
+    rows.push(("engine", engine));
+    if let Some(b) = db["build"].as_str() {
+        let source = db["source"].as_str().unwrap_or_default();
+        rows.push(("build", format!("{b} · {source}")));
+    }
+    if let Some(x) = db["extensions"].as_array().filter(|x| !x.is_empty()) {
+        let x: Vec<&str> = x.iter().filter_map(Value::as_str).collect();
+        rows.push(("extensions", x.join(", ")));
+    }
+    if let Some(port) = db["port"].as_u64() {
+        let listen: Vec<&str> = db["listen"]
+            .as_array()
+            .map(|l| l.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let tls = if db["tls"].as_bool() == Some(true) {
+            " · tls"
+        } else {
+            ""
+        };
+        rows.push(("listens", format!("{} port {port}{tls}", listen.join(", "))));
+    }
+    let size = db["data_bytes"]
+        .as_u64()
+        .map(|b| format!(" ({})", mib(b)))
+        .unwrap_or_default();
+    rows.push(("data", format!("{}{size}", text(&db["data"]))));
+    if let Some(old) = db["old_data"].as_str() {
+        rows.push((
+            "kept data",
+            format!("{old} · drop it: pm3 db upgrade NAME --finish"),
+        ));
+    }
+    rows.push(("os user", text(&db["os_user"])));
+    let users: Vec<String> = db["used_by"]
+        .as_array()
+        .map(|u| {
+            u.iter()
+                .map(|u| {
+                    let vars: Vec<&str> = u["vars"]
+                        .as_array()
+                        .map(|v| v.iter().filter_map(Value::as_str).collect())
+                        .unwrap_or_default();
+                    format!("{} ({})", text(&u["name"]), vars.join(", "))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    rows.push((
+        "used by",
+        if users.is_empty() {
+            "- (no uses in the file)".into()
+        } else {
+            users.join("; ")
+        },
+    ));
+    let backups = db["backups"].as_array().cloned().unwrap_or_default();
+    if backups.is_empty() {
+        rows.push((
+            "backups",
+            "none · add one: backup \"0 3 * * *\" in its block".into(),
+        ));
+    }
+    for b in &backups {
+        let mut row = format!("{} · {}", text(&b["schedule"]), text(&b["block"]));
+        match b["last"].as_object() {
+            Some(last) => {
+                let at = last.get("at").and_then(Value::as_u64).unwrap_or(0);
+                let ok = last.get("ok").and_then(Value::as_bool) == Some(true);
+                row.push_str(&format!(
+                    " · last {} {}",
+                    if ok { "ok" } else { "failed" },
+                    local_time(at)
+                ));
+                if let Some(e) = last.get("error").and_then(Value::as_str) {
+                    row.push_str(&format!(": {e}"));
+                }
+                for s in last
+                    .get("sent")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    let ok = s["ok"].as_bool() == Some(true);
+                    row.push_str(&format!(
+                        " · → {} {}",
+                        text(&s["to"]),
+                        if ok { "ok" } else { "failed" }
+                    ));
+                }
+            }
+            None => row.push_str(" · not run yet"),
+        }
+        if b["encrypted"].as_bool() == Some(true) {
+            row.push_str(" · encrypted");
+        }
+        rows.push(("backup", row));
+    }
+    rows.push((
+        "update",
+        format!(
+            "{} · {}",
+            text(&db["update"]["mode"]),
+            text(&db["update"]["schedule"])
+        ),
+    ));
+    if let Some(logs) = db["logs"].as_array() {
+        let logs: Vec<&str> = logs.iter().filter_map(Value::as_str).collect();
+        rows.push(("db logs", logs.join(", ")));
+    }
+}
+
 fn render(info: &Value, width: usize) -> String {
     let cfg = &info["config"];
     let logs = &info["logs"];
@@ -105,6 +226,9 @@ fn render(info: &Value, width: usize) -> String {
         rows.push(("depends on", deps.join(", ")));
     }
     rows.push(("status", status));
+    if info["database"].is_object() {
+        database_rows(&info["database"], &mut rows);
+    }
     rows.push(("pid", text(&info["pid"])));
     rows.push(("started", since(&info["started_at"])));
     rows.push(("restarts", text(&info["restarts"])));

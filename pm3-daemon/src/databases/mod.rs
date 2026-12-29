@@ -755,6 +755,72 @@ pub fn connection(project: &str, name: &str) -> anyhow::Result<Connection> {
 }
 
 /// The variables of every database `cfg` uses.
+/// What `pm3 describe` shows of a database: its build, where it listens,
+/// its data, backups, updates and logs. No secrets.
+pub fn describe(rt: &Runtime) -> serde_json::Value {
+    let state = State::read(&rt.state);
+    let mut listen = vec!["127.0.0.1".to_string()];
+    if rt.engine != Engine::Sqlite && std::net::TcpListener::bind("[::1]:0").is_ok() {
+        listen.push("::1".into());
+    }
+    listen.extend(rt.settings.listen.iter().cloned());
+    if rt.engine == Engine::Sqlite {
+        listen.clear();
+    }
+    let size = crate::disk::tree_size(&rt.data);
+    let mut logs = vec![rt.state.join("logs").display().to_string()];
+    for f in ["update.log", "upgrade.log", "init.log"] {
+        if rt.state.join(f).is_file() {
+            logs.push(rt.state.join(f).display().to_string());
+        }
+    }
+    #[allow(unused_mut)]
+    let mut backups: Vec<serde_json::Value> = Vec::new();
+    #[cfg(feature = "backups")]
+    {
+        let all = backup::records(&rt.state);
+        for b in &rt.settings.backups {
+            let label = b.label();
+            let last = all.iter().rev().find(|r| r.block == label);
+            logs.push(backup::log_path(&rt.state, &label).display().to_string());
+            backups.push(serde_json::json!({
+                "block": label,
+                "schedule": b.schedule,
+                "format": b.format,
+                "to": b.to.iter().map(|t| t.url.clone()).collect::<Vec<_>>(),
+                "encrypted": b.encrypt_env.is_some(),
+                "last": last.map(|r| serde_json::json!({
+                    "id": r.id, "at": r.at, "ok": r.ok, "error": r.error,
+                    "sent": r.sent.iter().map(|s| serde_json::json!({
+                        "to": s.to, "ok": s.ok, "error": s.error,
+                    })).collect::<Vec<_>>(),
+                })),
+            }));
+        }
+    }
+    serde_json::json!({
+        "engine": rt.engine.to_string(),
+        "asked": rt.settings.engine_text(),
+        "version": rt.build.as_ref().map(|b| b.version.clone()),
+        "build": rt.build.as_ref().map(|b| b.name.clone()),
+        "source": rt.build.as_ref().map(|b| b.source.clone()),
+        "extensions": rt.settings.extensions,
+        "port": rt.port,
+        "listen": listen,
+        "tls": rt.settings.tls.is_some(),
+        "data": rt.data,
+        "data_bytes": size,
+        "os_user": rt.owner.name,
+        "update": {
+            "schedule": rt.settings.update.schedule,
+            "mode": rt.settings.update_mode().as_str(),
+        },
+        "backups": backups,
+        "old_data": state.old_data,
+        "logs": logs,
+    })
+}
+
 pub fn uses_env(cfg: &ProcessConfig) -> anyhow::Result<Vec<(String, String)>> {
     let project = project_of(cfg);
     let mut out = Vec::new();

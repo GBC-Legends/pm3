@@ -293,6 +293,15 @@ struct Growth {
     samples: Vec<(i64, u64)>,
 }
 
+/// The bytes of a file, or of a directory and all in it.
+pub fn tree_size(p: &Path) -> u64 {
+    match std::fs::metadata(p) {
+        Ok(m) if m.is_dir() => dir_size(p, 0),
+        Ok(m) => m.len(),
+        Err(_) => 0,
+    }
+}
+
 fn dir_size(dir: &Path, depth: u32) -> u64 {
     let mut total = 0;
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {

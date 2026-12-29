@@ -1043,6 +1043,33 @@ impl ProcessRunner {
                 "PORT in the .env is replaced for each instance (instance k gets {port} + k)"
             ));
         }
+        if config.kind == pm3_common::config::Kind::Database
+            && let Some(rt) = crate::databases::runtime(&config.proc_name)
+        {
+            let mut db = crate::databases::describe(&rt);
+            // Who connects, and the variables they get (names only).
+            let mut users = Vec::new();
+            for other in &self.processes {
+                if other.instance.unwrap_or(0) != 0 {
+                    continue;
+                }
+                let c = other.config().await;
+                if let Some(u) = c.uses.iter().find(|u| u.name == config.proc_name) {
+                    let vars: Vec<String> =
+                        crate::databases::connection(&crate::databases::project_of(&c), &u.name)
+                            .map(|conn| {
+                                conn.vars(u.env.as_deref())
+                                    .into_iter()
+                                    .map(|(k, _)| k)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                    users.push(serde_json::json!({ "name": c.proc_name, "vars": vars }));
+                }
+            }
+            db["used_by"] = serde_json::json!(users);
+            out["database"] = db;
+        }
         out["timezone_warning"] = serde_json::json!(p.zone_warning().await);
         out["health_spec"] = serde_json::json!(config.health.as_ref().map(|h| h.spec()));
         out["health_note"] = serde_json::json!(p.health_note().await);
