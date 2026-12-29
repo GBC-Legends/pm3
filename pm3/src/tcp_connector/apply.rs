@@ -145,7 +145,11 @@ fn plan_row(e: &PlanEntry, dir: &Path) -> Vec<Cell> {
         (PlanChange::Create, true) => "new".to_string(),
         // A job is not started by pm3 up: it runs on its schedule.
         (PlanChange::Create, false) if e.kind == pm3_common::config::Kind::Job => {
-            "new, runs on its schedule".into()
+            if e.note.as_deref().is_some_and(|n| n.contains("on up")) {
+                "new".into()
+            } else {
+                "new, runs on its schedule".into()
+            }
         }
         (PlanChange::Create, false) => "new, not started (active #false)".into(),
         (PlanChange::Update, true) if e.kind == pm3_common::config::Kind::Cluster => {

@@ -754,11 +754,9 @@ fn resolve(ctx: &Ctx, b: &mut Read, source: &Source, dir: &Path, problems: &mut 
         }
         if let Some(p) = db.file.take() {
             let path = normalize(&dir.join(p));
-            if !path.parent().is_some_and(Path::is_dir) {
-                wrong.push((
-                    "file",
-                    format!("the directory of 'file' does not exist: {}", path.display()),
-                ));
+            // Its directory is made at the start; a directory is no file.
+            if path.is_dir() {
+                wrong.push(("file", format!("'file' is a directory: {}", path.display())));
             }
             db.file = Some(path);
         }

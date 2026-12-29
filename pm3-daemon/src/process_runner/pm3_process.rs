@@ -19,6 +19,27 @@ use tokio::time::Instant;
 
 use tokio::process::{Child, Command};
 
+/// The health check of an entity: its own, or for a database the one pm3
+/// does through the engine's protocol.
+pub fn health_of(cfg: &PmProcessConfig) -> Option<pm3_common::config::Health> {
+    if cfg.kind == pm3_common::config::Kind::Database {
+        let port = cfg.database.as_ref().and_then(|d| d.port.or(d.engine.default_port()));
+        let mut h = pm3_common::config::Health::new(pm3_common::config::HealthCheck::Tcp {
+            target: format!("tcp:{}", port.unwrap_or(0)),
+        });
+        h.interval_ms = 10_000;
+        h.timeout_ms = 5_000;
+        h.retries = 3;
+        h.passes = 1;
+        h.start_period_ms = 600_000;
+        h.start_interval_ms = 250;
+        // A slow answer is no reason to kill a database.
+        h.restart_unhealthy = false;
+        return Some(h);
+    }
+    cfg.health.clone()
+}
+
 const BACKOFF_BASE: Duration = Duration::from_millis(100);
 const BACKOFF_MAX: Duration = Duration::from_secs(15);
 /// Samples in a row over `max-memory` before a restart.
@@ -157,6 +178,8 @@ struct PmProcessInner {
     /// The sd_notify socket of the current run (`health "notify"`).
     #[cfg(target_os = "linux")]
     notify: Option<tokio::net::UnixDatagram>,
+    /// A database's run: its engine, user and how it stops.
+    db: Option<Arc<crate::databases::Runtime>>,
 }
 
 /// The health of a run: `None` when the process has no check.
@@ -200,6 +223,8 @@ pub enum PmProcessStatus {
     Errored(i32),
     /// Exited with one of its `stop-exit-codes`: done, not restarted.
     StoppedWithCode(i32),
+    /// A database without a process (sqlite): its file is there.
+    Ready,
 }
 
 #[derive(Debug, Default)]
@@ -335,6 +360,7 @@ impl PmProcessStatus {
         match *self {
             PmProcessStatus::Running | PmProcessStatus::Initializing => ("running", None),
             PmProcessStatus::Restarting => ("restarting", None),
+            PmProcessStatus::Ready => ("ready", None),
             PmProcessStatus::Exited(code) | PmProcessStatus::Finished(code) => {
                 ("exited", Some(code))
             }
@@ -352,6 +378,7 @@ impl PmProcessStatus {
                 | PmProcessStatus::Initializing
                 | PmProcessStatus::Running
                 | PmProcessStatus::Restarting
+                | PmProcessStatus::Ready
         )
     }
 }
@@ -395,6 +422,7 @@ impl PmProcessInner {
             #[cfg(target_os = "linux")]
             notify: None,
             job: None,
+            db: None,
         };
         inner.rebuild_job();
         inner.schedule();
@@ -531,7 +559,7 @@ impl PmProcessInner {
         self.health_tally = Default::default();
         self.health_note = None;
         let key = Key::new(self.idx, Purpose::Health);
-        match &self.config.health {
+        match &health_of(&self.config) {
             None => {
                 self.health_state = HealthState::None;
                 scheduler::cancel(key);
@@ -725,8 +753,36 @@ impl PmProcess {
                 notify = Some(socket);
             }
         }
-        let child = self.launch(cfg, &extra)?;
+        let db = if cfg.kind == pm3_common::config::Kind::Database {
+            LoggingService::note(self.idx, "[pm3] preparing the database").await;
+            let rt = crate::databases::prepare(cfg).await.map_err(|e| {
+                anyhow::Error::from(
+                    ErrorReport::new(format!("{} could not be prepared", cfg.proc_name))
+                        .detail("because", format!("{e:#}")),
+                )
+            })?;
+            if rt.exec.is_none() {
+                // Nothing runs: the database is its file.
+                let mut guard = self.inner.lock().await;
+                guard.db = Some(rt);
+                guard.process_status = PmProcessStatus::Ready;
+                return Ok(());
+            }
+            Some(rt)
+        } else {
+            None
+        };
+        let child = self.launch(cfg, &extra, db.as_deref())?;
+        #[cfg(target_os = "linux")]
+        if db.is_some()
+            && crate::databases::running_as_root()
+            && let Some(pid) = child.id()
+        {
+            // The kernel kills a database last when memory runs out.
+            let _ = std::fs::write(format!("/proc/{pid}/oom_score_adj"), "-500");
+        }
         let mut guard = self.inner.lock().await;
+        guard.db = db;
         #[cfg(target_os = "linux")]
         {
             guard.notify = notify;
@@ -749,7 +805,15 @@ impl PmProcess {
 
     /// Starts the application of `cfg` with its log pipes and `.env`, plus
     /// `extra` variables.
-    fn launch(&self, cfg: &PmProcessConfig, extra: &[(&str, String)]) -> anyhow::Result<Child> {
+    fn launch(
+        &self,
+        cfg: &PmProcessConfig,
+        extra: &[(&str, String)],
+        db: Option<&crate::databases::Runtime>,
+    ) -> anyhow::Result<Child> {
+        if let Some(rt) = db {
+            return self.launch_database(cfg, rt);
+        }
         let filename_abs = PathBuf::from(&cfg.exec_name);
         let env_path = super::env_file::path(&cfg.proc_name);
         let failure = |cause: &dyn std::fmt::Display| spawn_report(cfg, &env_path, cause);
@@ -799,6 +863,16 @@ impl PmProcess {
         let mut env = env;
         for (k, v) in extra {
             env.insert((*k).to_string(), v.clone());
+        }
+        // The databases it uses; what its env files say comes first.
+        if !cfg.uses.is_empty() {
+            let vars = crate::databases::uses_env(cfg).map_err(|e| {
+                failure(&format_args!("{e:#}"))
+                    .hint("the databases it uses start first; see them: pm3 ls")
+            })?;
+            for (k, v) in vars {
+                env.entry(k).or_insert(v);
+            }
         }
         let port = match cfg.instance {
             Some(k) => {
@@ -850,6 +924,76 @@ impl PmProcess {
         Ok(child)
     }
 
+    /// Starts a database's engine as its own user, with its log pipes.
+    fn launch_database(
+        &self,
+        cfg: &PmProcessConfig,
+        rt: &crate::databases::Runtime,
+    ) -> anyhow::Result<Child> {
+        let exec = rt.exec.clone().unwrap_or_default();
+        let env_path = super::env_file::path(&cfg.proc_name);
+        let failure = |cause: &dyn std::fmt::Display| spawn_report(cfg, &env_path, cause);
+        let (stdout, stderr) = LoggingService::get_logging_pair(self.idx, cfg).map_err(|e| {
+            failure(&format_args!("cannot open its log files: {e:#}"))
+        })?;
+        if let Some(port) = rt.port
+            && let Err(owner) = super::ports::check_free(port)
+        {
+            return Err(failure(&format_args!("port {port} is already in use{owner}"))
+                .hint(format!(
+                    "stop what listens there, or give {} another port",
+                    cfg.proc_name
+                ))
+                .into());
+        }
+        let mut command = Command::new(&exec);
+        command
+            .env_clear()
+            .envs(&rt.env)
+            .current_dir(&rt.cwd)
+            .args(&rt.args)
+            .stdout(stdout)
+            .stderr(stderr);
+        #[cfg(unix)]
+        {
+            command.process_group(0);
+            if rt.owner.switch {
+                command.uid(rt.owner.uid).gid(rt.owner.gid);
+            }
+            // No new privileges, many open files, no core dumps (they hold data).
+            unsafe {
+                command.pre_exec(|| {
+                    #[cfg(target_os = "linux")]
+                    libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+                    let files = libc::rlimit {
+                        rlim_cur: 65536,
+                        rlim_max: 65536,
+                    };
+                    let mut cur = libc::rlimit {
+                        rlim_cur: 0,
+                        rlim_max: 0,
+                    };
+                    if libc::getrlimit(libc::RLIMIT_NOFILE, &mut cur) == 0
+                        && cur.rlim_max >= files.rlim_max
+                    {
+                        libc::setrlimit(libc::RLIMIT_NOFILE, &files);
+                    }
+                    let core = libc::rlimit {
+                        rlim_cur: 0,
+                        rlim_max: 0,
+                    };
+                    libc::setrlimit(libc::RLIMIT_CORE, &core);
+                    Ok(())
+                });
+            }
+        }
+        let child = command
+            .spawn()
+            .map_err(|e| explain_spawn_error(failure(&e), &e, &exec, &cfg.proc_name))?;
+        drop(command);
+        Ok(child)
+    }
+
     /// Notes a restart: `[pm3] restarted: REASON` in the process's log, the
     /// reason for `describe`.
     async fn record_restart(&self, reason: RestartReason) {
@@ -886,8 +1030,13 @@ impl PmProcess {
     /// `kill_timeout_ms` for it to exit, then SIGKILL for whatever remains.
     /// The process lock is not held while waiting. Returns whether anything was running.
     pub async fn terminate(&self, grace: Option<Duration>) -> anyhow::Result<bool> {
-        let (child, group, grace) = {
+        let (child, group, grace, stop) = {
             let mut guard = self.inner.lock().await;
+            let stop = guard.db.as_ref().map(|d| d.stop_signal);
+            if guard.process_status == PmProcessStatus::Ready {
+                guard.process_status = PmProcessStatus::Stopped;
+                return Ok(true);
+            }
             guard.set_restart_at(None);
             let child = guard.handle.take();
             #[cfg(unix)]
@@ -901,13 +1050,13 @@ impl PmProcess {
             } else {
                 PmProcessStatus::Stopped
             };
-            (child, group, grace)
+            (child, group, grace, stop)
         };
         let Some(mut child) = child else {
             return Ok(false);
         };
 
-        let result = terminate_child(&mut child, group, grace, &self.proc_name).await;
+        let result = terminate_child(&mut child, group, grace, &self.proc_name, stop).await;
         let mut guard = self.inner.lock().await;
         match result {
             Ok(()) => {
@@ -980,6 +1129,13 @@ impl PmProcess {
         }
         if let Some(port) = cfg.instance_port(self.instance.unwrap_or(0)) {
             extra.push(("port", port.to_string()));
+        } else if let Some(port) = guard.db.as_ref().and_then(|d| d.port) {
+            extra.push(("port", port.to_string()));
+        }
+        if let Some(db) = &guard.db
+            && let Some(b) = &db.build
+        {
+            extra.push(("engine", format!("{} {}", b.engine, b.version)));
         }
         if !cfg.active {
             extra.push(("active", "0".into()));
@@ -1111,7 +1267,7 @@ impl PmProcess {
             (
                 g.started_unix,
                 g.config.restart.min_uptime_ms,
-                g.config.health.clone(),
+                health_of(&g.config),
             )
         };
         if started.is_none() {
@@ -1307,7 +1463,7 @@ impl PmProcess {
     /// the result.
     async fn health_due(self: &Arc<Self>) {
         let mut guard = self.inner.lock().await;
-        let Some(h) = guard.config.health.clone() else {
+        let Some(h) = health_of(&guard.config) else {
             return;
         };
         if guard.handle.is_none() {
@@ -1328,7 +1484,16 @@ impl PmProcess {
         let port = guard.config.instance_port(self.instance.unwrap_or(0));
         let cwd = guard.config.exec_dir.clone();
         let name = guard.config.proc_name.clone();
+        let is_db = guard.config.kind == pm3_common::config::Kind::Database;
         drop(guard);
+        if is_db {
+            let p = Arc::clone(self);
+            tokio::spawn(async move {
+                let result = crate::databases::ready(&name).await;
+                p.health_result(run, result).await;
+            });
+            return;
+        }
         let p = Arc::clone(self);
         tokio::spawn(async move {
             let env = super::env_file::load(&name).unwrap_or_default();
@@ -1345,7 +1510,7 @@ impl PmProcess {
             if g.health_run != run || g.handle.is_none() {
                 return;
             }
-            let Some(h) = g.config.health.clone() else {
+            let Some(h) = health_of(&g.config) else {
                 return;
             };
             let in_start = g
@@ -1507,7 +1672,7 @@ impl PmProcess {
             ("PM3_JOB_RUN", number.to_string()),
             ("PM3_JOB_TRIGGER", trigger.to_string()),
         ];
-        let child = match self.launch(&cfg, &env) {
+        let child = match self.launch(&cfg, &env, None) {
             Ok(child) => child,
             Err(e) => {
                 let footer = {
@@ -1636,7 +1801,7 @@ impl PmProcess {
                 let _ = group;
                 None
             };
-            let _ = terminate_child(&mut child, group, grace, &self.proc_name).await;
+            let _ = terminate_child(&mut child, group, grace, &self.proc_name, None).await;
             None
         } else {
             child.wait().await.ok()
@@ -2047,10 +2212,23 @@ async fn terminate_child(
     group: Option<u32>,
     grace: Duration,
     name: &str,
+    stop: Option<i32>,
 ) -> std::io::Result<()> {
     #[cfg(unix)]
     if let Some(group) = group {
-        signal_group(group, libc::SIGTERM)?;
+        match (stop, child.id()) {
+            // A database: its own way to stop, to the main process only
+            // (postgres SIGINT is a fast shutdown; its backends get it from there).
+            (Some(sig), Some(pid)) => {
+                if unsafe { libc::kill(pid as libc::pid_t, sig) } != 0 {
+                    let e = std::io::Error::last_os_error();
+                    if e.raw_os_error() != Some(libc::ESRCH) {
+                        return Err(e);
+                    }
+                }
+            }
+            _ => signal_group(group, libc::SIGTERM)?,
+        }
         let deadline = Instant::now() + grace;
         if let Ok(result) = tokio::time::timeout_at(deadline, child.wait()).await {
             result?;
@@ -2069,7 +2247,7 @@ async fn terminate_child(
         return Ok(());
     }
     // No process group (Windows): there is no SIGTERM equivalent.
-    let _ = (group, grace, name);
+    let _ = (group, grace, name, stop);
     child.kill().await
 }
 

@@ -2,6 +2,7 @@
 mod api;
 mod command_handler;
 mod daemon_config;
+mod databases;
 mod engines;
 mod logging;
 mod metrics;

@@ -1894,6 +1894,7 @@ dependencies = [
  "rand 0.8.8",
  "rand_core 0.6.4",
  "regex-lite",
+ "serde",
  "serde_json",
  "sysinfo",
  "tar",

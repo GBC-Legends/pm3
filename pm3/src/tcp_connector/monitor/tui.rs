@@ -2740,6 +2740,7 @@ fn status_label(s: &ProcessStatus) -> &'static str {
         ProcessStatus::Exited => "EXITED",
         ProcessStatus::Restarting => "RESTARTING",
         ProcessStatus::Errored => "ERRORED",
+        ProcessStatus::Ready => "READY",
     }
 }
 
@@ -2750,6 +2751,7 @@ fn status_color(s: &ProcessStatus) -> Color {
         ProcessStatus::Exited => RED,
         ProcessStatus::Restarting => AMBER,
         ProcessStatus::Errored => RED,
+        ProcessStatus::Ready => GREEN,
     }
 }
 

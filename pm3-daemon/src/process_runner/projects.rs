@@ -180,7 +180,7 @@ impl ProcessRunner {
         let mut deps = Vec::new();
         for (_, copies) in &entities {
             let cfg = copies[0].config().await;
-            deps.push((cfg.proc_name.clone(), cfg.depends_on.clone()));
+            deps.push((cfg.proc_name.clone(), cfg.dependencies()));
         }
         let mut order = layers(&deps);
         order.reverse();

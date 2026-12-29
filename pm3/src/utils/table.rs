@@ -25,6 +25,7 @@ pub fn status_symbol(p: &PmProcessStatusInfo) -> (&'static str, String, Color) {
     let g = ui::glyphs();
     match p.status {
         ProcessStatus::Running => (g.running, "running".into(), Color::Green),
+        ProcessStatus::Ready => (g.running, "ready".into(), Color::Green),
         ProcessStatus::Stopped => (g.stopped, "stopped".into(), Color::DarkGrey),
         ProcessStatus::Exited => (
             g.exited,
@@ -64,6 +65,7 @@ pub fn status_word(s: &ProcessStatus) -> &'static str {
         ProcessStatus::Exited => "exited",
         ProcessStatus::Restarting => "restarting",
         ProcessStatus::Errored => "errored",
+        ProcessStatus::Ready => "ready",
     }
 }
 

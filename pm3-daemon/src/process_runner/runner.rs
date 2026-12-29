@@ -335,7 +335,7 @@ impl ProcessRunner {
             if cfg.kind == Kind::Job {
                 jobs.insert(cfg.proc_name.to_string(), Arc::clone(&copies[0]));
             }
-            deps.push((cfg.proc_name.clone(), cfg.depends_on.clone()));
+            deps.push((cfg.proc_name.clone(), cfg.dependencies()));
         }
         let awaited: std::collections::HashSet<String> =
             deps.iter().flat_map(|(_, d)| d.iter().cloned()).collect();

@@ -1,0 +1,625 @@
+//! The store of engine builds: one copy of each build per machine, shared by
+//! every daemon (`/var/lib/pm3/engines`, written only by root), and each
+//! daemon's own (`~/.pm3/engines`) for what the shared one lacks.
+//!
+//! A build is `<root>/<engine>/<version>-<platform>/` with `build.json`.
+//! It is unpacked next to its final place and renamed into it, so a build
+//! that is there is whole. Each daemon keeps the hashes of the builds it
+//! uses in its own lock ([`super::lock`]) and checks them before each start.
+
+use super::debian::{self, Pkg};
+use super::lock::{self, Lock};
+use super::platform::Platform;
+use super::sources::{self, Artifact, Resolved};
+use anyhow::{Context, anyhow, bail};
+use pm3_common::database::{Engine, VersionReq, compare_versions, major_of};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+pub const SHARED: &str = "/var/lib/pm3/engines";
+
+/// One installed build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Build {
+    pub engine: Engine,
+    pub version: String,
+    /// `postgres/18.7-debian13-amd64`: its name in the store and the lock.
+    pub name: String,
+    pub dir: PathBuf,
+    pub bin: PathBuf,
+    /// Directories for `LD_LIBRARY_PATH`.
+    pub lib_path: Vec<PathBuf>,
+    pub source: String,
+}
+
+impl Build {
+    pub fn tool(&self, name: &str) -> PathBuf {
+        self.bin.join(name)
+    }
+
+    /// `LD_LIBRARY_PATH` for its programs.
+    pub fn ld_path(&self) -> String {
+        self.lib_path
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(":")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Manifest {
+    engine: Engine,
+    version: String,
+    platform: String,
+    /// Relative to the build.
+    bin: String,
+    lib: Vec<String>,
+    source: String,
+    /// `name version sha256` of each package or archive.
+    downloads: Vec<String>,
+}
+
+pub struct Store {
+    pub shared: PathBuf,
+    pub own: PathBuf,
+    /// This daemon runs as root: it writes the shared store.
+    pub root: bool,
+    pub cache: PathBuf,
+    pub lock: Lock,
+}
+
+static INSTALLING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+impl Store {
+    pub fn new(home: &Path) -> Self {
+        #[cfg(unix)]
+        let root = unsafe { libc::geteuid() } == 0;
+        #[cfg(not(unix))]
+        let root = false;
+        let shared = PathBuf::from(SHARED);
+        let write = if root { shared.clone() } else { home.join("engines") };
+        Store {
+            cache: write.join("index-cache"),
+            shared,
+            own: home.join("engines"),
+            root,
+            lock: Lock::new(home),
+        }
+    }
+
+    fn write_root(&self) -> &Path {
+        if self.root { &self.shared } else { &self.own }
+    }
+
+    fn roots(&self) -> Vec<&Path> {
+        if self.root {
+            vec![&self.shared]
+        } else {
+            vec![&self.shared, &self.own]
+        }
+    }
+
+    /// Every build of `engine` in the store, for this platform.
+    pub fn installed(&self, engine: Engine, p: &Platform) -> Vec<Build> {
+        let tag = p.tag();
+        let mut out = Vec::new();
+        for root in self.roots() {
+            let Ok(dirs) = std::fs::read_dir(root.join(engine.as_str())) else {
+                continue;
+            };
+            for d in dirs.flatten() {
+                let dir = d.path();
+                let Ok(text) = std::fs::read_to_string(dir.join("build.json")) else {
+                    continue;
+                };
+                let Ok(m) = serde_json::from_str::<Manifest>(&text) else {
+                    continue;
+                };
+                if m.platform != tag || m.engine != engine {
+                    continue;
+                }
+                let name = format!(
+                    "{}/{}",
+                    engine,
+                    dir.file_name().unwrap_or_default().to_string_lossy()
+                );
+                if out.iter().any(|b: &Build| b.name == name) {
+                    continue;
+                }
+                out.push(Build {
+                    engine,
+                    version: m.version,
+                    name,
+                    bin: dir.join(&m.bin),
+                    lib_path: m.lib.iter().map(|l| dir.join(l)).collect(),
+                    dir,
+                    source: m.source,
+                });
+            }
+        }
+        out.sort_by(|a, b| compare_versions(&b.version, &a.version));
+        out
+    }
+
+    /// The installed build `req` takes without asking the network: the one
+    /// in use (`current`) if it still fits, or an exact version.
+    pub fn find(
+        &self,
+        engine: Engine,
+        req: &VersionReq,
+        current: Option<&str>,
+        p: &Platform,
+    ) -> Option<Build> {
+        let all = self.installed(engine, p);
+        let fits = |v: &str| match req {
+            VersionReq::Default => true,
+            VersionReq::Major(m) => major_of(engine, v) == *m,
+            VersionReq::Exact(x) | VersionReq::Pre(x) => v == x,
+        };
+        if let Some(cur) = current
+            && fits(cur)
+            && let Some(b) = all.iter().find(|b| b.version == cur)
+        {
+            return Some(b.clone());
+        }
+        match req {
+            VersionReq::Exact(x) | VersionReq::Pre(x) => all.into_iter().find(|b| b.version == *x),
+            _ => None,
+        }
+    }
+
+    /// Removes what an interrupted install left.
+    pub fn clean_tmp(&self) {
+        let _ = std::fs::remove_dir_all(self.write_root().join(".tmp"));
+    }
+
+    /// Checks a build against this daemon's lock; a build it has not used
+    /// yet is recorded as it is (it was checked when it was installed).
+    pub fn verify(&self, b: &Build) -> anyhow::Result<()> {
+        if !self.lock.knows(&b.name) {
+            return self.lock.record(&b.name, &lock::scan(&b.dir)?);
+        }
+        let changed = self.lock.check(&b.name, &b.dir)?;
+        if changed.is_empty() {
+            return Ok(());
+        }
+        let mut shown: Vec<&str> = changed.iter().map(String::as_str).take(5).collect();
+        if changed.len() > 5 {
+            shown.push("…");
+        }
+        bail!(
+            "engine {} {} was changed since it was installed: {}; it is not started (reinstall it: pm3 engines repair, or accept the change: pm3 db trust NAME)",
+            b.engine,
+            b.version,
+            shown.join(", ")
+        )
+    }
+
+    /// The build for `req`: installed, or found in the vendor's index and
+    /// installed now.
+    pub async fn ensure(
+        &self,
+        engine: Engine,
+        req: &VersionReq,
+        current: Option<&str>,
+        p: &Platform,
+    ) -> anyhow::Result<Build> {
+        if let Some(b) = self.find(engine, req, current, p) {
+            return Ok(b);
+        }
+        let _one = INSTALLING.lock().await;
+        let resolved = sources::resolve(engine, req, p, &self.cache).await?;
+        if let Some(b) = self
+            .installed(engine, p)
+            .into_iter()
+            .find(|b| b.version == resolved.version)
+        {
+            return Ok(b);
+        }
+        self.install(resolved, p).await
+    }
+
+    pub async fn install(&self, r: Resolved, p: &Platform) -> anyhow::Result<Build> {
+        let root = self.write_root().to_path_buf();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let tmp = root.join(".tmp").join(format!("{}-{}-{nanos}", r.engine, r.version));
+        let result = self.install_in(&r, p, &root, &tmp).await;
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
+        result
+    }
+
+    async fn install_in(
+        &self,
+        r: &Resolved,
+        p: &Platform,
+        root: &Path,
+        tmp: &Path,
+    ) -> anyhow::Result<Build> {
+        let dl = tmp.join("dl");
+        let tree = tmp.join("tree");
+        tokio::fs::create_dir_all(&dl).await?;
+        tokio::fs::create_dir_all(&tree).await?;
+        let triplet = p.triplet();
+        let major = major_of(r.engine, &r.version);
+        let mut downloads = Vec::new();
+        let (bin, lib): (String, Vec<String>) = match r.engine {
+            Engine::Postgres => (
+                format!("usr/lib/postgresql/{major}/bin"),
+                vec![format!("usr/lib/{triplet}"), format!("lib/{triplet}")],
+            ),
+            Engine::Sqlite => (
+                "usr/bin".into(),
+                vec![format!("usr/lib/{triplet}"), format!("lib/{triplet}")],
+            ),
+            _ => ("bin".into(), vec!["lib".into()]),
+        };
+        match &r.artifact {
+            Artifact::Debs(pkgs) => {
+                for pkg in pkgs {
+                    let file = debian::fetch(pkg, &dl).await?;
+                    downloads.push(format!("{} {} {}", pkg.name, pkg.version, pkg.sha256));
+                    let keep = keeper(r.engine, &major, triplet);
+                    let tree2 = tree.clone();
+                    tokio::task::spawn_blocking(move || debian::unpack(&file, &tree2, &*keep))
+                        .await??;
+                }
+                if p.debian_like() {
+                    let more = self.add_libraries(pkgs, p, &dl, &tree).await?;
+                    downloads.extend(more);
+                }
+            }
+            Artifact::Tarball { url, sha256 } => {
+                let file = pm3_common::net::download_async(url, &dl, Some(sha256))
+                    .await
+                    .map_err(|e| anyhow!("{url}: {e}"))?;
+                downloads.push(format!(
+                    "{} {} {sha256}",
+                    pm3_common::net::file_name(url).unwrap_or(url),
+                    r.version
+                ));
+                let x = tmp.join("x");
+                tokio::fs::create_dir_all(&x).await?;
+                let x2 = x.clone();
+                tokio::task::spawn_blocking(move || pm3_common::archive::unpack_tar_gz(&file, &x2))
+                    .await??;
+                // One top directory: its contents are the build.
+                let mut top: Vec<PathBuf> = std::fs::read_dir(&x)?
+                    .flatten()
+                    .map(|e| e.path())
+                    .collect();
+                let from = if top.len() == 1 && top[0].is_dir() {
+                    top.remove(0)
+                } else {
+                    x.clone()
+                };
+                tokio::fs::remove_dir_all(&tree).await?;
+                tokio::fs::rename(&from, &tree).await?;
+                prune(r.engine, &tree)?;
+            }
+        }
+        // Libraries the system lacks, by what the dynamic linker says.
+        let missing = missing_libraries(&tree.join(&bin), &lib.iter().map(|l| tree.join(l)).collect::<Vec<_>>());
+        if !missing.is_empty() && p.debian_like() {
+            let more = self.add_sonames(&missing, p, &dl, &tree).await?;
+            downloads.extend(more);
+        }
+        let missing = missing_libraries(&tree.join(&bin), &lib.iter().map(|l| tree.join(l)).collect::<Vec<_>>());
+        if !missing.is_empty() {
+            bail!(
+                "{} {} needs libraries this system does not have: {}; install them with the system's package manager",
+                r.engine,
+                r.version,
+                missing.join(", ")
+            );
+        }
+        open_up(&tree)?;
+        let manifest = Manifest {
+            engine: r.engine,
+            version: r.version.clone(),
+            platform: p.tag(),
+            bin: bin.clone(),
+            lib: lib.clone(),
+            source: r.source.clone(),
+            downloads,
+        };
+        std::fs::write(tree.join("build.json"), serde_json::to_vec_pretty(&manifest)?)?;
+        let dir_name = format!("{}-{}", r.version, p.tag());
+        let dest = root.join(r.engine.as_str()).join(&dir_name);
+        tokio::fs::create_dir_all(dest.parent().unwrap_or(root)).await?;
+        if dest.exists() {
+            tokio::fs::remove_dir_all(&dest).await?;
+        }
+        tokio::fs::rename(&tree, &dest)
+            .await
+            .with_context(|| format!("cannot move the build into {}", dest.display()))?;
+        let b = Build {
+            engine: r.engine,
+            version: r.version.clone(),
+            name: format!("{}/{dir_name}", r.engine),
+            bin: dest.join(&bin),
+            lib_path: lib.iter().map(|l| dest.join(l)).collect(),
+            dir: dest,
+            source: r.source.clone(),
+        };
+        self.lock.record(&b.name, &lock::scan(&b.dir)?)?;
+        Ok(b)
+    }
+
+    async fn distro_index(&self, p: &Platform) -> Vec<Pkg> {
+        let mut all = Vec::new();
+        for repo in p.distro_repos() {
+            if let Ok(pkgs) = debian::index(&repo, p.deb_arch(), &self.cache).await {
+                all.extend(pkgs);
+            }
+        }
+        all
+    }
+
+    /// The libraries the engine's packages depend on that dpkg does not
+    /// have, from the distribution's own repository.
+    async fn add_libraries(
+        &self,
+        pkgs: &[Pkg],
+        p: &Platform,
+        dl: &Path,
+        tree: &Path,
+    ) -> anyhow::Result<Vec<String>> {
+        let installed = debian::installed();
+        let ours: HashSet<String> = pkgs.iter().map(|x| x.name.clone()).collect();
+        let mut wanted: Vec<String> = Vec::new();
+        let mut queue: Vec<Vec<Vec<String>>> = pkgs.iter().map(|x| x.depends.clone()).collect();
+        let mut index: Option<Vec<Pkg>> = None;
+        let mut done = Vec::new();
+        while let Some(deps) = queue.pop() {
+            for alts in deps {
+                if alts.iter().any(|a| installed.contains(a) || ours.contains(a)) {
+                    continue;
+                }
+                let name = alts[0].clone();
+                if !(name.starts_with("lib") || name == "zlib1g") || wanted.contains(&name) {
+                    continue;
+                }
+                if index.is_none() {
+                    index = Some(self.distro_index(p).await);
+                }
+                let Some(pkg) = index.as_ref().and_then(|i| debian::newest(i, &name)).cloned()
+                else {
+                    continue;
+                };
+                wanted.push(name);
+                queue.push(pkg.depends.clone());
+                let file = debian::fetch(&pkg, dl).await?;
+                done.push(format!("{} {} {}", pkg.name, pkg.version, pkg.sha256));
+                let keep = library_keeper(p.triplet());
+                let tree2 = tree.to_path_buf();
+                tokio::task::spawn_blocking(move || debian::unpack(&file, &tree2, &*keep)).await??;
+                if wanted.len() > 60 {
+                    bail!("the engine needs more than 60 library packages; install its dependencies with the system's package manager");
+                }
+            }
+        }
+        Ok(done)
+    }
+
+    /// Packages for sonames the dynamic linker did not find.
+    async fn add_sonames(
+        &self,
+        sonames: &[String],
+        p: &Platform,
+        dl: &Path,
+        tree: &Path,
+    ) -> anyhow::Result<Vec<String>> {
+        let index = self.distro_index(p).await;
+        let mut pkgs = Vec::new();
+        for so in sonames {
+            if let Some(pkg) = sources::packages_for_soname(so)
+                .iter()
+                .find_map(|n| debian::newest(&index, n))
+            {
+                pkgs.push(pkg.clone());
+            }
+        }
+        let mut done = Vec::new();
+        for pkg in &pkgs {
+            let file = debian::fetch(pkg, dl).await?;
+            done.push(format!("{} {} {}", pkg.name, pkg.version, pkg.sha256));
+            let keep = library_keeper(p.triplet());
+            let tree2 = tree.to_path_buf();
+            tokio::task::spawn_blocking(move || debian::unpack(&file, &tree2, &*keep)).await??;
+        }
+        if !pkgs.is_empty() {
+            done.extend(self.add_libraries(&pkgs, p, dl, tree).await?);
+        }
+        Ok(done)
+    }
+}
+
+type Keep = Box<dyn Fn(&Path) -> bool + Send>;
+
+/// What of an engine's packages a database needs: a list of what to keep,
+/// not of what to drop. Documentation, manuals, headers, static libraries,
+/// translations and JIT bitcode stay out.
+fn keeper(engine: Engine, major: &str, triplet: &str) -> Keep {
+    let major = major.to_string();
+    let triplet = triplet.to_string();
+    Box::new(move |path: &Path| {
+        let s = path.to_string_lossy();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if s.ends_with(".a")
+            || s.contains("/man/")
+            || s.contains("/doc/")
+            || s.contains("/locale/")
+            || s.contains("/include/")
+            || s.contains("/bitcode/")
+            || name.starts_with("llvmjit")
+        {
+            return false;
+        }
+        let lib = format!("usr/lib/{triplet}/");
+        match engine {
+            Engine::Postgres => {
+                s.starts_with(&format!("usr/lib/postgresql/{major}/"))
+                    || s.starts_with(&format!("usr/share/postgresql/{major}/"))
+                    || (s.starts_with(&lib) && name.contains(".so"))
+            }
+            Engine::Sqlite => {
+                s == "usr/bin/sqlite3" || (s.starts_with(&lib) && name.contains(".so"))
+            }
+            _ => true,
+        }
+    })
+}
+
+/// Removes from an unpacked archive what a database does not run.
+fn prune(engine: Engine, tree: &Path) -> anyhow::Result<()> {
+    let keep: &[&str] = match engine {
+        Engine::Valkey => &["valkey-server", "valkey-cli", "valkey-check-rdb", "valkey-check-aof"],
+        _ => return Ok(()),
+    };
+    let bin = tree.join("bin");
+    for e in std::fs::read_dir(&bin)?.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !keep.contains(&name.as_str()) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    // valkey-check-rdb and -aof are valkey-server under another name.
+    #[cfg(unix)]
+    if engine == Engine::Valkey && bin.join("valkey-server").is_file() {
+        for name in ["valkey-check-rdb", "valkey-check-aof"] {
+            let _ = std::fs::remove_file(bin.join(name));
+            std::os::unix::fs::symlink("valkey-server", bin.join(name))?;
+        }
+    }
+    Ok(())
+}
+
+fn library_keeper(triplet: &str) -> Keep {
+    let a = format!("usr/lib/{triplet}/");
+    let b = format!("lib/{triplet}/");
+    Box::new(move |path: &Path| {
+        let s = path.to_string_lossy();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        (s.starts_with(&a) || s.starts_with(&b)) && name.contains(".so") && !s.contains("/gconv/")
+    })
+}
+
+/// Sonames the dynamic linker does not find for the programs in `bin`.
+pub fn missing_libraries(bin: &Path, lib_path: &[PathBuf]) -> Vec<String> {
+    let ld = lib_path
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(":");
+    let mut missing: Vec<String> = Vec::new();
+    let Ok(entries) = std::fs::read_dir(bin) else {
+        return missing;
+    };
+    for e in entries.flatten() {
+        let path = e.path();
+        if !is_elf(&path) {
+            continue;
+        }
+        let Ok(out) = std::process::Command::new("ldd")
+            .arg(&path)
+            .env("LD_LIBRARY_PATH", &ld)
+            .output()
+        else {
+            continue;
+        };
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some((so, rest)) = line.trim().split_once(" => ")
+                && rest.trim() == "not found"
+                && !missing.iter().any(|m| m == so)
+            {
+                missing.push(so.to_string());
+            }
+        }
+    }
+    missing.sort();
+    missing
+}
+
+fn is_elf(path: &Path) -> bool {
+    use std::io::Read;
+    let mut magic = [0u8; 4];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .is_ok()
+        && magic == *b"\x7fELF"
+}
+
+/// Directories 0755 and files readable by all: databases run as their own
+/// users and read the build, never write it.
+fn open_up(dir: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for e in std::fs::read_dir(dir)? {
+            let e = e?;
+            let path = e.path();
+            let meta = std::fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let mode = meta.permissions().mode();
+            if meta.is_dir() {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+                open_up(&path)?;
+            } else {
+                let exec = mode & 0o111 != 0;
+                let m = if exec { 0o755 } else { 0o644 };
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(m))?;
+            }
+        }
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Downloads real builds: `cargo test -p pm3-daemon -- --ignored engines_install`.
+    #[tokio::test]
+    #[ignore]
+    async fn engines_install_from_vendors() {
+        let home = std::env::temp_dir().join("pm3-engines-test");
+        let store = Store {
+            shared: home.join("none"),
+            own: home.join("engines"),
+            root: false,
+            cache: home.join("engines/index-cache"),
+            lock: Lock::new(&home),
+        };
+        let p = Platform::detect();
+        for (engine, req) in [
+            (Engine::Postgres, VersionReq::Default),
+            (Engine::Valkey, VersionReq::Major("9".into())),
+            (Engine::Sqlite, VersionReq::Default),
+        ] {
+            let b = store.ensure(engine, &req, None, &p).await.unwrap();
+            println!("{} {} in {} ({})", b.engine, b.version, b.dir.display(), b.source);
+            store.verify(&b).unwrap();
+            let tool = match engine {
+                Engine::Postgres => "postgres",
+                Engine::Valkey => "valkey-server",
+                _ => "sqlite3",
+            };
+            let out = std::process::Command::new(b.tool(tool))
+                .arg("--version")
+                .env("LD_LIBRARY_PATH", b.ld_path())
+                .output()
+                .unwrap();
+            println!("{}", String::from_utf8_lossy(&out.stdout));
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            // Found again without the network.
+            assert_eq!(store.find(engine, &req, Some(&b.version), &p), Some(b));
+        }
+    }
+}

@@ -89,6 +89,10 @@ struct Action {
     /// The jobs among its `depends-on`: each runs once, and must succeed,
     /// before it starts.
     jobs_first: Vec<Arc<PmProcess>>,
+    /// A job with `on "up"`: it runs once what it waits for is ready.
+    run_up: bool,
+    /// Nothing of it changed (only `run_up` brought it here).
+    unchanged: bool,
 }
 
 fn setting_changes(current: &PmProcessConfig, wanted: &PmProcessConfig) -> Vec<SettingChange> {
@@ -151,10 +155,14 @@ fn check(req: &ApplyRequest) -> Result<(), ErrorReport> {
             report = report.detail(&cfg.proc_name, "is defined twice");
         }
     }
-    let deps: HashMap<&str, &[String]> = req
+    let all_deps: Vec<(String, Vec<String>)> = req
         .processes
         .iter()
-        .map(|c| (c.proc_name.as_str(), c.depends_on.as_slice()))
+        .map(|c| (c.proc_name.clone(), c.dependencies()))
+        .collect();
+    let deps: HashMap<&str, &[String]> = all_deps
+        .iter()
+        .map(|(n, d)| (n.as_str(), d.as_slice()))
         .collect();
     if let Some(cycle) = pm3_common::infra::find_cycle(&deps) {
         report = report.detail("depends-on", format!("a cycle: {}", cycle.join(" -> ")));
@@ -235,6 +243,7 @@ async fn act(
             "deleted".to_string()
         }
         Step::Replace(_) => format!("now a {}", a.kind),
+        Step::Record if a.unchanged => String::new(),
         Step::Record => "updated; not restarted".to_string(),
     };
     if !matches!(a.step, Step::Stop(_) | Step::Remove) && active && a.kind != Kind::Job {
@@ -332,6 +341,7 @@ async fn carry_out(
             job_runs.insert(name, r);
         }
         let mut set = tokio::task::JoinSet::new();
+        let mut up_jobs: Vec<Arc<PmProcess>> = Vec::new();
         for name in layer {
             let Some(a) = by_name.remove(&name) else {
                 continue;
@@ -374,6 +384,11 @@ async fn carry_out(
                 results.insert(a.name.clone(), o);
                 continue;
             }
+            if a.run_up
+                && let Some(job) = a.kept.first().or(a.added.first())
+            {
+                up_jobs.push(Arc::clone(job));
+            }
             let subs = subs.clone();
             set.spawn(async move {
                 let started = Instant::now();
@@ -397,6 +412,36 @@ async fn carry_out(
                 failed.insert(name.clone());
             }
             results.insert(name, o);
+        }
+        // Jobs with `on "up"`, now that what they wait for is ready.
+        for job in up_jobs {
+            let name = job.proc_name.to_string();
+            if failed.contains(&name) || job_runs.contains_key(&name) {
+                continue;
+            }
+            let started = Instant::now();
+            let r = job.run_for_dependents().await.map_err(|e| format!("{e:#}"));
+            if let Some(o) = results.get_mut(&name) {
+                o.ms += started.elapsed().as_millis() as u64;
+                let note = match &r {
+                    Ok(n) => format!("ran (on up): {n}"),
+                    Err(e) => {
+                        o.error = Some(
+                            ErrorReport::new(format!("job {name} failed: {e}")).hint(format!(
+                                "see the run: pm3 logs {name} --run last --nostream"
+                            )),
+                        );
+                        failed.insert(name.clone());
+                        String::new()
+                    }
+                };
+                match &mut o.note {
+                    Some(n) if !n.is_empty() && !note.is_empty() => n.push_str(&format!("; {note}")),
+                    _ if !note.is_empty() => o.note = Some(note),
+                    _ => {}
+                }
+            }
+            job_runs.insert(name, r);
         }
     }
     let mut out: Vec<TargetOutcome> = order
@@ -596,7 +641,7 @@ impl ProcessRunner {
         // 3. The process list; the applications follow in the background.
         let awaited: HashSet<String> = wanted
             .iter()
-            .flat_map(|w| w.config.depends_on.iter().cloned())
+            .flat_map(|w| w.config.dependencies())
             .collect();
         let mut actions = Vec::new();
         for w in wanted {
@@ -639,16 +684,21 @@ impl ProcessRunner {
                 }
                 self.processes.push(Arc::clone(p));
             }
+            // A job with `on "up"` runs at every up, changed or not.
+            let run_up = w.config.kind == Kind::Job
+                && w.config.active
+                && w.config.job.as_ref().is_some_and(|j| j.on_up);
+            let unchanged = w.step.is_none() && added.is_empty() && removed.is_empty();
             let step = match w.step {
                 Some(step) => step,
-                None if added.is_empty() && removed.is_empty() => continue,
+                None if unchanged && !run_up => continue,
                 None => Step::Record,
             };
             actions.push(Action {
                 name: w.config.proc_name.clone(),
                 id,
                 kind: w.config.kind,
-                depends_on: w.config.depends_on.clone(),
+                depends_on: w.config.dependencies(),
                 step,
                 kept,
                 added,
@@ -656,6 +706,8 @@ impl ProcessRunner {
                 awaited: awaited.contains(&w.config.proc_name),
                 starts: false,
                 jobs_first: Vec::new(),
+                run_up,
+                unchanged,
             });
         }
         for copies in gone {
@@ -676,6 +728,8 @@ impl ProcessRunner {
                 awaited: false,
                 starts: false,
                 jobs_first: Vec::new(),
+                run_up: false,
+                unchanged: false,
             });
         }
         // What starts, and the jobs it waits for, from the list as it is now.
@@ -718,7 +772,11 @@ impl ProcessRunner {
             env: EnvChange::default(),
             env_file: config.env_file.clone(),
             env_keys: from_file.keys().cloned().collect(),
-            note: None,
+            note: config
+                .job
+                .as_ref()
+                .filter(|j| j.on_up && config.active)
+                .map(|_| "runs on up".to_string()),
         };
         let env = env_file::with_base(from_file);
         let Some(p) = existing.first().cloned() else {

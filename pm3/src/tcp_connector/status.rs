@@ -121,6 +121,7 @@ pub(crate) fn parse_process(line: &[u8]) -> Option<PmProcessStatusInfo> {
                 kind = match value {
                     b"job" => Kind::Job,
                     b"cluster" => Kind::Cluster,
+                    b"database" => Kind::Database,
                     _ => Kind::Process,
                 }
             }
@@ -142,6 +143,7 @@ pub(crate) fn parse_process(line: &[u8]) -> Option<PmProcessStatusInfo> {
                     b"exited" => ProcessStatus::Exited,
                     b"restarting" => ProcessStatus::Restarting,
                     b"errored" => ProcessStatus::Errored,
+                    b"ready" => ProcessStatus::Ready,
                     _ => ProcessStatus::Stopped,
                 };
             }

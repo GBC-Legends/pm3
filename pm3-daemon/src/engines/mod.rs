@@ -4,4 +4,7 @@
 #![allow(dead_code)]
 
 pub mod debian;
+pub mod lock;
 pub mod platform;
+pub mod sources;
+pub mod store;

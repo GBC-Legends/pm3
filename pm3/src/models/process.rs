@@ -48,6 +48,7 @@ pub enum Kind {
     Process,
     Job,
     Cluster,
+    Database,
 }
 
 impl Kind {
@@ -56,6 +57,7 @@ impl Kind {
             Kind::Process => "process",
             Kind::Job => "job",
             Kind::Cluster => "cluster",
+            Kind::Database => "database",
         }
     }
 }
@@ -87,4 +89,6 @@ pub enum ProcessStatus {
     Restarting,
     /// Kept crashing; the daemon gave up restarting it.
     Errored,
+    /// A database without a process (sqlite): its file is there.
+    Ready,
 }

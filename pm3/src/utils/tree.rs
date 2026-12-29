@@ -424,7 +424,7 @@ fn entity_lines(e: &Entity, branch: &str, indent: &str, compact: bool) -> Vec<Li
     let head = e.head();
     match head.kind {
         Kind::Job => vec![job_line(head, branch.into())],
-        Kind::Process => vec![copy_line(head, branch.into(), false)],
+        Kind::Process | Kind::Database => vec![copy_line(head, branch.into(), false)],
         Kind::Cluster => {
             let mut out = vec![cluster_line(e, branch.into())];
             let shown: Vec<&&Info> = e

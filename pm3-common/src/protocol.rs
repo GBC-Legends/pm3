@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const PROTOCOL_VERSION: u8 = 4;
+pub const PROTOCOL_VERSION: u8 = 5;
 pub const AAD_REQUEST: &[u8] = b"pm3:v4:c2s";
 pub const AAD_REPLY: &[u8] = b"pm3:v4:s2c";
 /// Requests of older CLIs (0.4-0.6, 0.2/0.3 and 0.1), recognised only to tell them to update.
