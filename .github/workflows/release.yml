@@ -1,9 +1,22 @@
 name: Release
 
+# The Rust cache lives on master. GitHub lets a run read only the caches of
+# its own ref and of the default branch, so a cache saved by a tag run is
+# never seen by the next tag. Tag runs only read it; master saves it when the
+# dependencies change, and twice a week so it is not evicted (7 days unused).
 on:
   push:
     tags:
       - "v*"
+    branches:
+      - master
+    paths:
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - "*/Cargo.toml"
+      - ".github/workflows/release.yml"
+  schedule:
+    - cron: "17 3 * * 1,4"
   # Manual runs build and package without publishing a release.
   workflow_dispatch:
 
@@ -53,6 +66,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Build pm3 and pm3-daemon
         env:
@@ -76,6 +90,8 @@ jobs:
 
   package:
     needs: [build_binaries]
+    # A master run only keeps the cache warm.
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
