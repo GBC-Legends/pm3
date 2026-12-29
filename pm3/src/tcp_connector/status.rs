@@ -164,6 +164,7 @@ pub(crate) fn parse_process(line: &[u8]) -> Option<PmProcessStatusInfo> {
     let mut job_last = None;
     let mut job_at = None;
     let mut job_next = None;
+    let mut backups = Vec::new();
     let text = |v: &[u8]| Some(String::from_utf8_lossy(&percent_decode(v)).into_owned());
 
     for field in line.split(|b| *b == b'&') {
@@ -201,6 +202,11 @@ pub(crate) fn parse_process(line: &[u8]) -> Option<PmProcessStatusInfo> {
             b"job_last" => job_last = text(value),
             b"job_at" => job_at = Some(atoi(value)),
             b"job_next" => job_next = Some(atoi(value) as i64),
+            b"bk" => {
+                if let Some(v) = text(value) {
+                    backups.push(crate::models::process::BackupRow::parse(&v));
+                }
+            }
             b"status" => {
                 status = match value {
                     b"running" => ProcessStatus::Running,
@@ -268,6 +274,7 @@ pub(crate) fn parse_process(line: &[u8]) -> Option<PmProcessStatusInfo> {
         job_last,
         job_at,
         job_next,
+        backups,
     })
 }
 

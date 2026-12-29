@@ -1192,6 +1192,12 @@ impl PmProcess {
         {
             extra.push(("engine", format!("{} {}", b.engine, b.version)));
         }
+        #[cfg(feature = "backups")]
+        if let Some(db) = &guard.db {
+            for bk in crate::databases::backup::summary(db) {
+                extra.push(("bk", bk));
+            }
+        }
         if !cfg.active {
             extra.push(("active", "0".into()));
         }

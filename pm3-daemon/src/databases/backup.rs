@@ -203,6 +203,44 @@ pub fn schedule(rt: Arc<Runtime>) {
     }
 }
 
+/// One `bk=` value per block for `pm3 ls`:
+/// `label,result,last_at,next_at,sent_ok/sent_total` (empty when unknown).
+pub fn summary(rt: &Runtime) -> Vec<String> {
+    let all = records(&rt.state);
+    let now = pm3_common::time::now_unix_ms() / 1000;
+    rt.settings
+        .backups
+        .iter()
+        .map(|b| {
+            let label = b.label();
+            let last = all.iter().rev().find(|r| r.block == label);
+            let next = pm3_common::cron::Cron::parse(&b.schedule)
+                .ok()
+                .and_then(|c| {
+                    let zone = match &b.timezone {
+                        Some(z) => pm3_common::tz::Zone::named(z)
+                            .unwrap_or_else(|_| pm3_common::tz::Zone::utc()),
+                        None => pm3_common::time::local_zone().clone(),
+                    };
+                    c.next_in(now, &zone, None)
+                });
+            let (result, at, sent) = match last {
+                Some(r) => (
+                    if r.ok { "ok" } else { "failed" },
+                    r.at.to_string(),
+                    format!("{}/{}", r.sent.iter().filter(|s| s.ok).count(), b.to.len()),
+                ),
+                None => ("", String::new(), format!("0/{}", b.to.len())),
+            };
+            format!(
+                "{},{result},{at},{},{sent}",
+                b.name.as_deref().unwrap_or(""),
+                next.map(|n| n.to_string()).unwrap_or_default()
+            )
+        })
+        .collect()
+}
+
 /// One at a time per database.
 static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
