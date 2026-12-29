@@ -9,7 +9,6 @@ PM3 is a process manager consisting of a command-line interface (CLI), a daemon 
 - `pm3-common/` - Shared Rust crate: wire encryption and PM3 state paths used by the CLI and daemon.
 - `pm3/` - Main CLI application built with Rust. Provides a terminal user interface for managing processes.
 - `pm3-daemon/` - Background daemon service built with Rust. Runs as a server to monitor and control processes, keeping 24h of per-second metrics in a fixed-size columnar file per process. An optional loopback HTTP API is compiled out by default (`--features http-api`).
-- `.github/workflows/` - CI/CD pipelines for building and releasing the project.
 - `install.sh` - Installation script for deploying PM3 on Linux systems.
 
 ## Requirements
