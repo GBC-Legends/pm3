@@ -595,7 +595,11 @@ fn cross_checks(ctx: &Ctx, blocks: &[Read]) -> Vec<Problem> {
         .iter()
         .filter_map(|b| {
             let p = u32::from(b.cfg.listen_port()?);
-            let n = if b.cfg.kind == Kind::Database { 1 } else { b.cfg.instances.max(1) };
+            let n = if b.cfg.kind == Kind::Database {
+                1
+            } else {
+                b.cfg.instances.max(1)
+            };
             Some((b, p, p + n - 1))
         })
         .collect();
@@ -781,7 +785,10 @@ fn resolve(ctx: &Ctx, b: &mut Read, source: &Source, dir: &Path, problems: &mut 
         {
             let p = normalize(&dir.join(&image.source));
             if !p.is_dir() {
-                wrong.push(("image", format!("'image' is not a directory: {}", p.display())));
+                wrong.push((
+                    "image",
+                    format!("'image' is not a directory: {}", p.display()),
+                ));
             }
             image.source = p.to_string_lossy().into_owned();
         }

@@ -101,17 +101,13 @@ impl Runtime {
 static RUNTIMES: Mutex<Option<HashMap<String, Arc<Runtime>>>> = Mutex::new(None);
 
 pub fn runtime(name: &str) -> Option<Arc<Runtime>> {
-    RUNTIMES
-        .lock()
-        .ok()?
-        .as_ref()?
-        .get(name)
-        .cloned()
+    RUNTIMES.lock().ok()?.as_ref()?.get(name).cloned()
 }
 
 fn keep_runtime(rt: Arc<Runtime>) {
     if let Ok(mut g) = RUNTIMES.lock() {
-        g.get_or_insert_with(HashMap::new).insert(rt.name.clone(), rt);
+        g.get_or_insert_with(HashMap::new)
+            .insert(rt.name.clone(), rt);
     }
 }
 
@@ -151,9 +147,12 @@ pub fn state_dir(project: &str, name: &str) -> PathBuf {
 }
 
 fn data_dir(cfg: &ProcessConfig, db: &DbSettings) -> PathBuf {
-    db.data
-        .clone()
-        .unwrap_or_else(|| base_dir().join("data").join(project_of(cfg)).join(&cfg.proc_name))
+    db.data.clone().unwrap_or_else(|| {
+        base_dir()
+            .join("data")
+            .join(project_of(cfg))
+            .join(&cfg.proc_name)
+    })
 }
 
 /// What pm3 remembers of a database between starts.
@@ -174,7 +173,10 @@ impl State {
     }
 
     pub fn write(&self, dir: &Path) -> anyhow::Result<()> {
-        crate::engines::lock::write_private(&dir.join("state.json"), &serde_json::to_vec_pretty(self)?)
+        crate::engines::lock::write_private(
+            &dir.join("state.json"),
+            &serde_json::to_vec_pretty(self)?,
+        )
     }
 }
 
@@ -223,7 +225,8 @@ impl Secrets {
     }
 
     fn write(&self, dir: &Path) -> anyhow::Result<()> {
-        let mut text = String::from("// Passwords of this database. Written by pm3; never shown.\n");
+        let mut text =
+            String::from("// Passwords of this database. Written by pm3; never shown.\n");
         for (k, v) in &self.0 {
             text.push_str(&format!(
                 "{k} \"{}\"\n",
@@ -249,7 +252,11 @@ pub fn os_user_name(project: &str, name: &str) -> String {
         s.chars()
             .map(|c| {
                 let c = c.to_ascii_lowercase();
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
             })
             .collect()
     };
@@ -267,7 +274,10 @@ fn lookup_user(name: &str) -> Option<(u32, u32)> {
         .args(["passwd", name])
         .output()
         .ok()?;
-    let line = String::from_utf8_lossy(&out.stdout).lines().next()?.to_string();
+    let line = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()?
+        .to_string();
     let f: Vec<&str> = line.split(':').collect();
     Some((f.get(2)?.parse().ok()?, f.get(3)?.parse().ok()?))
 }
@@ -452,10 +462,16 @@ pub async fn prepare(cfg: &ProcessConfig) -> anyhow::Result<Arc<Runtime>> {
     let platform = Platform::detect();
     let store = Store::new(&pm3_common::paths::pm3_home_dir());
     let build = match db.engine {
-        Engine::Sqlite => match store.ensure(db.engine, &req, state.version.as_deref(), &platform).await {
+        Engine::Sqlite => match store
+            .ensure(db.engine, &req, state.version.as_deref(), &platform)
+            .await
+        {
             Ok(b) => Some(b),
             Err(e) => {
-                eprintln!("[pm3] {}: no sqlite3 tool ({e:#}); backups need it", cfg.proc_name);
+                eprintln!(
+                    "[pm3] {}: no sqlite3 tool ({e:#}); backups need it",
+                    cfg.proc_name
+                );
                 None
             }
         },
@@ -669,7 +685,10 @@ mod tests {
     fn names_and_values() {
         assert_eq!(os_user_name("shop", "db"), "pm3-shop-db");
         let long = os_user_name("a-very-long-project-name", "and-a-long-database");
-        assert!(long.len() <= 32 && long.starts_with("pm3-a-very-long"), "{long}");
+        assert!(
+            long.len() <= 32 && long.starts_with("pm3-a-very-long"),
+            "{long}"
+        );
         assert_eq!(unquote("\"16MB\""), ("16MB".into(), true));
         assert_eq!(unquote("200"), ("200".into(), false));
         assert_eq!(unquote("#true"), ("on".into(), false));

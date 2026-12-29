@@ -104,7 +104,8 @@ pub fn parse_release(json: &str) -> std::result::Result<Release, String> {
                 .filter_map(|a| {
                     let name = a["name"].as_str()?;
                     let url = a["browser_download_url"].as_str()?;
-                    url.starts_with("https://").then(|| (name.to_string(), url.to_string()))
+                    url.starts_with("https://")
+                        .then(|| (name.to_string(), url.to_string()))
                 })
                 .collect()
         })
@@ -267,13 +268,31 @@ pub fn installer_command(
     if version >= Version(0, 8, 0) {
         argv.push(bundle.join("pm3").to_string_lossy().into_owned());
         argv.extend(
-            ["self-install", "--from-dir", &dir, "--tag", tag, "--user", user].map(String::from),
+            [
+                "self-install",
+                "--from-dir",
+                &dir,
+                "--tag",
+                tag,
+                "--user",
+                user,
+            ]
+            .map(String::from),
         );
     } else {
         argv.push("sh".into());
         argv.push(bundle.join("install.sh").to_string_lossy().into_owned());
         argv.extend(
-            ["--yes", "--from-dir", &dir, "--version", tag, "--user", user].map(String::from),
+            [
+                "--yes",
+                "--from-dir",
+                &dir,
+                "--version",
+                tag,
+                "--user",
+                user,
+            ]
+            .map(String::from),
         );
     }
     argv
@@ -309,18 +328,18 @@ fn download_bundle(
         .map_err(|e| net_error("cannot download SHA256SUMS", sums_url, e))?;
     let sums = std::fs::read_to_string(&sums_file).unwrap_or_default();
     let sum = pm3_common::net::sum_for(&sums, archive).ok_or_else(|| {
-        ErrorReport::new(format!("SHA256SUMS has no sum for {archive}"))
-            .detail("url", sums_url)
+        ErrorReport::new(format!("SHA256SUMS has no sum for {archive}")).detail("url", sums_url)
     })?;
     let file = pm3_common::net::download(archive_url, dir, Some(sum))
         .map_err(|e| net_error(&format!("cannot download {archive}"), archive_url, e))?;
     eprintln!("{}", ui::dim(format!("verified {archive} (SHA-256 {sum})")));
     std::fs::create_dir_all(bundle).map_err(|e| ErrorReport::new(e.to_string()))?;
-    pm3_common::archive::unpack_tar_gz(&file, bundle).map_err(|e| {
-        ErrorReport::new(format!("cannot unpack {archive}")).detail("cause", e)
-    })?;
+    pm3_common::archive::unpack_tar_gz(&file, bundle)
+        .map_err(|e| ErrorReport::new(format!("cannot unpack {archive}")).detail("cause", e))?;
     if !bundle.join("pm3").is_file() || !bundle.join("pm3-daemon").is_file() {
-        return Err(ErrorReport::new(format!("{archive} is not a pm3 release bundle")));
+        return Err(ErrorReport::new(format!(
+            "{archive} is not a pm3 release bundle"
+        )));
     }
     Ok(())
 }
@@ -357,15 +376,16 @@ pub fn run(opts: UpdateOptions) -> Result<()> {
         Some(tag) => format!("https://api.github.com/repos/{REPO}/releases/tags/{tag}"),
         None => format!("https://api.github.com/repos/{REPO}/releases/latest"),
     };
-    let answer = pm3_common::net::fetch_text(&api, &std::env::temp_dir()).map_err(|e| {
-        match &opts.version {
-            Some(tag) if e.message.contains("404") => {
-                ErrorReport::new(format!("there is no release {tag}"))
-                    .hint(format!("the releases: https://github.com/{REPO}/releases"))
+    let answer =
+        pm3_common::net::fetch_text(&api, &std::env::temp_dir()).map_err(|e| {
+            match &opts.version {
+                Some(tag) if e.message.contains("404") => {
+                    ErrorReport::new(format!("there is no release {tag}"))
+                        .hint(format!("the releases: https://github.com/{REPO}/releases"))
+                }
+                _ => net_error("cannot reach GitHub", &api, e),
             }
-            _ => net_error("cannot reach GitHub", &api, e),
-        }
-    })?;
+        })?;
     let release = parse_release(&answer).map_err(|e| {
         ErrorReport::new("unexpected answer from GitHub")
             .detail("url", &api)
@@ -433,8 +453,10 @@ pub fn run(opts: UpdateOptions) -> Result<()> {
         ErrorReport::new(e).hint("install pm3 with: curl -fsSL https://pm3.stegailo.com/install.sh | sudo sh -s -- --yes")
     })?;
     let archive = asset_name().ok_or_else(|| {
-        ErrorReport::new("there is no pm3 release for this platform")
-            .detail("platform", format!("{} {}", std::env::consts::OS, std::env::consts::ARCH))
+        ErrorReport::new("there is no pm3 release for this platform").detail(
+            "platform",
+            format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
+        )
     })?;
     let archive_url = release.asset(archive).ok_or_else(|| {
         ErrorReport::new(format!("release {} has no {archive}", release.tag))
@@ -607,7 +629,10 @@ mod tests {
             r#"{"tag_name":"v0.8.0","assets":[{"name":"SHA256SUMS","browser_download_url":"https://github.com/x/SHA256SUMS"},{"name":"evil","browser_download_url":"http://x/evil"}]}"#,
         )
         .unwrap();
-        assert_eq!(r.asset("SHA256SUMS"), Some("https://github.com/x/SHA256SUMS"));
+        assert_eq!(
+            r.asset("SHA256SUMS"),
+            Some("https://github.com/x/SHA256SUMS")
+        );
         assert_eq!(r.asset("evil"), None);
         let bundle = Path::new("/tmp/pm3-update-1/bundle");
         assert_eq!(
@@ -615,7 +640,15 @@ mod tests {
             "sudo sh /tmp/pm3-update-1/bundle/install.sh --yes --from-dir /tmp/pm3-update-1/bundle --version v0.7.1 --user deploy"
         );
         assert_eq!(
-            installer_command(bundle, Version(0, 8, 0), "v0.8.0", "root", true, Some("pm3-update-1")).join(" "),
+            installer_command(
+                bundle,
+                Version(0, 8, 0),
+                "v0.8.0",
+                "root",
+                true,
+                Some("pm3-update-1")
+            )
+            .join(" "),
             "systemd-run --quiet --wait --collect --unit=pm3-update-1 \
              /tmp/pm3-update-1/bundle/pm3 self-install --from-dir /tmp/pm3-update-1/bundle --tag v0.8.0 --user root"
         );

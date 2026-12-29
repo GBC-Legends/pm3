@@ -557,10 +557,9 @@ impl Ctx<'_> {
         let word = node.name().value();
         let Some(kind) = Kind::from_name(word) else {
             let mut msg = format!("unknown block '{word}'");
-            if let Some(near) = crate::suggest::closest(
-                word,
-                ["process", "job", "cluster", "database", "project"],
-            ) {
+            if let Some(near) =
+                crate::suggest::closest(word, ["process", "job", "cluster", "database", "project"])
+            {
                 msg.push_str(&format!(" (did you mean '{near}'?)"));
             }
             msg.push_str(
@@ -827,9 +826,10 @@ impl Ctx<'_> {
     fn prop_string(&self, node: &KdlNode, key: &str) -> Res<Option<String>> {
         match Ctx::property(node, key) {
             None => Ok(None),
-            Some(v) => v.as_string().map(|s| Some(s.to_string())).ok_or_else(|| {
-                self.err(node, format!("{key}= must be a string"))
-            }),
+            Some(v) => v
+                .as_string()
+                .map(|s| Some(s.to_string()))
+                .ok_or_else(|| self.err(node, format!("{key}= must be a string"))),
         }
     }
 
@@ -878,7 +878,10 @@ impl Ctx<'_> {
                 let name = words.next().unwrap_or_default();
                 let version = words.next();
                 if words.next().is_some() {
-                    return Err(self.err(child, "engine is a name and a version: engine \"postgres 18\""));
+                    return Err(self.err(
+                        child,
+                        "engine is a name and a version: engine \"postgres 18\"",
+                    ));
                 }
                 let engine = Engine::parse(name).ok_or_else(|| {
                     let mut msg = format!("unknown engine '{name}'");
@@ -913,7 +916,11 @@ impl Ctx<'_> {
                 };
             }
             "build" => {
-                if self.entries(child, &[])?.first().is_some_and(|v| v.is_null()) {
+                if self
+                    .entries(child, &[])?
+                    .first()
+                    .is_some_and(|v| v.is_null())
+                {
                     db.build = None;
                     return Ok(());
                 }
@@ -921,7 +928,14 @@ impl Ctx<'_> {
                 let mut source = false;
                 for n in self.sub_block(
                     child,
-                    &["source", "patch", "configure", "cmake-options", "env", "jobs"],
+                    &[
+                        "source",
+                        "patch",
+                        "configure",
+                        "cmake-options",
+                        "env",
+                        "jobs",
+                    ],
                     &["patch", "env"],
                     "build",
                 )? {
@@ -932,7 +946,12 @@ impl Ctx<'_> {
                             b.source = v
                                 .first()
                                 .and_then(|v| v.as_string())
-                                .ok_or_else(|| self.err(n, "source is a URL: source \"https://…\" sha256=\"…\""))?
+                                .ok_or_else(|| {
+                                    self.err(
+                                        n,
+                                        "source is a URL: source \"https://…\" sha256=\"…\"",
+                                    )
+                                })?
                                 .to_string();
                             b.sha256 = self.prop_string(n, "sha256")?;
                             b.git_ref = self.prop_string(n, "ref")?;
@@ -943,14 +962,22 @@ impl Ctx<'_> {
                         "cmake-options" => b.cmake_options = self.strings(n)?,
                         "env" => match self.strings(n)?.as_slice() {
                             [k, v] => b.env.push((k.clone(), v.clone())),
-                            _ => return Err(self.err(n, "env takes a name and a value: env \"CFLAGS\" \"-O2\"")),
+                            _ => {
+                                return Err(self.err(
+                                    n,
+                                    "env takes a name and a value: env \"CFLAGS\" \"-O2\"",
+                                ));
+                            }
                         },
                         "jobs" => b.jobs = Some(self.number(n, self.one(n)?, "jobs")?),
                         _ => {}
                     }
                 }
                 if !source {
-                    return Err(self.err(child, "build needs a source: source \"https://…\" sha256=\"…\""));
+                    return Err(self.err(
+                        child,
+                        "build needs a source: source \"https://…\" sha256=\"…\"",
+                    ));
                 }
                 db.build = Some(b);
             }
@@ -967,7 +994,12 @@ impl Ctx<'_> {
                     [v] => v.as_string().map(str::to_string),
                     _ => None,
                 }
-                .ok_or_else(|| self.err(child, "extension takes a name: extension \"my_ext\" from=\"…\" sha256=\"…\""))?;
+                .ok_or_else(|| {
+                    self.err(
+                        child,
+                        "extension takes a name: extension \"my_ext\" from=\"…\" sha256=\"…\"",
+                    )
+                })?;
                 let x = CustomExtension {
                     name,
                     from: self.prop_string(child, "from")?,
@@ -984,12 +1016,13 @@ impl Ctx<'_> {
                 db.custom_extensions.push(x);
             }
             "port" => {
-                db.port = match null_or(self.one(child)?) {
-                    None => None,
-                    Some(v) => Some(self.number::<u16>(child, v, "port").map_err(|_| {
-                        self.err(child, "port must be a number from 1 to 65535")
-                    })?),
-                };
+                db.port =
+                    match null_or(self.one(child)?) {
+                        None => None,
+                        Some(v) => Some(self.number::<u16>(child, v, "port").map_err(|_| {
+                            self.err(child, "port must be a number from 1 to 65535")
+                        })?),
+                    };
                 if db.port == Some(0) {
                     return Err(self.err(child, "port must be a number from 1 to 65535"));
                 }
@@ -998,7 +1031,9 @@ impl Ctx<'_> {
                 db.memory = match null_or(self.one(child)?) {
                     None => None,
                     Some(v) => Some(match v.as_string() {
-                        Some(t) => parse_size(t).map_err(|e| self.err(child, format!("memory: {e}")))?,
+                        Some(t) => {
+                            parse_size(t).map_err(|e| self.err(child, format!("memory: {e}")))?
+                        }
                         None => return Err(self.err(child, "memory is a size like \"512M\"")),
                     }),
                 };
@@ -1036,7 +1071,11 @@ impl Ctx<'_> {
                         }
                         match (cert, key) {
                             (Some(cert), Some(key)) => Some(Tls::Files { cert, key }),
-                            _ => return Err(self.err(child, "tls { cert \"…\"; key \"…\" } needs both")),
+                            _ => {
+                                return Err(
+                                    self.err(child, "tls { cert \"…\"; key \"…\" } needs both")
+                                );
+                            }
                         }
                     }
                     _ => {
@@ -1048,7 +1087,11 @@ impl Ctx<'_> {
                 };
             }
             "settings" => {
-                if self.entries(child, &[])?.first().is_some_and(|v| v.is_null()) {
+                if self
+                    .entries(child, &[])?
+                    .first()
+                    .is_some_and(|v| v.is_null())
+                {
                     db.settings.clear();
                     return Ok(());
                 }
@@ -1072,13 +1115,17 @@ impl Ctx<'_> {
                         db.update.schedule = v.as_string().unwrap_or_default().to_string();
                     }
                     ([], Some(_)) => {
-                        for n in self.sub_block(child, &["schedule", "mode", "backup"], &[], "update")? {
+                        for n in
+                            self.sub_block(child, &["schedule", "mode", "backup"], &[], "update")?
+                        {
                             match n.name().value() {
                                 "schedule" => db.update.schedule = self.string(n)?,
                                 "mode" => {
-                                    db.update.mode = Some(UpdateMode::parse(&self.string(n)?).ok_or_else(
-                                        || self.err(n, "mode is \"auto\", \"notify\" or \"off\""),
-                                    )?)
+                                    db.update.mode = Some(
+                                        UpdateMode::parse(&self.string(n)?).ok_or_else(|| {
+                                            self.err(n, "mode is \"auto\", \"notify\" or \"off\"")
+                                        })?,
+                                    )
                                 }
                                 _ => db.update.backup = self.boolean(n, self.one(n)?, "backup")?,
                             }
@@ -1114,7 +1161,12 @@ impl Ctx<'_> {
                     .ok_or_else(|| self.err(node, "backup takes a schedule or a name"))?
                     .to_string(),
             ),
-            _ => return Err(self.err(node, "backup takes one value: a schedule, or a name before { … }")),
+            _ => {
+                return Err(self.err(
+                    node,
+                    "backup takes one value: a schedule, or a name before { … }",
+                ));
+            }
         };
         let Some(_) = node.children() else {
             return match head {
@@ -1128,8 +1180,21 @@ impl Ctx<'_> {
         for n in self.sub_block(
             node,
             &[
-                "schedule", "timezone", "format", "compress", "keep", "keep-local", "to",
-                "encrypt-env", "verify", "run", "restore", "before", "after", "timeout", "jobs",
+                "schedule",
+                "timezone",
+                "format",
+                "compress",
+                "keep",
+                "keep-local",
+                "to",
+                "encrypt-env",
+                "verify",
+                "run",
+                "restore",
+                "before",
+                "after",
+                "timeout",
+                "jobs",
             ],
             &["to"],
             "backup",
@@ -1142,9 +1207,8 @@ impl Ctx<'_> {
                 "timezone" => b.timezone = Some(self.string(n)?),
                 "format" => b.format = Some(self.string(n)?),
                 "compress" => {
-                    b.compress = Some(
-                        Compress::parse(&self.string(n)?).map_err(|e| self.err(n, e))?,
-                    )
+                    b.compress =
+                        Some(Compress::parse(&self.string(n)?).map_err(|e| self.err(n, e))?)
                 }
                 "keep" => {
                     b.keep = match (self.entries(n, &[])?.as_slice(), n.children()) {
@@ -1153,7 +1217,9 @@ impl Ctx<'_> {
                         },
                         ([], Some(_)) => {
                             let (mut d, mut w, mut m) = (0, 0, 0);
-                            for k in self.sub_block(n, &["daily", "weekly", "monthly"], &[], "keep")? {
+                            for k in
+                                self.sub_block(n, &["daily", "weekly", "monthly"], &[], "keep")?
+                            {
                                 let v: u32 = self.number(k, self.one(k)?, k.name().value())?;
                                 match k.name().value() {
                                     "daily" => d = v,
@@ -1167,7 +1233,10 @@ impl Ctx<'_> {
                                 monthly: m,
                             }
                         }
-                        _ => return Err(self.err(n, "keep is a number, or { daily 7; weekly 4; monthly 6 }")),
+                        _ => {
+                            return Err(self
+                                .err(n, "keep is a number, or { daily 7; weekly 4; monthly 6 }"));
+                        }
                     }
                 }
                 "keep-local" => b.keep_local = Some(self.number(n, self.one(n)?, "keep-local")?),
@@ -1177,14 +1246,20 @@ impl Ctx<'_> {
                         [v] => v.as_string().map(str::to_string),
                         _ => None,
                     }
-                    .ok_or_else(|| self.err(n, "to takes one address: to \"s3://bucket/prefix\""))?;
+                    .ok_or_else(|| {
+                        self.err(n, "to takes one address: to \"s3://bucket/prefix\"")
+                    })?;
                     let mut props = std::collections::BTreeMap::new();
                     for p in crate::database::TARGET_PROPS {
                         if let Some(v) = Ctx::property(n, p) {
                             let text = match (v.as_string(), v.as_integer()) {
                                 (Some(s), _) => s.to_string(),
                                 (None, Some(i)) => i.to_string(),
-                                _ => return Err(self.err(n, format!("{p}= must be a string or a number"))),
+                                _ => {
+                                    return Err(
+                                        self.err(n, format!("{p}= must be a string or a number"))
+                                    );
+                                }
                             };
                             props.insert(p.to_string(), text);
                         }
@@ -1203,7 +1278,10 @@ impl Ctx<'_> {
             }
         }
         if !schedule {
-            return Err(self.err(node, "the backup block needs a schedule: schedule \"0 3 * * *\""));
+            return Err(self.err(
+                node,
+                "the backup block needs a schedule: schedule \"0 3 * * *\"",
+            ));
         }
         Ok(b)
     }
@@ -1454,7 +1532,14 @@ fn lines_in(cfg: &ProcessConfig, full: bool) -> Vec<(&'static str, String)> {
             out.push(("concurrency", quote(job.concurrency.as_str())));
             out.push(("catch-up", bool_lit(job.catch_up)));
             out.push(("keep-runs", job.keep_runs.to_string()));
-            out.push(("on", if job.on_up { quote("up") } else { "#null".into() }));
+            out.push((
+                "on",
+                if job.on_up {
+                    quote("up")
+                } else {
+                    "#null".into()
+                },
+            ));
         }
     }
     if cfg.kind != Kind::Database {
@@ -1901,8 +1986,14 @@ mod tests {
         assert_eq!(back.database, saved.database, "{text}");
 
         let short = to_project_block(&cfg);
-        assert!(short.starts_with("database \"db\" {\n    engine \"postgres 18\"\n"), "{short}");
-        assert!(!short.contains("run ") && !short.contains("kill-timeout"), "{short}");
+        assert!(
+            short.starts_with("database \"db\" {\n    engine \"postgres 18\"\n"),
+            "{short}"
+        );
+        assert!(
+            !short.contains("run ") && !short.contains("kill-timeout"),
+            "{short}"
+        );
         assert_eq!(block(&short).unwrap().database, cfg.database, "{short}");
 
         let cache = block("database \"cache\" {\n    engine \"valkey\"\n}").unwrap();
@@ -1915,24 +2006,62 @@ mod tests {
         let err = |t: &str| block(t).unwrap_err().join("\n");
         for (text, want) in [
             ("database \"db\" {\n    port 5432\n}", "needs an engine"),
-            ("database \"db\" {\n    engine \"postgress 18\"\n}", "did you mean 'postgres'"),
+            (
+                "database \"db\" {\n    engine \"postgress 18\"\n}",
+                "did you mean 'postgres'",
+            ),
             ("database \"db\" {\n    engine \"mysql 8\"\n}", "8.0 or 8.4"),
-            ("database \"db\" {\n    engine \"postgres\"\n    run \"x\"\n}", "runs its engine"),
-            ("database \"db\" {\n    engine \"postgres\"\n    health \"tcp\"\n}", "checks a database itself"),
-            ("database \"db\" {\n    engine \"postgres\"\n    settings { listen_addresses \"*\"; }\n}", "'listen_addresses' is not set here"),
-            ("database \"db\" {\n    engine \"postgres\"\n    tls \"self-signed\"\n}", "goes with 'listen'"),
-            ("database \"c\" {\n    engine \"valkey\"\n    listen \"0.0.0.0\"\n    allow \"10.0.0.0/8\"\n}", "no filter by address"),
-            ("database \"db\" {\n    engine \"postgres\"\n    backup { keep 3; }\n}", "needs a schedule"),
-            ("database \"db\" {\n    engine \"postgres\"\n    backup \"0 3 * * *\" { schedule \"x\"; }\n}", "schedule"),
-            ("database \"l\" {\n    engine \"sqlite\"\n}", "needs its file"),
-            ("process \"api\" {\n    run \"x\"\n    engine \"postgres\"\n}", "is a database setting"),
-            ("job \"m\" {\n    run \"x\"\n    on \"down\"\n}", "a job runs on \"up\""),
-            ("process \"api\" {\n    run \"x\"\n    uses \"a\" \"b\" env=\"X\"\n}", "names the variable of one"),
+            (
+                "database \"db\" {\n    engine \"postgres\"\n    run \"x\"\n}",
+                "runs its engine",
+            ),
+            (
+                "database \"db\" {\n    engine \"postgres\"\n    health \"tcp\"\n}",
+                "checks a database itself",
+            ),
+            (
+                "database \"db\" {\n    engine \"postgres\"\n    settings { listen_addresses \"*\"; }\n}",
+                "'listen_addresses' is not set here",
+            ),
+            (
+                "database \"db\" {\n    engine \"postgres\"\n    tls \"self-signed\"\n}",
+                "goes with 'listen'",
+            ),
+            (
+                "database \"c\" {\n    engine \"valkey\"\n    listen \"0.0.0.0\"\n    allow \"10.0.0.0/8\"\n}",
+                "no filter by address",
+            ),
+            (
+                "database \"db\" {\n    engine \"postgres\"\n    backup { keep 3; }\n}",
+                "needs a schedule",
+            ),
+            (
+                "database \"db\" {\n    engine \"postgres\"\n    backup \"0 3 * * *\" { schedule \"x\"; }\n}",
+                "schedule",
+            ),
+            (
+                "database \"l\" {\n    engine \"sqlite\"\n}",
+                "needs its file",
+            ),
+            (
+                "process \"api\" {\n    run \"x\"\n    engine \"postgres\"\n}",
+                "is a database setting",
+            ),
+            (
+                "job \"m\" {\n    run \"x\"\n    on \"down\"\n}",
+                "a job runs on \"up\"",
+            ),
+            (
+                "process \"api\" {\n    run \"x\"\n    uses \"a\" \"b\" env=\"X\"\n}",
+                "names the variable of one",
+            ),
         ] {
             let e = err(text);
             assert!(e.contains(want), "{want}: {e}");
         }
-        let job = block("job \"migrate\" {\n    run \"./migrate\"\n    on \"up\"\n    uses \"db\"\n}").unwrap();
+        let job =
+            block("job \"migrate\" {\n    run \"./migrate\"\n    on \"up\"\n    uses \"db\"\n}")
+                .unwrap();
         assert!(job.job.as_ref().unwrap().on_up);
         assert_eq!(job.uses[0].name, "db");
         assert_eq!(job.dependencies(), ["db"]);

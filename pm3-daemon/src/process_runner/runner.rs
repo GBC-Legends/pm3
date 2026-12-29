@@ -442,19 +442,20 @@ impl ProcessRunner {
             );
             p.not_initialized().await;
         }
-        Self::start_all(
-            self.processes
-                .iter()
-                .filter(|p| !held.iter().any(|h| h.idx == p.idx))
-                .cloned()
-                .collect(),
-        )
-        .await;
-        for p in &self.processes {
-            if !held.iter().any(|h| h.idx == p.idx) {
+        let start: Vec<Arc<PmProcess>> = self
+            .processes
+            .iter()
+            .filter(|p| !held.iter().any(|h| h.idx == p.idx))
+            .cloned()
+            .collect();
+        // In its own task: waiting for a dependency's health needs the
+        // runner's timers, which run once this returns.
+        tokio::spawn(async move {
+            Self::start_all(start.clone()).await;
+            for p in &start {
                 p.catch_up().await;
             }
-        }
+        });
         Ok(())
     }
 

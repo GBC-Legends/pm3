@@ -99,12 +99,21 @@ pub fn valid_account(name: &str) -> bool {
 /// Runs `program` as `account` with its HOME, like install.sh's `as_user`.
 fn as_user(acct: &Account, program: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new("runuser");
-    cmd.args(["-u", &acct.name, "--", "env", "-u", "PM3_HOME", "-u", "PM3_INSTANCE"])
-        .arg(format!("HOME={}", acct.home.display()))
-        .arg(format!("USER={}", acct.name))
-        .arg(format!("LOGNAME={}", acct.name))
-        .arg(program)
-        .args(args);
+    cmd.args([
+        "-u",
+        &acct.name,
+        "--",
+        "env",
+        "-u",
+        "PM3_HOME",
+        "-u",
+        "PM3_INSTANCE",
+    ])
+    .arg(format!("HOME={}", acct.home.display()))
+    .arg(format!("USER={}", acct.name))
+    .arg(format!("LOGNAME={}", acct.name))
+    .arg(program)
+    .args(args);
     cmd
 }
 
@@ -159,11 +168,19 @@ fn unit_account(unit: &str) -> &str {
 /// systemd waits long enough when it stops the service.
 fn stop_timeout_secs(home: &Path) -> u64 {
     let mut longest_ms = 0u64;
-    for entry in std::fs::read_dir(home.join(".pm3/configs")).into_iter().flatten().flatten() {
-        let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
+    for entry in std::fs::read_dir(home.join(".pm3/configs"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let Ok(text) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
         for line in text.lines() {
             let mut words = line.split_whitespace();
-            let (Some(key), Some(value)) = (words.next(), words.next()) else { continue };
+            let (Some(key), Some(value)) = (words.next(), words.next()) else {
+                continue;
+            };
             let value = value.trim_matches('"');
             let ms = match key {
                 "kill-timeout-ms" => value.parse().unwrap_or(0),
@@ -314,7 +331,9 @@ pub fn run_install(opts: InstallOptions) -> Result<()> {
         return Err(fail("unsupported Unix account name"));
     }
     if output("id", &["-u"]).as_deref().map(str::trim) != Some("0") {
-        return Err(fail("pm3 self-install must run as root (pm3 update uses sudo)"));
+        return Err(fail(
+            "pm3 self-install must run as root (pm3 update uses sudo)",
+        ));
     }
     if !Path::new("/run/systemd/system").is_dir() {
         return Err(fail("a running systemd system manager is required"));
@@ -371,9 +390,11 @@ pub fn run_install(opts: InstallOptions) -> Result<()> {
         .output()
         .map_err(|e| fail(format!("cannot run the new daemon: {e}")))?;
     if !test.status.success() {
-        return Err(fail("the new daemon cannot read this account's files; nothing was changed")
-            .detail("self-test", String::from_utf8_lossy(&test.stderr).trim())
-            .hint("fix or move the files it names, then run pm3 update again"));
+        return Err(
+            fail("the new daemon cannot read this account's files; nothing was changed")
+                .detail("self-test", String::from_utf8_lossy(&test.stderr).trim())
+                .hint("fix or move the files it names, then run pm3 update again"),
+        );
     }
 
     let current_link = Path::new(PREFIX).join("current");
@@ -392,7 +413,9 @@ pub fn run_install(opts: InstallOptions) -> Result<()> {
                 .output()
                 .map_err(|e| fail(format!("failed to save processes for {}: {e}", a.name)))?;
             let text = String::from_utf8_lossy(&out.stdout);
-            if !out.status.success() || !(text.contains("configs saved to") || text.contains("definitions saved to")) {
+            if !out.status.success()
+                || !(text.contains("configs saved to") || text.contains("definitions saved to"))
+            {
                 return Err(fail(format!("failed to save processes for {}", a.name)));
             }
         }
@@ -425,7 +448,10 @@ pub fn run_install(opts: InstallOptions) -> Result<()> {
         let mkdir = as_user(
             &acct,
             Path::new("/bin/sh"),
-            &["-c", "umask 077; mkdir -p \"$HOME/.pm3\"; chmod 700 \"$HOME/.pm3\""],
+            &[
+                "-c",
+                "umask 077; mkdir -p \"$HOME/.pm3\"; chmod 700 \"$HOME/.pm3\"",
+            ],
         )
         .status();
         if !mkdir.is_ok_and(|s| s.success()) {
@@ -440,10 +466,12 @@ pub fn run_install(opts: InstallOptions) -> Result<()> {
             stop_timeout_secs(&acct.home),
         );
         undo.unit_changed = true;
-        std::fs::write(&unit_path, text).map_err(|e| fail(format!("{}: {e}", unit_path.display())))?;
+        std::fs::write(&unit_path, text)
+            .map_err(|e| fail(format!("{}: {e}", unit_path.display())))?;
         let _ = chmod(&unit_path, 0o644);
         undo.switched = true;
-        switch_current(&release).map_err(|e| fail(format!("cannot switch {PREFIX}/current: {e}")))?;
+        switch_current(&release)
+            .map_err(|e| fail(format!("cannot switch {PREFIX}/current: {e}")))?;
         let bin = Path::new("/usr/local/bin/pm3");
         let _ = std::fs::remove_file(bin);
         let _ = std::os::unix::fs::symlink(Path::new(PREFIX).join("current/pm3"), bin);

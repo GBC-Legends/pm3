@@ -72,7 +72,10 @@ fn stays_inside(path: &Path) -> bool {
 /// Unpacks a `.tar.gz` file into `dest`.
 pub fn unpack_tar_gz(file: &Path, dest: &Path) -> std::io::Result<()> {
     let f = std::fs::File::open(file)?;
-    unpack_tar(flate2::read::GzDecoder::new(std::io::BufReader::new(f)), dest)
+    unpack_tar(
+        flate2::read::GzDecoder::new(std::io::BufReader::new(f)),
+        dest,
+    )
 }
 
 #[cfg(test)]

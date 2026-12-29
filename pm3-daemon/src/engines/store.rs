@@ -79,7 +79,11 @@ impl Store {
         #[cfg(not(unix))]
         let root = false;
         let shared = PathBuf::from(SHARED);
-        let write = if root { shared.clone() } else { home.join("engines") };
+        let write = if root {
+            shared.clone()
+        } else {
+            home.join("engines")
+        };
         Store {
             cache: write.join("index-cache"),
             shared,
@@ -226,7 +230,9 @@ impl Store {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let tmp = root.join(".tmp").join(format!("{}-{}-{nanos}", r.engine, r.version));
+        let tmp = root
+            .join(".tmp")
+            .join(format!("{}-{}-{nanos}", r.engine, r.version));
         let result = self.install_in(&r, p, &root, &tmp).await;
         let _ = tokio::fs::remove_dir_all(&tmp).await;
         result
@@ -287,10 +293,8 @@ impl Store {
                 tokio::task::spawn_blocking(move || pm3_common::archive::unpack_tar_gz(&file, &x2))
                     .await??;
                 // One top directory: its contents are the build.
-                let mut top: Vec<PathBuf> = std::fs::read_dir(&x)?
-                    .flatten()
-                    .map(|e| e.path())
-                    .collect();
+                let mut top: Vec<PathBuf> =
+                    std::fs::read_dir(&x)?.flatten().map(|e| e.path()).collect();
                 let from = if top.len() == 1 && top[0].is_dir() {
                     top.remove(0)
                 } else {
@@ -302,12 +306,18 @@ impl Store {
             }
         }
         // Libraries the system lacks, by what the dynamic linker says.
-        let missing = missing_libraries(&tree.join(&bin), &lib.iter().map(|l| tree.join(l)).collect::<Vec<_>>());
+        let missing = missing_libraries(
+            &tree.join(&bin),
+            &lib.iter().map(|l| tree.join(l)).collect::<Vec<_>>(),
+        );
         if !missing.is_empty() && p.debian_like() {
             let more = self.add_sonames(&missing, p, &dl, &tree).await?;
             downloads.extend(more);
         }
-        let missing = missing_libraries(&tree.join(&bin), &lib.iter().map(|l| tree.join(l)).collect::<Vec<_>>());
+        let missing = missing_libraries(
+            &tree.join(&bin),
+            &lib.iter().map(|l| tree.join(l)).collect::<Vec<_>>(),
+        );
         if !missing.is_empty() {
             bail!(
                 "{} {} needs libraries this system does not have: {}; install them with the system's package manager",
@@ -326,7 +336,10 @@ impl Store {
             source: r.source.clone(),
             downloads,
         };
-        std::fs::write(tree.join("build.json"), serde_json::to_vec_pretty(&manifest)?)?;
+        std::fs::write(
+            tree.join("build.json"),
+            serde_json::to_vec_pretty(&manifest)?,
+        )?;
         let dir_name = format!("{}-{}", r.version, p.tag());
         let dest = root.join(r.engine.as_str()).join(&dir_name);
         tokio::fs::create_dir_all(dest.parent().unwrap_or(root)).await?;
@@ -376,7 +389,10 @@ impl Store {
         let mut done = Vec::new();
         while let Some(deps) = queue.pop() {
             for alts in deps {
-                if alts.iter().any(|a| installed.contains(a) || ours.contains(a)) {
+                if alts
+                    .iter()
+                    .any(|a| installed.contains(a) || ours.contains(a))
+                {
                     continue;
                 }
                 let name = alts[0].clone();
@@ -386,7 +402,10 @@ impl Store {
                 if index.is_none() {
                     index = Some(self.distro_index(p).await);
                 }
-                let Some(pkg) = index.as_ref().and_then(|i| debian::newest(i, &name)).cloned()
+                let Some(pkg) = index
+                    .as_ref()
+                    .and_then(|i| debian::newest(i, &name))
+                    .cloned()
                 else {
                     continue;
                 };
@@ -396,9 +415,12 @@ impl Store {
                 done.push(format!("{} {} {}", pkg.name, pkg.version, pkg.sha256));
                 let keep = library_keeper(p.triplet());
                 let tree2 = tree.to_path_buf();
-                tokio::task::spawn_blocking(move || debian::unpack(&file, &tree2, &*keep)).await??;
+                tokio::task::spawn_blocking(move || debian::unpack(&file, &tree2, &*keep))
+                    .await??;
                 if wanted.len() > 60 {
-                    bail!("the engine needs more than 60 library packages; install its dependencies with the system's package manager");
+                    bail!(
+                        "the engine needs more than 60 library packages; install its dependencies with the system's package manager"
+                    );
                 }
             }
         }
@@ -477,7 +499,12 @@ fn keeper(engine: Engine, major: &str, triplet: &str) -> Keep {
 /// Removes from an unpacked archive what a database does not run.
 fn prune(engine: Engine, tree: &Path) -> anyhow::Result<()> {
     let keep: &[&str] = match engine {
-        Engine::Valkey => &["valkey-server", "valkey-cli", "valkey-check-rdb", "valkey-check-aof"],
+        Engine::Valkey => &[
+            "valkey-server",
+            "valkey-cli",
+            "valkey-check-rdb",
+            "valkey-check-aof",
+        ],
         _ => return Ok(()),
     };
     let bin = tree.join("bin");
@@ -604,7 +631,13 @@ mod tests {
             (Engine::Sqlite, VersionReq::Default),
         ] {
             let b = store.ensure(engine, &req, None, &p).await.unwrap();
-            println!("{} {} in {} ({})", b.engine, b.version, b.dir.display(), b.source);
+            println!(
+                "{} {} in {} ({})",
+                b.engine,
+                b.version,
+                b.dir.display(),
+                b.source
+            );
             store.verify(&b).unwrap();
             let tool = match engine {
                 Engine::Postgres => "postgres",
@@ -617,7 +650,11 @@ mod tests {
                 .output()
                 .unwrap();
             println!("{}", String::from_utf8_lossy(&out.stdout));
-            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
             // Found again without the network.
             assert_eq!(store.find(engine, &req, Some(&b.version), &p), Some(b));
         }

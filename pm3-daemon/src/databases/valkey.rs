@@ -25,8 +25,12 @@ pub async fn prepare(rt: &mut Runtime, secrets: &mut Secrets) -> anyhow::Result<
         }
     }
     let outside = db.listen.iter().any(|a| !is_loopback(a));
-    let memory = db.memory.or(db.engine.default_memory()).unwrap_or(128 << 20);
-    let mut c = String::from("# Written by pm3 before each start; edit the project file instead.\n");
+    let memory = db
+        .memory
+        .or(db.engine.default_memory())
+        .unwrap_or(128 << 20);
+    let mut c =
+        String::from("# Written by pm3 before each start; edit the project file instead.\n");
     let mut set = |k: &str, v: String| c.push_str(&format!("{k} {v}\n"));
     set("bind", bind.join(" "));
     set("port", rt.port.unwrap_or(6379).to_string());
@@ -35,11 +39,17 @@ pub async fn prepare(rt: &mut Runtime, secrets: &mut Secrets) -> anyhow::Result<
     set("supervised", "no".into());
     set("dir", format!("\"{}\"", rt.data.display()));
     set("logfile", "\"\"".into());
-    set("unixsocket", format!("\"{}\"", rt.run_dir().join("valkey.sock").display()));
+    set(
+        "unixsocket",
+        format!("\"{}\"", rt.run_dir().join("valkey.sock").display()),
+    );
     set("unixsocketperm", "700".into());
     set("maxmemory", format!("{}mb", megabytes(memory)));
     set("maxmemory-policy", "noeviction".into());
-    set("aclfile", format!("\"{}\"", rt.conf_dir().join("users.acl").display()));
+    set(
+        "aclfile",
+        format!("\"{}\"", rt.conf_dir().join("users.acl").display()),
+    );
     for (k, v) in &db.settings {
         let (value, _) = unquote(v);
         set(k, value);
@@ -67,9 +77,17 @@ pub async fn prepare(rt: &mut Runtime, secrets: &mut Secrets) -> anyhow::Result<
     }
     owned_file(&rt.conf_dir().join("users.acl"), &acl, &owner)?;
 
-    let b = rt.build.as_ref().ok_or_else(|| anyhow!("no valkey build"))?;
+    let b = rt
+        .build
+        .as_ref()
+        .ok_or_else(|| anyhow!("no valkey build"))?;
     rt.exec = Some(b.tool("valkey-server"));
-    rt.args = vec![rt.conf_dir().join("valkey.conf").to_string_lossy().into_owned()];
+    rt.args = vec![
+        rt.conf_dir()
+            .join("valkey.conf")
+            .to_string_lossy()
+            .into_owned(),
+    ];
     rt.cwd = rt.data.clone();
     rt.provisioned.store(true, Ordering::Relaxed);
     Ok(())

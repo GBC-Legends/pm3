@@ -237,7 +237,10 @@ impl VersionReq {
             return Ok(VersionReq::Pre(text.to_string()));
         }
         let parts: Vec<&str> = text.split('.').collect();
-        if parts.iter().any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) {
+        if parts
+            .iter()
+            .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+        {
             return Err(format!("'{text}' is not a version of {engine}"));
         }
         let major = engine.major_parts();
@@ -275,9 +278,11 @@ impl VersionReq {
 /// `beta`, `rc`, `alpha`, snapshots and dev builds: never taken on their own.
 pub fn is_prerelease(version: &str) -> bool {
     let v = version.to_ascii_lowercase();
-    ["alpha", "beta", "rc", "snapshot", "dev", "pre", "preview", "devel"]
-        .iter()
-        .any(|w| v.contains(w))
+    [
+        "alpha", "beta", "rc", "snapshot", "dev", "pre", "preview", "devel",
+    ]
+    .iter()
+    .any(|w| v.contains(w))
 }
 
 /// The major version of a full version number of `engine`: `18.1` → `18`,
@@ -308,11 +313,13 @@ pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
     let (ka, kb) = (key(a), key(b));
     for (x, y) in ka.iter().zip(&kb) {
         // A release sorts after its pre-releases: "" > "beta2".
-        let ord = x.0.cmp(&y.0).then_with(|| match (x.1.is_empty(), y.1.is_empty()) {
-            (true, false) => std::cmp::Ordering::Greater,
-            (false, true) => std::cmp::Ordering::Less,
-            _ => x.1.cmp(&y.1),
-        });
+        let ord =
+            x.0.cmp(&y.0)
+                .then_with(|| match (x.1.is_empty(), y.1.is_empty()) {
+                    (true, false) => std::cmp::Ordering::Greater,
+                    (false, true) => std::cmp::Ordering::Less,
+                    _ => x.1.cmp(&y.1),
+                });
         if ord != std::cmp::Ordering::Equal {
             return ord;
         }
@@ -431,8 +438,14 @@ impl Default for Update {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum Keep {
-    Count { n: u32 },
-    Calendar { daily: u32, weekly: u32, monthly: u32 },
+    Count {
+        n: u32,
+    },
+    Calendar {
+        daily: u32,
+        weekly: u32,
+        monthly: u32,
+    },
 }
 
 impl Default for Keep {
@@ -452,7 +465,11 @@ pub enum Compress {
 
 impl Compress {
     pub fn parse(text: &str) -> Result<Self, String> {
-        let bad = || format!("compress \"{text}\": write zstd, zstd:1 to zstd:19, gzip, gzip:1 to gzip:9 or none");
+        let bad = || {
+            format!(
+                "compress \"{text}\": write zstd, zstd:1 to zstd:19, gzip, gzip:1 to gzip:9 or none"
+            )
+        };
         let (algo, level) = match text.split_once(':') {
             Some((a, l)) => (a, Some(l.parse::<u8>().map_err(|_| bad())?)),
             None => (text, None),
@@ -461,11 +478,17 @@ impl Compress {
             "none" if level.is_none() => Ok(Compress::None),
             "zstd" => {
                 let level = level.unwrap_or(3);
-                (1..=19).contains(&level).then_some(Compress::Zstd { level }).ok_or_else(bad)
+                (1..=19)
+                    .contains(&level)
+                    .then_some(Compress::Zstd { level })
+                    .ok_or_else(bad)
             }
             "gzip" => {
                 let level = level.unwrap_or(6);
-                (1..=9).contains(&level).then_some(Compress::Gzip { level }).ok_or_else(bad)
+                (1..=9)
+                    .contains(&level)
+                    .then_some(Compress::Gzip { level })
+                    .ok_or_else(bad)
             }
             _ => Err(bad()),
         }
@@ -790,10 +813,14 @@ impl DbSettings {
         }
         if self.listen.is_empty() {
             if self.tls.is_some() {
-                out.push("tls: the database listens on loopback only; tls goes with 'listen'".into());
+                out.push(
+                    "tls: the database listens on loopback only; tls goes with 'listen'".into(),
+                );
             }
             if !self.allow.is_empty() {
-                out.push("allow: the database listens on loopback only; allow goes with 'listen'".into());
+                out.push(
+                    "allow: the database listens on loopback only; allow goes with 'listen'".into(),
+                );
             }
         }
         for a in &self.listen {
@@ -814,7 +841,11 @@ impl DbSettings {
         for (key, _) in &self.settings {
             if forbidden.iter().any(|f| f.eq_ignore_ascii_case(key)) {
                 let why = match key.as_str() {
-                    k if k.contains("bind") || k.contains("listen") || k == "port" || k.contains("port") => {
+                    k if k.contains("bind")
+                        || k.contains("listen")
+                        || k == "port"
+                        || k.contains("port") =>
+                    {
                         "the address and port are 'listen' and 'port'"
                     }
                     k if k.contains("auth")
@@ -828,7 +859,10 @@ impl DbSettings {
                         "TLS is 'tls'"
                     }
                     k if k.contains("log") => "pm3 keeps the engine's log in pm3 logs",
-                    k if k.contains("preload") || k.contains("extension") || k.contains("library") => {
+                    k if k.contains("preload")
+                        || k.contains("extension")
+                        || k.contains("library") =>
+                    {
                         "extensions are 'extensions' and 'extension'"
                     }
                     _ => "pm3 sets it itself",
@@ -867,7 +901,10 @@ impl DbSettings {
         }
         if let Some(b) = &self.build {
             if self.image.is_some() {
-                out.push("build: either image (a build you have) or build (pm3 builds it), not both".into());
+                out.push(
+                    "build: either image (a build you have) or build (pm3 builds it), not both"
+                        .into(),
+                );
             }
             if e == Engine::Mongodb {
                 out.push("build: mongodb is not built from source (bazel, clang and 8+ GB of memory); use image".into());
@@ -876,7 +913,10 @@ impl DbSettings {
                 out.push("build: sqlite needs no build".into());
             }
             if b.source.starts_with("git+") {
-                if b.commit.as_deref().is_none_or(|c| c.len() < 7 || !c.bytes().all(|x| x.is_ascii_hexdigit())) {
+                if b.commit
+                    .as_deref()
+                    .is_none_or(|c| c.len() < 7 || !c.bytes().all(|x| x.is_ascii_hexdigit()))
+                {
                     out.push("build: a git source needs commit=\"…\" (the exact commit), so the build can be repeated and checked".into());
                 }
             } else if b.sha256.as_deref().is_none_or(|s| !valid_sha256(s)) {
@@ -898,7 +938,10 @@ impl DbSettings {
             out.push("update: mode \"auto\" cannot update a build of your own; use \"notify\" or \"off\"".into());
         }
         if self.update.mode == Some(UpdateMode::Auto)
-            && matches!(self.version_req(), Ok(VersionReq::Exact(_) | VersionReq::Pre(_)))
+            && matches!(
+                self.version_req(),
+                Ok(VersionReq::Exact(_) | VersionReq::Pre(_))
+            )
         {
             out.push(format!(
                 "update: mode \"auto\" with an exact version; write engine \"{} {}\" to follow its updates, or mode \"notify\"",
@@ -917,7 +960,9 @@ impl DbSettings {
                 None => unnamed += 1,
                 Some(n) => {
                     if crate::config::validate_proc_name(n).is_err() {
-                        out.push(format!("{label}: '{n}' is not a name (letters, digits, '.', '_', '-')"));
+                        out.push(format!(
+                            "{label}: '{n}' is not a name (letters, digits, '.', '_', '-')"
+                        ));
                     }
                     if !names.insert(n.clone()) {
                         out.push(format!("{label}: two backup blocks named \"{n}\""));
@@ -946,7 +991,9 @@ impl DbSettings {
                 out.push(format!("{label}: jobs is for format \"directory\""));
             }
             if b.restore.is_some() && b.run.is_none() {
-                out.push(format!("{label}: restore goes with run (your own backup command)"));
+                out.push(format!(
+                    "{label}: restore goes with run (your own backup command)"
+                ));
             }
             if let Keep::Count { n: 0 } = b.keep {
                 out.push(format!("{label}: keep must be at least 1"));
@@ -955,12 +1002,16 @@ impl DbSettings {
                 out.push(format!("{label}: keep-local must be at least 1"));
             }
             if b.keep_local.is_some() && b.to.iter().all(|t| t.kind() == "local") {
-                out.push(format!("{label}: keep-local needs a remote 'to' that keeps the rest"));
+                out.push(format!(
+                    "{label}: keep-local needs a remote 'to' that keeps the rest"
+                ));
             }
             if let Some(env) = &b.encrypt_env
                 && !valid_env_name(env)
             {
-                out.push(format!("{label}: encrypt-env: '{env}' is not a variable name"));
+                out.push(format!(
+                    "{label}: encrypt-env: '{env}' is not a variable name"
+                ));
             }
             for t in &b.to {
                 if t.url.is_empty() {
@@ -980,7 +1031,10 @@ impl DbSettings {
             }
         }
         if unnamed > 1 {
-            out.push("backup: two blocks without a name; name the others: backup \"hourly\" { ... }".into());
+            out.push(
+                "backup: two blocks without a name; name the others: backup \"hourly\" { ... }"
+                    .into(),
+            );
         }
         out
     }
@@ -994,7 +1048,9 @@ impl DbSettings {
                 out.push(format!("listens on {addr} without tls"));
             }
             if !self.auth {
-                out.push(format!("listens on {addr} without a password (auth #false)"));
+                out.push(format!(
+                    "listens on {addr} without a password (auth #false)"
+                ));
             }
         }
         for b in &self.backups {
@@ -1053,7 +1109,10 @@ impl DbSettings {
         out.push(("data", opt(self.data.as_ref().map(|p| path_str(p)))));
         out.push(("memory", opt(self.memory.map(|m| quote(&format_size(m))))));
         out.push(("databases", list(&self.databases)));
-        out.push(("password-env", opt(self.password_env.as_ref().map(|s| quote(s)))));
+        out.push((
+            "password-env",
+            opt(self.password_env.as_ref().map(|s| quote(s))),
+        ));
         out.push(("auth", if self.auth { "#true" } else { "#false" }.into()));
         out.push(("listen", list(&self.listen)));
         out.push((
@@ -1099,7 +1158,8 @@ impl DbSettings {
 /// A `settings` key as KDL writes it: bare when it can be.
 fn setting_key(k: &str) -> String {
     if !k.is_empty()
-        && k.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        && k.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
         && !k.starts_with(|c: char| c.is_ascii_digit() || c == '-' || c == '.')
     {
         k.to_string()
@@ -1127,13 +1187,21 @@ fn build_value(b: &Build) -> String {
     if !b.configure.is_empty() {
         parts.push(format!(
             "configure {}",
-            b.configure.iter().map(|s| quote(s)).collect::<Vec<_>>().join(" ")
+            b.configure
+                .iter()
+                .map(|s| quote(s))
+                .collect::<Vec<_>>()
+                .join(" ")
         ));
     }
     if !b.cmake_options.is_empty() {
         parts.push(format!(
             "cmake-options {}",
-            b.cmake_options.iter().map(|s| quote(s)).collect::<Vec<_>>().join(" ")
+            b.cmake_options
+                .iter()
+                .map(|s| quote(s))
+                .collect::<Vec<_>>()
+                .join(" ")
         ));
     }
     for (k, v) in &b.env {
@@ -1158,7 +1226,7 @@ fn backup_value(b: &Backup) -> String {
         parts.push(format!("compress {}", quote(&c.text())));
     }
     match b.keep {
-        Keep::Count { n } if n == 7 => {}
+        Keep::Count { n: 7 } => {}
         Keep::Count { n } => parts.push(format!("keep {n}")),
         Keep::Calendar {
             daily,
@@ -1225,7 +1293,13 @@ pub fn valid_identifier(s: &str) -> bool {
 pub fn identifier_of(name: &str) -> String {
     let mut s: String = name
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
         .collect();
     if !s.starts_with(|c: char| c.is_ascii_alphabetic()) {
         s.insert(0, 'd');
@@ -1235,7 +1309,9 @@ pub fn identifier_of(name: &str) -> String {
 }
 
 pub fn is_loopback(addr: &str) -> bool {
-    addr.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback()) || addr == "localhost"
+    addr.parse::<std::net::IpAddr>()
+        .is_ok_and(|a| a.is_loopback())
+        || addr == "localhost"
 }
 
 pub fn valid_cidr(s: &str) -> bool {
@@ -1296,10 +1372,9 @@ impl Connection {
         };
         let port = self.port.unwrap_or(0);
         match self.engine {
-            Some(Engine::Postgres) => format!(
-                "postgresql://{auth}{}:{port}/{}",
-                self.host, self.database
-            ),
+            Some(Engine::Postgres) => {
+                format!("postgresql://{auth}{}:{port}/{}", self.host, self.database)
+            }
             Some(Engine::Mysql | Engine::Mariadb) => {
                 format!("mysql://{auth}{}:{port}/{}", self.host, self.database)
             }
@@ -1317,7 +1392,10 @@ impl Connection {
             ),
             Some(Engine::Sqlite) => format!(
                 "file:{}",
-                self.file.as_ref().map(|p| p.display().to_string()).unwrap_or_default()
+                self.file
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default()
             ),
             None => String::new(),
         }
@@ -1367,7 +1445,10 @@ impl Connection {
                 push(main.unwrap_or("DATABASE_URL"), url);
                 push(
                     "SQLITE_PATH",
-                    self.file.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+                    self.file
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default(),
                 );
             }
             None => {}
@@ -1397,10 +1478,17 @@ mod tests {
         assert_eq!(p(Engine::Postgres, None), Ok(Default));
         assert_eq!(p(Engine::Postgres, Some("18")), Ok(Major("18".into())));
         assert_eq!(p(Engine::Postgres, Some("18.1")), Ok(Exact("18.1".into())));
-        assert_eq!(p(Engine::Postgres, Some("19beta2")), Ok(Pre("19beta2".into())));
+        assert_eq!(
+            p(Engine::Postgres, Some("19beta2")),
+            Ok(Pre("19beta2".into()))
+        );
         assert_eq!(p(Engine::Mysql, Some("8.4")), Ok(Major("8.4".into())));
         assert_eq!(p(Engine::Mysql, Some("8.4.6")), Ok(Exact("8.4.6".into())));
-        assert!(p(Engine::Mysql, Some("8")).unwrap_err().contains("8.0 or 8.4"));
+        assert!(
+            p(Engine::Mysql, Some("8"))
+                .unwrap_err()
+                .contains("8.0 or 8.4")
+        );
         assert_eq!(
             p(Engine::Valkey, Some("9.1.0-rc1")),
             Ok(Pre("9.1.0-rc1".into()))
@@ -1449,16 +1537,28 @@ mod tests {
         v.allow = vec!["10.0.0.0/8".into()];
         v.extensions = vec!["x".into()];
         let p = v.problems("cache").join("\n");
-        assert!(p.contains("no filter by address") && p.contains("only postgres"), "{p}");
+        assert!(
+            p.contains("no filter by address") && p.contains("only postgres"),
+            "{p}"
+        );
         let mut s = DbSettings::new(Engine::Sqlite);
         s.port = Some(1);
         let p = s.problems("local").join("\n");
-        assert!(p.contains("needs its file") && p.contains("no 'port'"), "{p}");
+        assert!(
+            p.contains("needs its file") && p.contains("no 'port'"),
+            "{p}"
+        );
         let mut b = DbSettings::new(Engine::Postgres);
-        b.backups = vec![Backup::new("0 3 * * *".into()), Backup::new("0 4 * * *".into())];
+        b.backups = vec![
+            Backup::new("0 3 * * *".into()),
+            Backup::new("0 4 * * *".into()),
+        ];
         b.backups[0].format = Some("rdb".into());
         let p = b.problems("db").join("\n");
-        assert!(p.contains("two blocks without a name") && p.contains("no backup format \"rdb\""), "{p}");
+        assert!(
+            p.contains("two blocks without a name") && p.contains("no backup format \"rdb\""),
+            "{p}"
+        );
     }
 
     #[test]
@@ -1472,15 +1572,15 @@ mod tests {
             database: "shop".into(),
             file: None,
         };
-        assert_eq!(c.url(true), "postgresql://shop:p%40ss%2Fw@127.0.0.1:5432/shop");
+        assert_eq!(
+            c.url(true),
+            "postgresql://shop:p%40ss%2Fw@127.0.0.1:5432/shop"
+        );
         assert_eq!(c.url(false), "postgresql://shop:****@127.0.0.1:5432/shop");
         let vars = c.vars(Some("ANALYTICS_URL"));
         assert_eq!(vars[0].0, "ANALYTICS_URL");
         assert!(vars.iter().any(|(k, v)| k == "PGPASSWORD" && v == "p@ss/w"));
-        assert_eq!(
-            var_names(Engine::Valkey, None),
-            ["REDIS_URL", "VALKEY_URL"]
-        );
+        assert_eq!(var_names(Engine::Valkey, None), ["REDIS_URL", "VALKEY_URL"]);
         assert_eq!(identifier_of("web-shop"), "web_shop");
         assert_eq!(identifier_of("1x"), "d1x");
         assert!(Compress::parse("zstd:6").is_ok() && Compress::parse("zstd:20").is_err());

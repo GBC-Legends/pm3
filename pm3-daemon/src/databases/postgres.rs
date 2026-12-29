@@ -3,7 +3,9 @@
 //! application's role, databases and extensions through `psql` as the
 //! superuser (peer authentication over the unix socket).
 
-use super::{Runtime, Secrets, app_databases, app_role, megabytes, owned_file, private_dir, unquote};
+use super::{
+    Runtime, Secrets, app_databases, app_role, megabytes, owned_file, private_dir, unquote,
+};
 use anyhow::{anyhow, bail};
 use pm3_common::database::{Tls, is_loopback};
 use std::sync::atomic::Ordering;
@@ -54,11 +56,17 @@ pub async fn prepare(rt: &mut Runtime, secrets: &mut Secrets) -> anyhow::Result<
         }
     }
     write_config(rt)?;
-    let b = rt.build.as_ref().ok_or_else(|| anyhow!("no postgres build"))?;
+    let b = rt
+        .build
+        .as_ref()
+        .ok_or_else(|| anyhow!("no postgres build"))?;
     rt.exec = Some(b.tool("postgres"));
     rt.args = vec![
         "-c".into(),
-        format!("config_file={}", rt.conf_dir().join("postgresql.conf").display()),
+        format!(
+            "config_file={}",
+            rt.conf_dir().join("postgresql.conf").display()
+        ),
     ];
     rt.cwd = rt.data.clone();
     Ok(())
@@ -113,7 +121,10 @@ fn write_config(rt: &Runtime) -> anyhow::Result<()> {
             listen.push(a.clone());
         }
     }
-    let memory = db.memory.or(db.engine.default_memory()).unwrap_or(128 << 20);
+    let memory = db
+        .memory
+        .or(db.engine.default_memory())
+        .unwrap_or(128 << 20);
     let mut preload: Vec<String> = Vec::new();
     for x in &db.extensions {
         let (_, ext, needs) = crate::engines::sources::extension_package(x, &major(rt));
@@ -126,14 +137,24 @@ fn write_config(rt: &Runtime) -> anyhow::Result<()> {
             preload.push(x.name.clone());
         }
     }
-    let mut c = String::from("# Written by pm3 before each start; edit the project file instead.\n");
+    let mut c =
+        String::from("# Written by pm3 before each start; edit the project file instead.\n");
     let mut set = |k: &str, v: String| c.push_str(&format!("{k} = {v}\n"));
     set("data_directory", quote_conf(&rt.data.to_string_lossy()));
-    set("hba_file", quote_conf(&rt.conf_dir().join("pg_hba.conf").to_string_lossy()));
-    set("ident_file", quote_conf(&rt.data.join("pg_ident.conf").to_string_lossy()));
+    set(
+        "hba_file",
+        quote_conf(&rt.conf_dir().join("pg_hba.conf").to_string_lossy()),
+    );
+    set(
+        "ident_file",
+        quote_conf(&rt.data.join("pg_ident.conf").to_string_lossy()),
+    );
     set("listen_addresses", quote_conf(&listen.join(",")));
     set("port", rt.port.unwrap_or(5432).to_string());
-    set("unix_socket_directories", quote_conf(&rt.run_dir().to_string_lossy()));
+    set(
+        "unix_socket_directories",
+        quote_conf(&rt.run_dir().to_string_lossy()),
+    );
     set("unix_socket_permissions", "0700".into());
     set("password_encryption", "'scram-sha-256'".into());
     set("shared_buffers", format!("'{}MB'", megabytes(memory)));
@@ -165,18 +186,20 @@ fn write_config(rt: &Runtime) -> anyhow::Result<()> {
     }
     for (k, v) in &db.settings {
         let (value, was_string) = unquote(v);
-        let value = if was_string || value.contains(|ch: char| !ch.is_ascii_alphanumeric() && ch != '.') {
-            quote_conf(&value)
-        } else {
-            value
-        };
+        let value =
+            if was_string || value.contains(|ch: char| !ch.is_ascii_alphanumeric() && ch != '.') {
+                quote_conf(&value)
+            } else {
+                value
+            };
         set(k, value);
     }
     owned_file(&rt.conf_dir().join("postgresql.conf"), &c, &rt.owner)?;
 
     // Who may connect, and how.
     let method = if db.auth { "scram-sha-256" } else { "trust" };
-    let mut hba = String::from("# Written by pm3 before each start.\n# TYPE DATABASE USER ADDRESS METHOD\n");
+    let mut hba =
+        String::from("# Written by pm3 before each start.\n# TYPE DATABASE USER ADDRESS METHOD\n");
     hba.push_str(&format!("local all {} peer\n", ident(&rt.owner.name)));
     hba.push_str(&format!("local all all {method}\n"));
     hba.push_str(&format!("host all all 127.0.0.1/32 {method}\n"));
@@ -212,7 +235,9 @@ fn self_signed(rt: &Runtime) -> anyhow::Result<(String, String)> {
     let key = rt.conf_dir().join("server.key");
     if !cert.exists() || !key.exists() {
         let out = std::process::Command::new("openssl")
-            .args(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "3650", "-subj"])
+            .args([
+                "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "3650", "-subj",
+            ])
             .arg(format!("/CN={}", rt.name))
             .arg("-keyout")
             .arg(&key)
@@ -292,11 +317,7 @@ pub async fn probe(port: u16) -> Result<(), String> {
                     _ => {}
                 }
             }
-            if code == "57P03" {
-                Err(text)
-            } else {
-                Ok(())
-            }
+            if code == "57P03" { Err(text) } else { Ok(()) }
         }
         other => Err(format!("unexpected answer '{}'", other as char)),
     }
@@ -378,7 +399,9 @@ pub async fn psql(rt: &Runtime, database: &str, sql: &str) -> anyhow::Result<Str
     if !out.status.success() {
         bail!(
             "psql: {}",
-            String::from_utf8_lossy(&out.stderr).trim().replace('\n', " / ")
+            String::from_utf8_lossy(&out.stderr)
+                .trim()
+                .replace('\n', " / ")
         );
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())

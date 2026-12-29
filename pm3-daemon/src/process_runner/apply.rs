@@ -426,17 +426,17 @@ async fn carry_out(
                 let note = match &r {
                     Ok(n) => format!("ran (on up): {n}"),
                     Err(e) => {
-                        o.error = Some(
-                            ErrorReport::new(format!("job {name} failed: {e}")).hint(format!(
-                                "see the run: pm3 logs {name} --run last --nostream"
-                            )),
-                        );
+                        o.error = Some(ErrorReport::new(format!("job {name} failed: {e}")).hint(
+                            format!("see the run: pm3 logs {name} --run last --nostream"),
+                        ));
                         failed.insert(name.clone());
                         String::new()
                     }
                 };
                 match &mut o.note {
-                    Some(n) if !n.is_empty() && !note.is_empty() => n.push_str(&format!("; {note}")),
+                    Some(n) if !n.is_empty() && !note.is_empty() => {
+                        n.push_str(&format!("; {note}"))
+                    }
                     _ if !note.is_empty() => o.note = Some(note),
                     _ => {}
                 }

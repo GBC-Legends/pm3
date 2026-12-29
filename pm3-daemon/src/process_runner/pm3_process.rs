@@ -23,7 +23,10 @@ use tokio::process::{Child, Command};
 /// does through the engine's protocol.
 pub fn health_of(cfg: &PmProcessConfig) -> Option<pm3_common::config::Health> {
     if cfg.kind == pm3_common::config::Kind::Database {
-        let port = cfg.database.as_ref().and_then(|d| d.port.or(d.engine.default_port()));
+        let port = cfg
+            .database
+            .as_ref()
+            .and_then(|d| d.port.or(d.engine.default_port()));
         let mut h = pm3_common::config::Health::new(pm3_common::config::HealthCheck::Tcp {
             target: format!("tcp:{}", port.unwrap_or(0)),
         });
@@ -933,18 +936,19 @@ impl PmProcess {
         let exec = rt.exec.clone().unwrap_or_default();
         let env_path = super::env_file::path(&cfg.proc_name);
         let failure = |cause: &dyn std::fmt::Display| spawn_report(cfg, &env_path, cause);
-        let (stdout, stderr) = LoggingService::get_logging_pair(self.idx, cfg).map_err(|e| {
-            failure(&format_args!("cannot open its log files: {e:#}"))
-        })?;
+        let (stdout, stderr) = LoggingService::get_logging_pair(self.idx, cfg)
+            .map_err(|e| failure(&format_args!("cannot open its log files: {e:#}")))?;
         if let Some(port) = rt.port
             && let Err(owner) = super::ports::check_free(port)
         {
-            return Err(failure(&format_args!("port {port} is already in use{owner}"))
-                .hint(format!(
-                    "stop what listens there, or give {} another port",
-                    cfg.proc_name
-                ))
-                .into());
+            return Err(
+                failure(&format_args!("port {port} is already in use{owner}"))
+                    .hint(format!(
+                        "stop what listens there, or give {} another port",
+                        cfg.proc_name
+                    ))
+                    .into(),
+            );
         }
         let mut command = Command::new(&exec);
         command

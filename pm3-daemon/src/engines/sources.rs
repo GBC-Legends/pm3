@@ -21,7 +21,8 @@ use std::path::Path;
 
 pub const PGDG: &str = "https://apt.postgresql.org/pub/repos/apt";
 pub const VALKEY_DOWNLOADS: &str = "https://download.valkey.io/releases";
-pub const VALKEY_RELEASES: &str = "https://api.github.com/repos/valkey-io/valkey/releases?per_page=100";
+pub const VALKEY_RELEASES: &str =
+    "https://api.github.com/repos/valkey-io/valkey/releases?per_page=100";
 
 /// What to download for one build.
 #[derive(Debug, Clone)]
@@ -74,7 +75,10 @@ pub fn pick(engine: Engine, req: &VersionReq, versions: &[String]) -> anyhow::Re
             };
             bail!(
                 "there is no {engine} {v}; there are: {}",
-                near.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
+                near.iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             );
         }
     };
@@ -178,7 +182,9 @@ pub async fn resolve(
                 .iter()
                 .filter(|x| {
                     x.name.starts_with("postgresql-")
-                        && x.name["postgresql-".len()..].bytes().all(|b| b.is_ascii_digit())
+                        && x.name["postgresql-".len()..]
+                            .bytes()
+                            .all(|b| b.is_ascii_digit())
                 })
                 .map(Pkg::upstream)
                 .collect();
@@ -194,9 +200,10 @@ pub async fn resolve(
             let server = pick_pkg(&format!("postgresql-{major}"))?;
             let client = pkgs
                 .iter()
-                .filter(|x| x.name == format!("postgresql-client-{major}") && x.version == server.version)
+                .find(|x| {
+                    x.name == format!("postgresql-client-{major}") && x.version == server.version
+                })
                 .cloned()
-                .next()
                 .map_or_else(|| pick_pkg(&format!("postgresql-client-{major}")), Ok)?;
             let libpq = debian::newest(&pkgs, "libpq5")
                 .cloned()
@@ -328,9 +335,21 @@ pub fn extension_package(name: &str, major: &str) -> (Option<String>, String, bo
         return (None, name.to_string(), preload);
     }
     match name {
-        "pgvector" | "vector" => (Some(format!("postgresql-{major}-pgvector")), "vector".into(), false),
-        "postgis" => (Some(format!("postgresql-{major}-postgis-3")), "postgis".into(), false),
-        "pg_cron" => (Some(format!("postgresql-{major}-cron")), "pg_cron".into(), true),
+        "pgvector" | "vector" => (
+            Some(format!("postgresql-{major}-pgvector")),
+            "vector".into(),
+            false,
+        ),
+        "postgis" => (
+            Some(format!("postgresql-{major}-postgis-3")),
+            "postgis".into(),
+            false,
+        ),
+        "pg_cron" => (
+            Some(format!("postgresql-{major}-cron")),
+            "pg_cron".into(),
+            true,
+        ),
         "timescaledb" => (
             Some(format!("postgresql-{major}-timescaledb")),
             "timescaledb".into(),
@@ -354,7 +373,11 @@ pub fn packages_for_soname(soname: &str) -> Vec<String> {
     if stem == "libz" {
         return vec!["zlib1g".into()];
     }
-    let sep = if stem.ends_with(|c: char| c.is_ascii_digit()) { "-" } else { "" };
+    let sep = if stem.ends_with(|c: char| c.is_ascii_digit()) {
+        "-"
+    } else {
+        ""
+    };
     let base = format!("{stem}{sep}{ver}");
     vec![base.clone(), format!("{base}t64")]
 }
@@ -371,19 +394,44 @@ mod tests {
             .collect();
         let e = Engine::Postgres;
         assert_eq!(pick(e, &VersionReq::Default, &v).unwrap(), "18.7");
-        assert_eq!(pick(e, &VersionReq::Major("17".into()), &v).unwrap(), "17.9");
-        assert_eq!(pick(e, &VersionReq::Exact("18.6".into()), &v).unwrap(), "18.6");
-        assert_eq!(pick(e, &VersionReq::Pre("19beta2".into()), &v).unwrap(), "19beta2");
-        let err = pick(e, &VersionReq::Major("19".into()), &v).unwrap_err().to_string();
-        assert!(err.contains("not out yet") && err.contains("19beta2"), "{err}");
+        assert_eq!(
+            pick(e, &VersionReq::Major("17".into()), &v).unwrap(),
+            "17.9"
+        );
+        assert_eq!(
+            pick(e, &VersionReq::Exact("18.6".into()), &v).unwrap(),
+            "18.6"
+        );
+        assert_eq!(
+            pick(e, &VersionReq::Pre("19beta2".into()), &v).unwrap(),
+            "19beta2"
+        );
+        let err = pick(e, &VersionReq::Major("19".into()), &v)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("not out yet") && err.contains("19beta2"),
+            "{err}"
+        );
         let err = pick(e, &VersionReq::Pre("19.0.1-rc42342".into()), &v)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("there is no postgres 19.0.1-rc42342") && err.contains("19beta2"), "{err}");
-        let err = pick(e, &VersionReq::Major("12".into()), &v).unwrap_err().to_string();
+        assert!(
+            err.contains("there is no postgres 19.0.1-rc42342") && err.contains("19beta2"),
+            "{err}"
+        );
+        let err = pick(e, &VersionReq::Major("12".into()), &v)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("18, 17"), "{err}");
-        assert_eq!(packages_for_soname("libssl.so.3"), ["libssl3", "libssl3t64"]);
-        assert_eq!(packages_for_soname("liblz4.so.1"), ["liblz4-1", "liblz4-1t64"]);
+        assert_eq!(
+            packages_for_soname("libssl.so.3"),
+            ["libssl3", "libssl3t64"]
+        );
+        assert_eq!(
+            packages_for_soname("liblz4.so.1"),
+            ["liblz4-1", "liblz4-1t64"]
+        );
         assert_eq!(packages_for_soname("libz.so.1"), ["zlib1g"]);
         assert_eq!(extension_package("pgvector", "18").1, "vector");
     }

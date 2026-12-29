@@ -76,7 +76,12 @@ impl Platform {
 
     /// Part of a build's directory name: `debian13-amd64`.
     pub fn tag(&self) -> String {
-        let version = self.version_id.split('.').take(2).collect::<Vec<_>>().join(".");
+        let version = self
+            .version_id
+            .split('.')
+            .take(2)
+            .collect::<Vec<_>>()
+            .join(".");
         format!("{}{}-{}", self.os, version, self.deb_arch())
     }
 
@@ -119,7 +124,11 @@ impl Platform {
             out
         } else {
             vec![
-                Repo::new("https://deb.debian.org/debian", &format!("{code}-updates"), "main"),
+                Repo::new(
+                    "https://deb.debian.org/debian",
+                    &format!("{code}-updates"),
+                    "main",
+                ),
                 Repo::new("https://deb.debian.org/debian", &code, "main"),
             ]
         }

@@ -291,7 +291,9 @@ pub fn deb_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     }
     let (ea, ua, ra) = split(a);
     let (eb, ub, rb) = split(b);
-    ea.cmp(&eb).then_with(|| part(ua, ub)).then_with(|| part(ra, rb))
+    ea.cmp(&eb)
+        .then_with(|| part(ua, ub))
+        .then_with(|| part(ra, rb))
 }
 
 /// Downloads a package into `dir`, checked against the index.
@@ -306,8 +308,8 @@ pub async fn fetch(pkg: &Pkg, dir: &Path) -> anyhow::Result<PathBuf> {
 /// Links that point to an absolute path are made relative to `dest`.
 pub fn unpack(deb: &Path, dest: &Path, keep: &dyn Fn(&Path) -> bool) -> anyhow::Result<()> {
     let bytes = std::fs::read(deb)?;
-    let (name, data) = data_member(&bytes)
-        .ok_or_else(|| anyhow!("{} is not a Debian package", deb.display()))?;
+    let (name, data) =
+        data_member(&bytes).ok_or_else(|| anyhow!("{} is not a Debian package", deb.display()))?;
     let reader: Box<dyn Read> = if name.ends_with(".xz") {
         let mut out = Vec::new();
         lzma_rs::xz_decompress(&mut std::io::BufReader::new(data), &mut out)
@@ -330,8 +332,15 @@ fn data_member(bytes: &[u8]) -> Option<(String, &[u8])> {
     let mut at = bytes.strip_prefix(b"!<arch>\n")?;
     while at.len() >= 60 {
         let head = &at[..60];
-        let name = std::str::from_utf8(&head[..16]).ok()?.trim().trim_end_matches('/');
-        let size: usize = std::str::from_utf8(&head[48..58]).ok()?.trim().parse().ok()?;
+        let name = std::str::from_utf8(&head[..16])
+            .ok()?
+            .trim()
+            .trim_end_matches('/');
+        let size: usize = std::str::from_utf8(&head[48..58])
+            .ok()?
+            .trim()
+            .parse()
+            .ok()?;
         let body = at.get(60..60 + size)?;
         if name.starts_with("data.tar") {
             return Some((name.to_string(), body));
@@ -362,7 +371,10 @@ pub fn unpack_tree(
             continue;
         }
         if !pm3_common::archive::safe_entry(&path) {
-            bail!("the package has an entry outside its tree: {}", path.display());
+            bail!(
+                "the package has an entry outside its tree: {}",
+                path.display()
+            );
         }
         let kind = entry.header().entry_type();
         if kind.is_dir() {
@@ -453,7 +465,17 @@ mod tests {
     fn ar_members_are_found() {
         let mut ar = b"!<arch>\n".to_vec();
         for (name, body) in [("debian-binary", &b"2.0\n"[..]), ("data.tar", &b"xyz"[..])] {
-            ar.extend(format!("{name:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n", 0, 0, 0, 644, body.len()).as_bytes());
+            ar.extend(
+                format!(
+                    "{name:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+                    0,
+                    0,
+                    0,
+                    644,
+                    body.len()
+                )
+                .as_bytes(),
+            );
             ar.extend(body);
             if body.len() % 2 == 1 {
                 ar.push(b'\n');
