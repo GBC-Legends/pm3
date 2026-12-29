@@ -30,7 +30,10 @@
 		{ feature: 'Several instances, reloaded one by one', pm3: yes('cluster: a port per instance'), pm2: yes('Node.js cluster: one shared port') },
 		{ feature: 'Scheduled jobs with history', pm3: yes('Retries, timeout, per-run logs'), pm2: text('cron_restart only') },
 		{ feature: 'Health checks', pm3: yes('HTTP, TCP, command, sd_notify'), pm2: text('wait_ready, Node.js only') },
-		{ feature: 'Crash alerts, Prometheus, long metrics history', pm3: soon('Planned for 0.8.0, free'), pm2: text('Paid (PM2 Plus)') }
+		{ feature: 'Crash alerts', pm3: yes('Telegram, Slack, webhook, free'), pm2: text('Paid (PM2 Plus)') },
+		{ feature: 'Prometheus and OpenTelemetry', pm3: yes('Endpoint or push, free'), pm2: text('Paid (PM2 Plus)') },
+		{ feature: 'Databases with backups', pm3: yes('Postgres, MySQL, MariaDB, Valkey, SQLite'), pm2: no() },
+		{ feature: 'A year of metrics history', pm3: soon('Planned for 0.8.1, free'), pm2: text('Paid (PM2 Plus)') }
 	];
 </script>
 

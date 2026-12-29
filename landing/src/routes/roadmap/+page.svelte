@@ -36,7 +36,7 @@
 			Where PM3 is, and where it is going.
 		</h1>
 		<p class="mt-4 max-w-2xl text-lg text-ink-200">
-			No dates, just order. 0.7.0 is out: projects with <code class="font-mono text-base text-white">pm3 up</code>, scheduled jobs with history, clusters with a port per instance, health checks and a short project file. Next is 0.8.0.
+			No dates, just order. 0.8.0 is out: databases in the project file with their backups and updates, alerts, and metrics for Prometheus and OpenTelemetry. Next is 0.8.1, a year of metrics.
 		</p>
 		<div class="mt-8 max-w-2xl">
 			<div class="flex h-2 overflow-hidden rounded-full bg-ink-700">

@@ -266,6 +266,104 @@ const COMPLETION_INSTALL: Record<string, string> = {
 };
 const NAME_TONES: Tone[] = ['brand', 'cyan', 'ok', 'warn'];
 const JOB_ACTIONS = ['run', 'history', 'runs', 'cancel'];
+const DB_ACTIONS = ['url', 'shell', 'rotate', 'trust', 'backup', 'backups', 'restore', 'import', 'update', 'upgrade'];
+
+type SchemaNode = { name: string; type: string; def?: string; since?: string; doc: string; children?: SchemaNode[]; example?: string };
+
+/** A part of pm3-common/src/schema.rs, for pm3 schema and pm3 explain in the demo. */
+const SCHEMA: { infra: SchemaNode[]; daemon: SchemaNode[] } = {
+	infra: [
+		{ name: 'project', type: 'string', doc: "The project's name; one per file." },
+		{
+			name: 'process',
+			type: 'string · may repeat',
+			doc: 'A program kept running.',
+			children: [
+				{ name: 'run', type: 'string', doc: 'The command: one line, split as a shell would, or the words one by one.' },
+				{ name: 'depends-on', type: 'strings', doc: 'Started after these, and stopped before them.' },
+				{ name: 'uses', type: 'strings · may repeat', since: '0.8.0', doc: "Databases it connects to: DATABASE_URL (or env=) and the engine's variables are set, and it starts after they are ready." }
+			]
+		},
+		{
+			name: 'job',
+			type: 'string · may repeat',
+			doc: 'A command run on a schedule.',
+			children: [{ name: 'schedule', type: 'string', doc: 'Cron fields, @daily and the like, or @every 15m.' }]
+		},
+		{
+			name: 'database',
+			type: 'string · may repeat',
+			since: '0.8.0',
+			doc: 'A database pm3 installs, runs, backs up and updates.',
+			example: 'database "db" {\n    engine "postgres 18"\n    backup "0 3 * * *"\n}',
+			children: [
+				{ name: 'engine', type: 'string', doc: 'postgres, mysql, mariadb, valkey or sqlite, with a version: "postgres 18".' },
+				{ name: 'memory', type: 'size', def: '128M or 256M', doc: 'The memory the engine is tuned for.' },
+				{ name: 'extensions', type: 'strings', doc: 'Postgres extensions from PGDG packages: "vector" "postgis".' },
+				{
+					name: 'update',
+					type: 'string or block',
+					def: '"0 4 * * 0"',
+					doc: 'When minor releases are installed, or "off".',
+					children: [
+						{ name: 'schedule', type: 'string', doc: 'When it looks for a newer release.' },
+						{ name: 'mode', type: 'auto | notify | off', doc: 'Install, only say, or nothing.' }
+					]
+				},
+				{
+					name: 'backup',
+					type: 'string or block · may repeat',
+					doc: 'A schedule, or a block with where copies go and how many to keep.',
+					example: 'backup {\n    schedule "0 3 * * *"\n    keep { daily 7; weekly 4 }\n    to "s3://backups/shop" access-key-env="S3_KEY" secret-key-env="S3_SECRET"\n}',
+					children: [
+						{ name: 'schedule', type: 'string', doc: 'Cron fields or @daily.' },
+						{
+							name: 'keep',
+							type: 'integer',
+							def: '7',
+							doc: 'How many to keep, or a block of daily/weekly/monthly.',
+							children: [
+								{ name: 'daily', type: 'integer', doc: 'One backup for each of the last N days.' },
+								{ name: 'weekly', type: 'integer', doc: 'One for each of the last N weeks.' },
+								{ name: 'monthly', type: 'integer', doc: 'One for each of the last N months.' }
+							]
+						},
+						{ name: 'to', type: 'string · may repeat', doc: 'A directory, s3://, ssh:// or dsync://.' },
+						{ name: 'encrypt-env', type: 'string', doc: 'A variable of ~/.pm3/.env with the key that seals each file.' }
+					]
+				}
+			]
+		}
+	],
+	daemon: [
+		{
+			name: 'notify',
+			type: 'string · may repeat',
+			since: '0.8.0',
+			doc: 'An alert channel: telegram, slack or webhook.',
+			example: 'notify "telegram" token-env="TG_TOKEN" chat="-100123"'
+		},
+		{
+			name: 'alerts',
+			type: 'block',
+			since: '0.8.0',
+			doc: 'Rules for every entity.',
+			children: [
+				{ name: 'memory', type: 'size', doc: 'Above this for a while: a notice and an alert.' },
+				{ name: 'cpu', type: 'percent', doc: 'Above this share ("90%") for a while.' },
+				{ name: 'restarts', type: 'integer', doc: 'More restarts than this in the window.' },
+				{ name: 'disk', type: 'percent', doc: 'Its data\'s disk fuller than this ("85%").' },
+				{ name: 'backup-age', type: 'duration', doc: 'No good backup for this long.' }
+			]
+		},
+		{
+			name: 'metrics',
+			type: 'block',
+			since: '0.8.0',
+			doc: 'Metrics export: prometheus, victoria, otlp.'
+		}
+	]
+};
 /** The width the demo lays tables out for, like an 80-column terminal. */
 const COLUMNS = 80;
 const MAX_INSTANCES = 1024;
@@ -1099,7 +1197,7 @@ export class Pm3Sim {
 		}
 		const rest = all.slice(i);
 
-		if (rest[0] === '--version' || rest[0] === '-V') return [line('pm3 0.7.2')];
+		if (rest[0] === '--version' || rest[0] === '-V') return [line('pm3 0.8.0')];
 		if (rest.length === 0 || rest[0] === '--help' || rest[0] === '-h' || rest[0] === 'help') {
 			const sub = rest[0] === 'help' ? rest[1] : undefined;
 			const spec = sub ? findCommand(sub) : undefined;
@@ -1247,6 +1345,23 @@ export class Pm3Sim {
 				return this.completions(args);
 			case 'update':
 				return this.update(args, opts);
+			case 'db':
+				return this.db(args);
+			case 'engines':
+				return this.engines(args);
+			case 'notify':
+				if (args[0] !== 'test') return this.missingArgs(spec, ['ACTION']);
+				return this.error(
+					report('no alert channel is set', [], [
+						'add one to ~/.pm3/pm3.kdl: notify "telegram" token-env="TG_TOKEN" chat="-100123"',
+						'put the secret in ~/.pm3/.env, then restart the daemon: sudo systemctl restart pm3-$USER'
+					])
+				);
+			case 'schema':
+				return this.schema();
+			case 'explain':
+				if (args.length !== 1) return args.length ? this.unexpected(spec, args[1]) : this.missingArgs(spec, ['PATH']);
+				return this.explainPath(args[0]);
 			case 'monit':
 				return [
 					line(t('pm3 monit opens a full-screen view: the project tree, CPU and memory charts, logs.', 'dim')),
@@ -1254,6 +1369,118 @@ export class Pm3Sim {
 				];
 		}
 		return [];
+	}
+
+	/** db.rs: the demo project has no database block, so every DB is unknown. */
+	private db(args: string[]): Line[] {
+		const [action, target] = args;
+		if (!action || !DB_ACTIONS.includes(action)) {
+			const near = action ? nearest(action, DB_ACTIONS) : undefined;
+			return [
+				line(t('error:', 'err'), action ? ` unrecognized subcommand '${action}'` : " 'pm3 db' requires a subcommand but one was not provided"),
+				...(near ? [line(''), line(`  tip: a similar subcommand exists: '`, t(near, 'ok'), `'`)] : []),
+				...(action ? [] : [line(`  [subcommands: ${DB_ACTIONS.join(', ')}, help]`)]),
+				line(''),
+				line(t('Usage:', 'bold'), ' pm3 db [OPTIONS] <COMMAND>'),
+				line(''),
+				line("For more information, try '--help'.")
+			];
+		}
+		if (!target) {
+			return [
+				line(t('error:', 'err'), ' the following required arguments were not provided:'),
+				line(t('  <DB>', 'ok')),
+				line(''),
+				line(t('Usage:', 'bold'), ` pm3 db ${action} [OPTIONS] <DB>`),
+				line(''),
+				line("For more information, try '--help'.")
+			];
+		}
+		const found = this.find(target)[0];
+		if (found) {
+			return this.error(report(`${found.name} is a ${found.kind}, not a database`, [], ['pm3 db works on a database block of infra.pm3.kdl']));
+		}
+		return this.error(
+			report(`no database '${target}'`, [], [
+				`add one to ${INFRA_FILE}: database "${target}" { engine "postgres 18" }, then pm3 up`,
+				'the demo has no server to install an engine on; see /docs/databases/databases/'
+			])
+		);
+	}
+
+	private engines(args: string[]): Line[] {
+		const action = args[0];
+		if (action === 'ls') {
+			if (this.json) return [line(JSON.stringify({ builds: [], platform: 'debian-13-x86_64' }))];
+			return [line('no engine builds yet (platform debian-13-x86_64)'), line(t('hint:', 'dim'), ' a database in infra.pm3.kdl gets its engine at pm3 up')];
+		}
+		if (action === 'gc') return [line(t('√', 'ok'), ' every build is in use; nothing removed')];
+		if (action === 'repair') return [line(t('√', 'ok'), ' every build is as it was installed')];
+		return [
+			line(t('error:', 'err'), action ? ` unrecognized subcommand '${action}'` : " 'pm3 engines' requires a subcommand but one was not provided"),
+			line('  [subcommands: ls, gc, repair, help]'),
+			line(''),
+			line(t('Usage:', 'bold'), ' pm3 engines [OPTIONS] <COMMAND>'),
+			line(''),
+			line("For more information, try '--help'.")
+		];
+	}
+
+	/** schema.rs, the part the demo knows. */
+	private schema(): Line[] {
+		if (this.json) return [line(JSON.stringify(SCHEMA))];
+		const out: Line[] = [];
+		const walk = (prefix: string, nodes: SchemaNode[], depth: number) => {
+			for (const n of nodes) {
+				out.push(this.schemaHead(n, '  '.repeat(depth), depth === 0 ? prefix + n.name : n.name));
+				out.push(line('  '.repeat(depth + 1), n.doc));
+				if (n.children) walk(prefix, n.children, depth + 1);
+			}
+		};
+		out.push(line(t('infra.pm3.kdl', 'bold')));
+		walk('', SCHEMA.infra, 1);
+		out.push(line(t('pm3.kdl', 'bold')));
+		walk('', SCHEMA.daemon, 1);
+		out.push(line(t('The demo shows a part; pm3 schema on a server lists every setting.', 'dim')));
+		return out;
+	}
+
+	private schemaHead(n: SchemaNode, indent: string, label: string): Line {
+		const meta = [n.type, n.def ? `default ${n.def}` : '', n.since ? `since ${n.since}` : ''].filter(Boolean).join(' · ');
+		return line(indent, t(label, 'brand'), '  ', t(meta, 'dim'));
+	}
+
+	private explainPath(path: string): Line[] {
+		const daemon = path.startsWith('pm3.kdl.') || path.startsWith('daemon.');
+		const words = (daemon ? path.replace(/^(pm3\.kdl|daemon)\./, '') : path).split('.');
+		let nodes = daemon ? SCHEMA.daemon : SCHEMA.infra;
+		let node: SchemaNode | undefined;
+		for (const w of words) {
+			node = nodes.find((n) => n.name === w);
+			if (!node) {
+				const near = nearest(w, nodes.map((n) => n.name));
+				const file = daemon ? 'pm3.kdl' : 'infra.pm3.kdl';
+				return this.error(
+					report(`pm3 explain ${path}`, [['because', `${file} has no '${w}'${near ? ` (did you mean '${near}'?)` : ''}; it takes: ${nodes.map((n) => n.name).join(', ')}`]], [
+						'the whole list: pm3 schema'
+					])
+				);
+			}
+			nodes = node.children ?? [];
+		}
+		if (!node) return [];
+		if (this.json) return [line(JSON.stringify(node))];
+		const out: Line[] = [this.schemaHead(node, '', path), line('  ', node.doc)];
+		if (node.children?.length) {
+			const w = Math.max(...node.children.map((c) => c.name.length));
+			out.push(line('  takes:'));
+			for (const c of node.children) out.push(line('    ', t(c.name.padEnd(w), 'brand'), '  ', c.doc));
+		}
+		if (node.example) {
+			out.push(line('  example:'));
+			for (const l of node.example.split('\n')) out.push(pre([t(`    ${l}`, 'cyan')]));
+		}
+		return out;
 	}
 
 	private targets(action: 'stop' | 'restart' | 'delete' | 'flush' | 'reset', args: string[], yes: boolean): Line[] {
@@ -3267,18 +3494,18 @@ export class Pm3Sim {
 			const [major, minor, patch] = m ? [+m[1], +m[2], +(m[3] ?? 0)] : [-1, -1, -1];
 			if (major === 0 && minor < 7) {
 				return this.error(
-					report(`pm3 ${major}.${minor}.${patch} cannot read the files pm3 0.7.2 wrote`, [], [
+					report(`pm3 ${major}.${minor}.${patch} cannot read the files pm3 0.8.0 wrote`, [], [
 						'go back to 0.6 only from a backup of ~/.pm3 taken before the update'
 					])
 				);
 			}
-			if (!(major === 0 && minor === 7 && patch <= 2)) {
+			if (!((major === 0 && minor === 7 && patch <= 2) || (major === 0 && minor === 8 && patch === 0))) {
 				return this.error(report(`there is no release ${tag}`, [], ['the releases: https://github.com/StegailoDev/pm3/releases']));
 			}
 		}
-		const url = 'https://github.com/StegailoDev/pm3/releases/tag/v0.7.2';
+		const url = 'https://github.com/StegailoDev/pm3/releases/tag/v0.8.0';
 		if (this.json) {
-			return [line(JSON.stringify({ current: '0.7.2', latest: '0.7.2', newer: false, tag: 'v0.7.2', url }))];
+			return [line(JSON.stringify({ current: '0.8.0', latest: '0.8.0', newer: false, tag: 'v0.8.0', url }))];
 		}
 		if (tag !== undefined && !opts['--check']) {
 			return [
@@ -3286,7 +3513,7 @@ export class Pm3Sim {
 				line(t('the demo has no server to install on. See ', 'dim'), t('/docs/getting-started/updating/', 'brand'))
 			];
 		}
-		return [line(t('√', 'ok'), ' pm3 0.7.2 is up to date (the latest release is v0.7.2)')];
+		return [line(t('√', 'ok'), ' pm3 0.8.0 is up to date (the latest release is v0.8.0)')];
 	}
 
 	private completions(args: string[]): Line[] {

@@ -5,6 +5,7 @@ import type { DocHeading, DocPage, DocSection, SearchEntry } from '#lib/docs-typ
 const SECTIONS: { id: string; title: string }[] = [
 	{ id: 'getting-started', title: 'Getting started' },
 	{ id: 'process-management', title: 'Process management' },
+	{ id: 'databases', title: 'Databases' },
 	{ id: 'monitoring', title: 'Logs & monitoring' },
 	{ id: 'configuration', title: 'Configuration' },
 	{ id: 'reference', title: 'Reference' }

@@ -16,7 +16,7 @@
 <section class="border-y border-ink-600 bg-ink-800/40 py-24">
 	<div class="container-custom">
 		<SectionHeading eyebrow="roadmap" title="Shipped and planned.">
-			0.7.0 brought projects with pm3 up and pm3 down, scheduled jobs with a history of every run, clusters with a port per instance, health checks and a project file where only run is required. Next come free alerts and metrics.
+			0.8.0 brought databases in the project file, with backups to S3, SSH or a directory and engine updates with a way back, free alerts to Telegram, Slack and webhooks, and metrics for Prometheus and OpenTelemetry. Next comes a year of metrics history.
 		</SectionHeading>
 		<div class="grid grid-cols-1 gap-4 {cols.length === 3 ? 'md:grid-cols-3' : cols.length === 2 ? 'md:grid-cols-2' : ''}">
 			{#each cols as col, i (col.status)}

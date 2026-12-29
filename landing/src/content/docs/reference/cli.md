@@ -94,7 +94,7 @@ A full example is under [Inspecting a process](/docs/process-management/start/#i
 
 | Command | Aliases | Description |
 | --- | --- | --- |
-| `pm3 init [FILE]` | | Write `infra.pm3.kdl` by answering five questions, show the plan, then start it. Options: `--add`, `-y`/`--yes`. See [Start with pm3 init](/docs/process-management/infra-file/#start-with-pm3-init). |
+| `pm3 init [FILE]` | | Write `infra.pm3.kdl` by answering a few questions, show the plan, then start it. It also finds the databases the project uses (from `package.json`, Python, Cargo and `.env.example`) and offers `database` blocks for them. Options: `--add`, `-y`/`--yes`. See [Start with pm3 init](/docs/process-management/infra-file/#start-with-pm3-init). |
 | `pm3 up [FILE] [OPTIONS]` | `apply` | Bring a project up as `infra.pm3.kdl` says: show the plan, then carry it out. Options: `--dry-run`, `--env NAME`, `--prune`, `--restart`, `--adopt`, `--no-wait`. See [Projects and pm3 up](/docs/process-management/projects/). |
 | `pm3 down [PROJECT]` | | Stop a project, dependents first. `--delete` also forgets it; `-f`, `--file FILE` names it by its file. Default: the project of `./infra.pm3.kdl`. |
 | `pm3 job run JOB` | | Run a job now, outside its schedule. |
@@ -104,6 +104,25 @@ A full example is under [Inspecting a process](/docs/process-management/start/#i
 
 See [Projects and pm3 up](/docs/process-management/projects/), [Jobs](/docs/process-management/jobs/) and the [infra.pm3.kdl reference](/docs/process-management/infra-file/).
 
+## Databases
+
+| Command | Description |
+| --- | --- |
+| `pm3 db url DB [--reveal]` | The address apps use, the password hidden unless `--reveal`. |
+| `pm3 db shell DB` | The engine's client (`psql`, `mysql`, `valkey-cli`, `sqlite3`) as the application. |
+| `pm3 db rotate DB` | A new password; the processes that use the database restart one at a time. |
+| `pm3 db trust DB` | Accept the changed files of the database's engine build. |
+| `pm3 db backup DB [--name BLOCK]` | Make a backup now. |
+| `pm3 db backups DB` | The backups: when, how big, where they went. |
+| `pm3 db restore DB [ID] [--from TARGET] [--yes]` | Restore the newest backup, or `ID`; stops what uses the database meanwhile. |
+| `pm3 db import DB --from URL \| --from-file FILE` | Data from another database or a dump file. |
+| `pm3 db update DB [--now]` | A newer release of the engine's major version: show it, or install it now. |
+| `pm3 db upgrade DB --to MAJOR \| --finish [--yes]` | Move the data to another major version; `--finish` drops the copy kept from before. |
+| `pm3 engines ls` / `gc` / `repair [BUILD]` | The engine builds: list them, remove unused ones, install changed ones again. |
+| `pm3 logs DB --backup [BLOCK]` | A database's backup log. |
+
+See [Databases](/docs/databases/databases/), [Backups](/docs/databases/backups/) and [Updates and upgrades](/docs/databases/updates/).
+
 ## Logs and monitoring
 
 | Command | Aliases | Description |
@@ -111,7 +130,8 @@ See [Projects and pm3 up](/docs/process-management/projects/), [Jobs](/docs/proc
 | `pm3 logs [TARGET...]` | | Print recent lines and follow new output, or search the files and archives with `--since` and `--grep`. See [Logs](/docs/monitoring/logs/). |
 | `pm3 flush [TARGET...]` | `clear` | Empty log files. All processes when no target is given. |
 | `pm3 monit` | `monitor` | Open the [terminal monitor](/docs/monitoring/monit/). |
-| `pm3 metrics TARGET [--since SECS]` | | Print recent CPU and memory samples for one process. |
+| `pm3 metrics TARGET [--since SECS]` | | Print recent CPU and memory samples for one process. See also [Metrics export](/docs/monitoring/metrics-export/). |
+| `pm3 notify test` | | Send a test message to every channel of `~/.pm3/pm3.kdl`. See [Alerts](/docs/monitoring/alerts/). |
 
 ### pm3 logs options
 
@@ -167,7 +187,9 @@ The daemon records one sample per second and keeps 24 hours of history in `~/.pm
 | --- | --- | --- |
 | `pm3 save` | `dump` | Save each process to `~/.pm3/configs/NAME.kdl`. |
 | `pm3 revive` | `resurrect` | Replace the current list with the saved one. Changes nothing if any file is invalid. |
-| `pm3 check [FILES...]` | | Check the saved files, or an `infra.pm3.kdl`, without the daemon. Default: every `~/.pm3/configs/*.kdl`. `--effective [FILE]` prints a project file with every setting it will use. |
+| `pm3 check [FILES...]` | | Check the saved files, or an `infra.pm3.kdl`, without the daemon. Default: every `~/.pm3/configs/*.kdl`. `--effective [FILE]` prints a project file with every setting it will use. With `--json`, each problem has its line, code, hint and, where there is one, the fix. |
+| `pm3 schema [--json]` | | Every block and setting of the project file and of `pm3.kdl`: values, defaults, the version that added it. |
+| `pm3 explain PATH` | | One setting, such as `database.backup.keep` or `pm3.kdl.alerts`, with an example. Works without the daemon or the network. |
 
 See [Save and revive](/docs/process-management/save-and-revive/).
 
