@@ -259,6 +259,27 @@ pub enum DbCommand {
     Backups(DbArgs),
     /// Restore a backup (the newest, or ID): stops what uses the database meanwhile
     Restore(DbRestoreArgs),
+    /// Data from another database (--from URL) or a dump file (--from-file)
+    Import(DbImportArgs),
+}
+
+#[derive(Args, Debug)]
+#[command(group(clap::ArgGroup::new("source").required(true).args(["from", "from_file"])))]
+pub struct DbImportArgs {
+    /// The database: name or id
+    pub db: String,
+    /// postgres://… or mysql://… to read with pm3's dump tool
+    #[arg(long, value_name = "URL")]
+    pub from: Option<String>,
+    /// A dump: SQL, a pg_dump custom/tar file, a sqlite file, an .rdb (.gz/.zst too)
+    #[arg(long, value_name = "FILE")]
+    pub from_file: Option<PathBuf>,
+    /// The database inside to import into (default: the first)
+    #[arg(long)]
+    pub database: Option<String>,
+    /// Do not ask first
+    #[arg(long, short)]
+    pub yes: bool,
 }
 
 #[derive(Args, Debug)]
@@ -752,6 +773,9 @@ fn dispatch(cmd: Commands) -> Result<()> {
         Commands::Db(DbCommand::Trust(a)) => tcp_connector::db::trust(a.db),
         Commands::Db(DbCommand::Backup(a)) => tcp_connector::db::backup(a.db, a.name),
         Commands::Db(DbCommand::Backups(a)) => tcp_connector::db::backups(a.db),
+        Commands::Db(DbCommand::Import(a)) => {
+            tcp_connector::db::import(a.db, a.from, a.from_file, a.database, a.yes)
+        }
         Commands::Db(DbCommand::Restore(a)) => {
             tcp_connector::db::restore(a.db, a.id, a.from, a.yes)
         }

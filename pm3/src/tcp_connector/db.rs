@@ -352,3 +352,89 @@ pub fn restore(target: String, id: Option<String>, from: Option<String>, yes: bo
     }
     result
 }
+
+/// `pm3 db import`: stops what uses the database, makes a safety backup
+/// (when the database has backup blocks), imports, starts them again.
+pub fn import(
+    target: String,
+    from: Option<String>,
+    file: Option<std::path::PathBuf>,
+    database: Option<String>,
+    yes: bool,
+) -> Result<()> {
+    let source = match (&from, &file) {
+        (Some(u), _) => u.clone(),
+        (None, Some(f)) => {
+            let abs = std::fs::canonicalize(f)
+                .map_err(|e| ErrorReport::new(format!("{}: {e}", f.display())))?;
+            format!("file:{}", abs.display())
+        }
+        _ => return Err(ErrorReport::new("give --from URL or --from-file FILE")),
+    };
+    let shown = match &from {
+        Some(u) => redact(u),
+        None => source.trim_start_matches("file:").to_string(),
+    };
+    let v = ask(DbAction::Backups, &target, false)?;
+    let users: Vec<String> = serde_json::from_value(v["users"].clone()).unwrap_or_default();
+    let engine = text(&v, "engine");
+    if !yes {
+        let mut q = format!("import {shown} into {target}, replacing what the dump replaces?");
+        if !users.is_empty() {
+            q = format!("{q} ({} stop meanwhile)", users.join(", "));
+        }
+        confirm(&q)?;
+    }
+    if !users.is_empty() {
+        send_command(Command::Stop {
+            targets: users.clone(),
+        })?;
+        println!("{} stopped {}", ui::ok_mark(), users.join(", "));
+    }
+    let result = (|| -> Result<()> {
+        // A safety copy of what is there now, when it has a backup block.
+        if let Ok(s) = ask(DbAction::Backup, &target, false)
+            && s["record"]["ok"].as_bool().unwrap_or(false)
+        {
+            println!(
+                "{} safety backup {}",
+                ui::ok_mark(),
+                text(&s["record"], "id")
+            );
+        }
+        let valkey = engine == "valkey";
+        if valkey {
+            send_command(Command::Stop {
+                targets: vec![target.clone()],
+            })?;
+        }
+        let r = ask_from(DbAction::Import, &target, false, database, Some(source));
+        if valkey {
+            send_command(Command::Restart {
+                targets: vec![target.clone()],
+            })?;
+            wait_healthy(&target);
+        }
+        let r = r?;
+        println!("{} {}: {}", ui::ok_mark(), target, text(&r, "note"));
+        Ok(())
+    })();
+    if !users.is_empty() {
+        send_command(Command::Restart {
+            targets: users.clone(),
+        })?;
+        println!("{} started {}", ui::ok_mark(), users.join(", "));
+    }
+    result
+}
+
+/// The URL without its password.
+fn redact(url: &str) -> String {
+    match (url.find("://"), url.rfind('@')) {
+        (Some(s), Some(at)) if at > s => match url[s + 3..at].split_once(':') {
+            Some((user, _)) => format!("{}{user}:***{}", &url[..s + 3], &url[at..]),
+            None => url.to_string(),
+        },
+        _ => url.to_string(),
+    }
+}

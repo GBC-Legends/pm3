@@ -86,8 +86,25 @@ pub async fn run(
                 "lines": &lines[from..],
             })
         }
+        #[cfg(feature = "backups")]
+        DbAction::Import => {
+            let rt = runtime(&name)?;
+            let from = from.ok_or_else(|| anyhow!("import needs --from or --from-file"))?;
+            let note = match from.strip_prefix("file:") {
+                Some(f) => {
+                    super::import::import(&rt, None, Some(std::path::Path::new(f)), arg.as_deref())
+                        .await?
+                }
+                None => super::import::import(&rt, Some(&from), None, arg.as_deref()).await?,
+            };
+            json!({ "name": name, "note": note, "engine": rt.engine })
+        }
         #[cfg(not(feature = "backups"))]
-        DbAction::Backup | DbAction::Backups | DbAction::Restore | DbAction::BackupLog => {
+        DbAction::Backup
+        | DbAction::Backups
+        | DbAction::Restore
+        | DbAction::BackupLog
+        | DbAction::Import => {
             let _ = (arg, from);
             bail!("this pm3 was built without backups (cargo feature backups)")
         }

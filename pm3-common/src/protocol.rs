@@ -167,6 +167,9 @@ pub enum DbAction {
     Restore,
     /// The end of `backup.log` of a block (`arg`; none: the first block).
     BackupLog,
+    /// Data from elsewhere: `from` is a URL or `file:PATH`; `arg` the
+    /// database inside (none: the first).
+    Import,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

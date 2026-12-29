@@ -24,6 +24,8 @@
 #[cfg(feature = "backups")]
 pub mod backup;
 pub mod commands;
+#[cfg(feature = "backups")]
+mod import;
 mod mysql;
 mod postgres;
 #[cfg(feature = "backups")]
