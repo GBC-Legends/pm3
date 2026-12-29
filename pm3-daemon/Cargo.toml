@@ -17,7 +17,12 @@ serde_json.workspace = true
 # HTTP metrics/logs API: kept in the tree but compiled out unless `--features http-api`.
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"], optional = true }
 tower-http = { version = "0.6", default-features = false, features = ["cors"], optional = true }
-zstd = { version = "0.13", default-features = false, optional = true }
+# zstd: Ubuntu packages and backups; xz: Debian packages (pure Rust).
+zstd = { version = "0.13", default-features = false }
+lzma-rs = "0.3"
+blake3 = "1"
+tar.workspace = true
+dsync-core.workspace = true
 bytes = { version = "1.0", optional = true }
 tokio-stream = { version = "0.1", optional = true }
 dotenvy = "0.15"
@@ -31,7 +36,7 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 default = ["backups"]
 backups = ["pm3-common/backups"]
 # Unauthenticated loopback HTTP API (metrics, log streaming). Off by default.
-http-api = ["dep:axum", "dep:tower-http", "dep:zstd", "dep:bytes", "dep:tokio-stream"]
+http-api = ["dep:axum", "dep:tower-http", "dep:bytes", "dep:tokio-stream"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
