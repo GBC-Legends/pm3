@@ -56,7 +56,7 @@ pub enum Mode {
 }
 
 /// Settings of every kind.
-const COMMON: &[&str] = &[
+pub(crate) const COMMON: &[&str] = &[
     "run",
     "exec",
     "args",
@@ -293,20 +293,7 @@ impl Ctx<'_> {
         };
         let check = Health::parse_spec(spec).map_err(|e| self.err(node, format!("health: {e}")))?;
         let mut h = Health::new(check);
-        let keys = [
-            "interval",
-            "timeout",
-            "retries",
-            "passes",
-            "start-period",
-            "start-interval",
-            "method",
-            "expect-status",
-            "body-regex",
-            "headers",
-            "max-response",
-            "on-unhealthy",
-        ];
+        let keys = HEALTH_KEYS;
         let mut seen = std::collections::HashSet::new();
         for child in node.children().map(|c| c.nodes()).unwrap_or_default() {
             let key = child.name().value();
@@ -811,6 +798,48 @@ const DATABASE_COMMON: &[&str] = &[
     "depends-on",
     "alerts",
 ];
+/// The children of a `health` block.
+pub(crate) const HEALTH_KEYS: [&str; 12] = [
+    "interval",
+    "timeout",
+    "retries",
+    "passes",
+    "start-period",
+    "start-interval",
+    "method",
+    "expect-status",
+    "body-regex",
+    "headers",
+    "max-response",
+    "on-unhealthy",
+];
+pub(crate) const BUILD_KEYS: &[&str] = &[
+    "source",
+    "patch",
+    "configure",
+    "cmake-options",
+    "env",
+    "jobs",
+];
+pub(crate) const TLS_KEYS: &[&str] = &["cert", "key"];
+pub(crate) const UPDATE_KEYS: &[&str] = &["schedule", "mode", "backup"];
+pub(crate) const BACKUP_KEYS: &[&str] = &[
+    "schedule",
+    "timezone",
+    "format",
+    "compress",
+    "keep",
+    "keep-local",
+    "to",
+    "encrypt-env",
+    "verify",
+    "run",
+    "restore",
+    "before",
+    "after",
+    "timeout",
+    "jobs",
+];
 /// Settings that may be given more than once.
 const REPEATABLE: &[&str] = &["extension", "backup", "uses"];
 
@@ -936,19 +965,7 @@ impl Ctx<'_> {
                 }
                 let mut b = Build::default();
                 let mut source = false;
-                for n in self.sub_block(
-                    child,
-                    &[
-                        "source",
-                        "patch",
-                        "configure",
-                        "cmake-options",
-                        "env",
-                        "jobs",
-                    ],
-                    &["patch", "env"],
-                    "build",
-                )? {
+                for n in self.sub_block(child, BUILD_KEYS, &["patch", "env"], "build")? {
                     match n.name().value() {
                         "source" => {
                             source = true;
@@ -1071,7 +1088,7 @@ impl Ctx<'_> {
                     ([], Some(_)) => {
                         let mut cert = None;
                         let mut key = None;
-                        for n in self.sub_block(child, &["cert", "key"], &[], "tls")? {
+                        for n in self.sub_block(child, TLS_KEYS, &[], "tls")? {
                             let p = PathBuf::from(self.string(n)?);
                             if n.name().value() == "cert" {
                                 cert = Some(p);
@@ -1125,9 +1142,7 @@ impl Ctx<'_> {
                         db.update.schedule = v.as_string().unwrap_or_default().to_string();
                     }
                     ([], Some(_)) => {
-                        for n in
-                            self.sub_block(child, &["schedule", "mode", "backup"], &[], "update")?
-                        {
+                        for n in self.sub_block(child, UPDATE_KEYS, &[], "update")? {
                             match n.name().value() {
                                 "schedule" => db.update.schedule = self.string(n)?,
                                 "mode" => {
@@ -1187,28 +1202,7 @@ impl Ctx<'_> {
         let mut b = Backup::new(String::new());
         b.name = head;
         let mut schedule = false;
-        for n in self.sub_block(
-            node,
-            &[
-                "schedule",
-                "timezone",
-                "format",
-                "compress",
-                "keep",
-                "keep-local",
-                "to",
-                "encrypt-env",
-                "verify",
-                "run",
-                "restore",
-                "before",
-                "after",
-                "timeout",
-                "jobs",
-            ],
-            &["to"],
-            "backup",
-        )? {
+        for n in self.sub_block(node, BACKUP_KEYS, &["to"], "backup")? {
             match n.name().value() {
                 "schedule" => {
                     schedule = true;

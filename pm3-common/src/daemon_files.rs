@@ -80,7 +80,7 @@ pub struct Settings {
     pub alerts: crate::watch::AlertRules,
 }
 
-const KEYS: &[&str] = &[
+pub(crate) const KEYS: &[&str] = &[
     "port",
     "api-ip",
     "api-port",

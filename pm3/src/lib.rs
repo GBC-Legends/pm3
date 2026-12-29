@@ -5,8 +5,8 @@ mod utils;
 
 use crate::tcp_connector::Result;
 use crate::tcp_connector::{
-    apply, batch, check, describe, export, import, init, logs, metrics, monitor, project, start,
-    status,
+    apply, batch, check, describe, export, import, init, logs, metrics, monitor, project, schema,
+    start, status,
 };
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use pm3_common::protocol::{Command, ErrorReport};
@@ -106,6 +106,10 @@ pub enum Commands {
     Export(ExportArgs),
     /// Check the saved definitions (or an infra.pm3.kdl) without the daemon
     Check(CheckArgs),
+    /// What infra.pm3.kdl and pm3.kdl take: every node, value and default (--json for tools)
+    Schema,
+    /// One node of the files explained: pm3 explain database.backup.to
+    Explain(ExplainArgs),
     /// Move processes from PM2 to pm3, one at a time
     Import(ImportArgs),
     /// Live dashboard: processes, CPU/RAM charts and logs
@@ -496,6 +500,12 @@ pub struct ExportArgs {
     /// Write every setting, also those that have their default
     #[arg(long)]
     pub full: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct ExplainArgs {
+    /// A dotted path: process.health, database.backup.to, pm3.kdl.notify
+    pub path: String,
 }
 
 #[derive(Args, Debug)]
@@ -897,6 +907,8 @@ fn dispatch(cmd: Commands) -> Result<()> {
             only: a.only,
         }),
         Commands::Check(a) => check::run(a.files, a.effective),
+        Commands::Schema => schema::print(),
+        Commands::Explain(a) => schema::explain(&a.path),
         Commands::Import(a) => import::run(import::ImportOptions {
             apps: a.apps,
             dry_run: a.dry_run,

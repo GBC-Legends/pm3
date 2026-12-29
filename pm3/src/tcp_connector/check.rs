@@ -85,7 +85,9 @@ pub fn run(files: Vec<PathBuf>, effective: bool) -> Result<()> {
                 }
                 Err(e) => {
                     failed += 1;
-                    results.push(serde_json::json!({ "file": path, "ok": false, "error": e }));
+                    results.push(serde_json::json!({
+                        "file": path, "ok": false, "error": e, "problems": problems(&e),
+                    }));
                     if !ui::json() {
                         println!("{}", ui::render_error(&e));
                     }
@@ -217,4 +219,82 @@ fn print_effective(files: Vec<PathBuf>) -> Result<()> {
         println!("{}", serde_json::json!({ "ok": true, "files": out }));
     }
     Ok(())
+}
+
+/// Each problem of a project file for tools: `{line, code, text, hint,
+/// fix}`, where `fix` is a replacement on that line when pm3 knows one.
+fn problems(e: &ErrorReport) -> Vec<serde_json::Value> {
+    let lines: Vec<(Option<usize>, &str)> = e
+        .details
+        .iter()
+        .filter_map(|(k, v)| {
+            let n = k.strip_prefix("line ")?.parse().ok()?;
+            Some((Some(n), v.as_str()))
+        })
+        .collect();
+    let lines = if lines.is_empty() {
+        vec![(None, e.message.as_str())]
+    } else {
+        lines
+    };
+    lines
+        .into_iter()
+        .map(|(line, text)| {
+            // `...; it takes: a, b` or `...; a process takes: a, b`.
+            let (text, takes) = match text.find(" takes: ") {
+                Some(i) => match text[..i].rfind("; ") {
+                    Some(j) => (&text[..j], Some(&text[i + " takes: ".len()..])),
+                    None => (text, None),
+                },
+                None => (text, None),
+            };
+            let quoted = |after: &str| -> Option<String> {
+                let rest = text.split(after).nth(1)?;
+                let rest = rest.strip_prefix('\'')?;
+                Some(rest.split('\'').next()?.to_string())
+            };
+            let code = if text.starts_with("unknown setting") {
+                "unknown-setting"
+            } else if text.contains("is given twice") {
+                "duplicate"
+            } else if text.contains("does not exist") || text.contains("not found") {
+                "missing"
+            } else if text.starts_with("Unexpected") || text.contains("expected") {
+                "syntax"
+            } else {
+                "invalid"
+            };
+            let fix = match (quoted("unknown setting "), quoted("did you mean ")) {
+                (Some(from), Some(to)) => {
+                    serde_json::json!({ "line": line, "replace": from, "with": to })
+                }
+                _ => serde_json::Value::Null,
+            };
+            let hint = takes
+                .map(|t| format!("it takes: {t}"))
+                .or_else(|| e.hints.first().cloned());
+            serde_json::json!({
+                "line": line, "code": code, "text": text, "hint": hint, "fix": fix,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn problems_carry_a_fix() {
+        let e = ErrorReport::new("infra.pm3.kdl is not valid (1 problem)").detail(
+            "line 9",
+            "unknown setting 'shedule' in backup (did you mean 'schedule'?); it takes: schedule, timezone",
+        );
+        let p = problems(&e);
+        assert_eq!(p[0]["line"], 9);
+        assert_eq!(p[0]["code"], "unknown-setting");
+        assert_eq!(p[0]["fix"]["replace"], "shedule");
+        assert_eq!(p[0]["fix"]["with"], "schedule");
+        assert_eq!(p[0]["hint"], "it takes: schedule, timezone");
+    }
 }

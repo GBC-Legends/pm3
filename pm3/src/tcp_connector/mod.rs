@@ -15,6 +15,7 @@ pub mod metrics;
 pub mod monitor;
 pub mod notify;
 pub mod project;
+pub mod schema;
 pub mod start;
 pub mod status;
 pub mod update;
