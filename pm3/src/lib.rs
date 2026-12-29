@@ -276,6 +276,9 @@ pub struct DbRestoreArgs {
     pub db: String,
     /// The backup id from pm3 db backups, or latest
     pub id: Option<String>,
+    /// Take the backup from one of its `to`: its URL, or s3, ssh, dsync, local
+    #[arg(long, value_name = "TO")]
+    pub from: Option<String>,
     /// Do not ask first
     #[arg(long, short)]
     pub yes: bool,
@@ -749,7 +752,9 @@ fn dispatch(cmd: Commands) -> Result<()> {
         Commands::Db(DbCommand::Trust(a)) => tcp_connector::db::trust(a.db),
         Commands::Db(DbCommand::Backup(a)) => tcp_connector::db::backup(a.db, a.name),
         Commands::Db(DbCommand::Backups(a)) => tcp_connector::db::backups(a.db),
-        Commands::Db(DbCommand::Restore(a)) => tcp_connector::db::restore(a.db, a.id, a.yes),
+        Commands::Db(DbCommand::Restore(a)) => {
+            tcp_connector::db::restore(a.db, a.id, a.from, a.yes)
+        }
         Commands::Delete(a) => batch::run_targets("delete", a.targets, a.yes),
         Commands::Flush(a) => batch::run_targets("flush", a.targets, false),
         Commands::Reset(a) => batch::run_targets("reset", a.targets, false),

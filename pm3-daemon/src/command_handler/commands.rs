@@ -92,6 +92,7 @@ pub enum RunnerCommand {
         target: String,
         reveal: bool,
         arg: Option<String>,
+        from: Option<String>,
         reply: oneshot::Sender<anyhow::Result<String>>,
     },
 }

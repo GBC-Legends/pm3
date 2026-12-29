@@ -439,6 +439,7 @@ impl ProcessRunner {
         target: String,
         reveal: bool,
         arg: Option<String>,
+        from: Option<String>,
         reply: oneshot::Sender<anyhow::Result<String>>,
     ) {
         let copies = self.find(&target).await;
@@ -467,7 +468,7 @@ impl ProcessRunner {
             }
         }
         tokio::spawn(async move {
-            let result = crate::databases::commands::run(action, &cfg, reveal, arg)
+            let result = crate::databases::commands::run(action, &cfg, reveal, arg, from)
                 .await
                 .and_then(|out| {
                     let mut v: serde_json::Value = serde_json::from_str(&out)?;

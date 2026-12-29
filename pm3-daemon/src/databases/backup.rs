@@ -54,6 +54,9 @@ pub struct Record {
     /// Still on the local disk.
     #[serde(default = "yes")]
     pub local: bool,
+    /// Sealed with `encrypt-env`: the files end in `.enc`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub encrypted: bool,
 }
 
 fn yes() -> bool {
@@ -234,6 +237,7 @@ pub async fn run(rt: &Runtime, block: &Backup) -> anyhow::Result<Record> {
         error: None,
         sent: Vec::new(),
         local: true,
+        encrypted: block.encrypt_env.is_some(),
     };
     let out = dir(rt);
     std::fs::create_dir_all(&out)?;
@@ -265,6 +269,25 @@ pub async fn run(rt: &Runtime, block: &Backup) -> anyhow::Result<Record> {
             .err()
             .map(|e| format!("{e:#}")),
     };
+    // The key first: a backup that cannot be sealed is not made at all.
+    let key = match &block.encrypt_env {
+        Some(var) => match seal_key(var) {
+            Ok(k) => Some(k),
+            Err(e) => {
+                record.error = Some(format!("{e:#}"));
+                None
+            }
+        },
+        None => None,
+    };
+    let refused = refused.or_else(|| record.error.clone());
+    let refused = match (&refused, &block.before) {
+        (None, Some(before)) => hook(rt, block, "before", before, None, None)
+            .await
+            .err()
+            .map(|e| format!("{e:#}; the backup is not made")),
+        _ => refused,
+    };
     if let Some(why) = refused {
         record.error = Some(why);
     } else {
@@ -277,6 +300,17 @@ pub async fn run(rt: &Runtime, block: &Backup) -> anyhow::Result<Record> {
             }
             Ok(Err(e)) => record.error = Some(format!("{e:#}")),
             Err(_) => record.error = Some(format!("took longer than {}s", timeout.as_secs())),
+        }
+        if record.ok
+            && let Some(k) = &key
+            && let Err(e) = seal_files(&out, &mut record.files, k).await
+        {
+            for f in &record.files {
+                let _ = std::fs::remove_file(out.join(&f.name));
+            }
+            record.files.clear();
+            record.ok = false;
+            record.error = Some(format!("encryption: {e:#}"));
         }
     }
     for f in &record.files {
@@ -315,6 +349,14 @@ pub async fn run(rt: &Runtime, block: &Backup) -> anyhow::Result<Record> {
         }
         record.local = false;
         log(rt, block, "the disk is full: the local copy is removed");
+    }
+    if let Some(after) = &block.after {
+        let file = record.files.first().map(|f| out.join(&f.name));
+        let status = if record.ok { "ok" } else { "failed" };
+        if let Err(e) = hook(rt, block, "after", after, file.as_deref(), Some(status)).await {
+            // It reports; the backup stands.
+            log(rt, block, &format!("after: {e:#}"));
+        }
     }
     all.push(record.clone());
     keep_local(rt, block, &mut all)?;
@@ -384,6 +426,138 @@ pub fn drop_sent(rt: &Runtime) -> u64 {
     freed
 }
 
+/// `'it''s'` for sh.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// The value of `encrypt-env`, from `~/.pm3/.env` or the daemon's environment.
+fn seal_key(var: &str) -> anyhow::Result<String> {
+    crate::alerts::secret(var)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| anyhow!("encrypt-env \"{var}\": {var} is not set; put it in ~/.pm3/.env"))
+}
+
+/// Runs a command of a block (`run`, `restore`, `before`, `after`): in the
+/// project's directory, as the database's account, with the database's
+/// variables and `PM3_BACKUP_*`; its output goes to `backup.log`.
+async fn hook(
+    rt: &Runtime,
+    block: &Backup,
+    what: &str,
+    command: &str,
+    file: Option<&Path>,
+    status: Option<&str>,
+) -> anyhow::Result<()> {
+    let text = command
+        .replace(
+            "{file}",
+            &file
+                .map(|f| sh_quote(&f.to_string_lossy()))
+                .unwrap_or_default(),
+        )
+        .replace("{status}", status.unwrap_or(""));
+    let mut cmd = tokio::process::Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(&text)
+        .env_clear()
+        .envs(&rt.env)
+        .current_dir(&rt.project_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut path = String::from("/usr/local/bin:/usr/bin:/bin");
+    if let Some(b) = &rt.build {
+        path = format!("{}:{path}", b.bin.display());
+    }
+    cmd.env("PATH", path).env("HOME", &rt.state);
+    if let Ok(c) = super::connection(&rt.project, &rt.name) {
+        cmd.envs(c.vars(None));
+    }
+    if let Some(f) = file {
+        cmd.env("PM3_BACKUP_FILE", f)
+            .env("PM3_BACKUP_DIR", f.parent().unwrap_or(Path::new("/")))
+            .env(
+                "PM3_BACKUP_NAME",
+                f.file_name().unwrap_or_default().to_string_lossy().as_ref(),
+            );
+    }
+    if let Some(st) = status {
+        cmd.env("PM3_BACKUP_STATUS", st);
+    }
+    #[cfg(unix)]
+    if rt.owner.switch {
+        cmd.uid(rt.owner.uid).gid(rt.owner.gid);
+    }
+    log(rt, block, &format!("{what}: {text}"));
+    let timeout = std::time::Duration::from_millis(
+        block
+            .timeout_ms
+            .unwrap_or(pm3_common::database::DEFAULT_BACKUP_TIMEOUT_MS),
+    );
+    let child = cmd.spawn().with_context(|| {
+        format!(
+            "{what}: cannot run it in {} as {}",
+            rt.project_dir.display(),
+            rt.owner.name
+        )
+    })?;
+    let o = tokio::time::timeout(timeout, child.wait_with_output())
+        .await
+        .map_err(|_| anyhow!("{what} took longer than {}s", timeout.as_secs()))??;
+    for line in String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .chain(String::from_utf8_lossy(&o.stderr).lines())
+    {
+        log(rt, block, &format!("  {line}"));
+    }
+    if !o.status.success() {
+        bail!(
+            "{what} exited with {}",
+            o.status
+                .code()
+                .map_or("a signal".to_string(), |c| format!("code {c}"))
+        );
+    }
+    Ok(())
+}
+
+/// A directory the database's account may write to, for a `run` command.
+fn handoff_dir(rt: &Runtime, out: &Path, id: &str) -> anyhow::Result<PathBuf> {
+    let d = out.join(format!(".run-{id}"));
+    std::fs::create_dir_all(&d)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700))?;
+        if rt.owner.switch {
+            std::os::unix::fs::chown(&d, Some(rt.owner.uid), Some(rt.owner.gid))?;
+            // The account passes through the backups dir to reach it.
+            std::fs::set_permissions(out, std::fs::Permissions::from_mode(0o711))?;
+        }
+    }
+    Ok(d)
+}
+
+/// Seals every file of a run in place: `x.sql.zst` → `x.sql.zst.enc`.
+async fn seal_files(out: &Path, files: &mut [FileRec], secret: &str) -> anyhow::Result<()> {
+    for f in files.iter_mut() {
+        let src = out.join(&f.name);
+        let name = format!("{}{}", f.name, super::seal::SUFFIX);
+        let dest = out.join(&name);
+        let part = out.join(format!(".{name}.part"));
+        let (s2, p2, k2) = (src.clone(), part.clone(), secret.to_string());
+        tokio::task::spawn_blocking(move || super::seal::seal_file(&s2, &p2, &k2)).await??;
+        std::fs::rename(&part, &dest)?;
+        let _ = std::fs::remove_file(&src);
+        f.size = std::fs::metadata(&dest)?.len();
+        f.sha256 = pm3_common::net::sha256_file(&dest)?;
+        f.name = name;
+    }
+    Ok(())
+}
+
 fn stamp(at: i64) -> String {
     let c = pm3_common::time::at_offset(at, 0);
     format!(
@@ -410,11 +584,25 @@ async fn make(
     id: &str,
     out: &Path,
 ) -> anyhow::Result<Vec<FileRec>> {
-    if block.run.is_some() {
-        bail!("run \"…\" backups come in a later pm3; use format");
-    }
     let base = base(rt, block, id);
     let mut files = Vec::new();
+    if let Some(command) = &block.run {
+        let hand = handoff_dir(rt, out, id)?;
+        let file = hand.join(format!("{base}.out"));
+        let r = hook(rt, block, "run", command, Some(&file), None).await;
+        let made = match r {
+            Ok(()) => {
+                let name = format!("{base}.out{}", compress.suffix());
+                copy_in(&file, &out.join(&name), compress)
+                    .await
+                    .map_err(|e| anyhow!("run: {e:#} (it must write {{file}})"))
+            }
+            Err(e) => Err(e),
+        };
+        let _ = std::fs::remove_dir_all(&hand);
+        files.push(made?);
+        return Ok(files);
+    }
     match (rt.engine, format) {
         (Engine::Postgres, "custom" | "sql" | "tar") => {
             let major: u32 = rt
@@ -455,7 +643,59 @@ async fn make(
                 files.push(capture(cmd, &out.join(&name), ours).await?);
             }
         }
-        (Engine::Postgres, f) => bail!("postgres backups in format {f} come in a later pm3"),
+        (Engine::Postgres, "directory") => {
+            // pg_dump writes a directory with several jobs, each table
+            // compressed by itself; pm3 keeps it as one tar.
+            for db in app_databases(&rt.settings, &rt.project) {
+                let hand = handoff_dir(rt, out, &format!("{id}-{db}"))?;
+                let dump_dir = hand.join("dump");
+                let mut cmd = rt.tool("pg_dump")?;
+                cmd.arg("-h")
+                    .arg(rt.run_dir())
+                    .args(["-p", &rt.port.unwrap_or(5432).to_string()])
+                    .args(["-U", &rt.owner.name, "-d", &db, "-Fd"])
+                    .arg(format!("-j{}", block.jobs.unwrap_or(2).max(1)))
+                    .arg("-f")
+                    .arg(&dump_dir)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::piped());
+                let major: u32 = rt
+                    .build
+                    .as_ref()
+                    .and_then(|b| b.version.split('.').next()?.parse().ok())
+                    .unwrap_or(16);
+                match compress {
+                    Compress::None => cmd.arg("--compress=0"),
+                    Compress::Zstd { level } if major >= 16 => {
+                        cmd.arg(format!("--compress=zstd:{level}"))
+                    }
+                    Compress::Zstd { .. } => cmd.arg("--compress=6"),
+                    Compress::Gzip { level } => cmd.arg(format!("--compress={level}")),
+                };
+                let o = cmd.output().await.context("pg_dump")?;
+                let made = if o.status.success() {
+                    let name = format!("{base}-{db}.dir.tar");
+                    let tar_part = hand.join("dump.tar");
+                    let (d2, t2) = (dump_dir.clone(), tar_part.clone());
+                    let packed = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                        let mut b = tar::Builder::new(std::fs::File::create(&t2)?);
+                        b.append_dir_all(".", &d2)?;
+                        b.into_inner()?.sync_all()?;
+                        Ok(())
+                    })
+                    .await?;
+                    match packed {
+                        Ok(()) => copy_in(&tar_part, &out.join(&name), Compress::None).await,
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    Err(anyhow!("{}", String::from_utf8_lossy(&o.stderr).trim()))
+                };
+                let _ = std::fs::remove_dir_all(&hand);
+                files.push(made?);
+            }
+        }
+        (Engine::Postgres, f) => bail!("postgres has no backup format {f}"),
         (Engine::Mysql | Engine::Mariadb, "sql") => {
             // One transaction's view of InnoDB; routines, triggers, events.
             for db in app_databases(&rt.settings, &rt.project) {
@@ -828,9 +1068,11 @@ fn keep_local(rt: &Runtime, block: &Backup, all: &mut [Record]) -> anyhow::Resul
 /// Restores run `id` (or the newest good one) into the running database.
 /// postgres: `pg_restore --clean` / `psql`; sqlite: the file is replaced
 /// (the caller stopped what uses it); valkey: the caller stops the server,
-/// this puts `dump.rdb` in place.
-pub async fn restore(rt: &Runtime, id: Option<&str>) -> anyhow::Result<String> {
+/// this puts `dump.rdb` in place. `from` takes the files from a `to` of the
+/// block instead of this disk.
+pub async fn restore(rt: &Runtime, id: Option<&str>, from: Option<&str>) -> anyhow::Result<String> {
     let all = records(&rt.state);
+    let sent_ok = |r: &Record| r.sent.iter().any(|s| s.ok);
     let r = match id {
         Some(i) if i != "latest" => all.iter().find(|r| r.id == i).ok_or_else(|| {
             anyhow!(
@@ -842,37 +1084,223 @@ pub async fn restore(rt: &Runtime, id: Option<&str>) -> anyhow::Result<String> {
         _ => all
             .iter()
             .rev()
-            .find(|r| r.ok && r.local)
-            .ok_or_else(|| anyhow!("{} has no backup on this disk yet", rt.name))?,
+            .find(|r| r.ok && if from.is_some() { sent_ok(r) } else { r.local })
+            .ok_or_else(|| match from {
+                Some(_) => anyhow!("{} has no good backup that was sent anywhere", rt.name),
+                None => anyhow!("{} has no backup on this disk yet", rt.name),
+            })?,
     };
-    if !r.local {
-        bail!(
-            "backup {} is no longer on this disk (it was sent to: {}); restoring from there comes in a later pm3",
-            r.id,
-            r.sent
-                .iter()
-                .map(|s| s.to.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-    }
+    let block = rt
+        .settings
+        .backups
+        .iter()
+        .find(|b| b.label() == r.block)
+        .cloned();
     let out = dir(rt);
+    let mut temp: Vec<PathBuf> = Vec::new();
+    let result = restore_files(rt, r, block.as_ref(), from, &out, &mut temp).await;
+    for t in temp.iter().rev() {
+        if t.is_dir() {
+            let _ = std::fs::remove_dir_all(t);
+        } else {
+            let _ = std::fs::remove_file(t);
+        }
+    }
+    result.map(|()| r.id.clone())
+}
+
+/// The `to` of `r` to restore from: named by `from` (its URL, or s3, ssh,
+/// dsync, local), or the first that has it.
+fn source<'a>(
+    r: &Record,
+    block: Option<&'a Backup>,
+    from: Option<&str>,
+) -> anyhow::Result<&'a Target> {
+    let block = block.ok_or_else(|| {
+        anyhow!(
+            "the block {} of backup {} is no longer in the file; its `to` is not known",
+            r.block,
+            r.id
+        )
+    })?;
+    let has = |t: &Target| r.sent.iter().any(|s| s.ok && s.to == t.url);
+    let kind = |url: &str| -> &'static str {
+        if url.starts_with("s3://") {
+            "s3"
+        } else if url.starts_with("dsync://") {
+            "dsync"
+        } else if url.starts_with('/') {
+            "local"
+        } else {
+            "ssh"
+        }
+    };
+    let found = block
+        .to
+        .iter()
+        .filter(|t| has(t))
+        .find(|t| from.is_none_or(|f| t.url == f || kind(&t.url) == f));
+    found.ok_or_else(|| {
+        let reached: Vec<&str> = r
+            .sent
+            .iter()
+            .filter(|s| s.ok)
+            .map(|s| s.to.as_str())
+            .collect();
+        match from {
+            Some(f) => anyhow!(
+                "backup {} did not reach {f}; it reached: {}",
+                r.id,
+                if reached.is_empty() {
+                    "nothing".to_string()
+                } else {
+                    reached.join(", ")
+                }
+            ),
+            None => anyhow!("backup {} is not on this disk and reached no `to`", r.id),
+        }
+    })
+}
+
+async fn restore_files(
+    rt: &Runtime,
+    r: &Record,
+    block: Option<&Backup>,
+    from: Option<&str>,
+    out: &Path,
+    temp: &mut Vec<PathBuf>,
+) -> anyhow::Result<()> {
+    // Where the files are: here, or fetched from a `to`.
+    let src_dir = if r.local && from.is_none() {
+        out.to_path_buf()
+    } else {
+        let t = source(r, block, from)?;
+        let need: u64 = r.files.iter().map(|f| f.size).sum();
+        crate::disk::ensure_room(out, need.saturating_mul(2), "the fetched backup")?;
+        let d = out.join(format!(".fetch-{}", r.id));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d)?;
+        temp.push(d.clone());
+        let block = block.expect("source() found the block");
+        let cfg = dsync_config(rt, t)?;
+        for f in &r.files {
+            let url = format!("{}/{}", t.url.trim_end_matches('/'), f.name);
+            let dest = format!("{}/", d.display());
+            let (u2, d2, c2) = (url.clone(), dest, cfg.clone());
+            let report =
+                pm3_common::net::on_dsync_runtime(
+                    async move { dsync::sync_async(&u2, &d2, &c2).await },
+                )
+                .await
+                .map_err(|e| anyhow!("fetching {url}: {e}"))?;
+            if report.errors() > 0 {
+                bail!("{url} could not be fetched ({} errors)", report.errors());
+            }
+        }
+        log(rt, block, &format!("fetched {} from {}", r.id, t.url));
+        d
+    };
     for f in &r.files {
-        let path = out.join(&f.name);
+        let path = src_dir.join(&f.name);
         let sum = pm3_common::net::sha256_file(&path)
             .with_context(|| format!("{} is missing", path.display()))?;
         if sum != f.sha256 {
             bail!("{} does not match its sha256; it is not restored", f.name);
         }
     }
+    // Readable files: decrypted, then decompressed.
     let compress = Compress::parse(&r.compress).unwrap_or(Compress::None);
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    for f in &r.files {
+        let mut name = f.name.clone();
+        let mut path = src_dir.join(&f.name);
+        if let Some(plain) = name.strip_suffix(super::seal::SUFFIX).map(str::to_string) {
+            let var = block
+                .and_then(|b| b.encrypt_env.as_deref())
+                .ok_or_else(|| {
+                    anyhow!(
+                        "backup {} is encrypted, but its block {} has no encrypt-env now",
+                        r.id,
+                        r.block
+                    )
+                })?;
+            let key = seal_key(var)?;
+            let dest = out.join(format!(".{plain}.open"));
+            temp.push(dest.clone());
+            let (s2, d2) = (path.clone(), dest.clone());
+            tokio::task::spawn_blocking(move || super::seal::open_file(&s2, &d2, &key)).await??;
+            path = dest;
+            name = plain;
+        }
+        let plain = unpack_named(&path, &name, compress, out).await?;
+        if plain != path {
+            temp.push(plain.clone());
+        }
+        files.push((name, plain));
+    }
+    if r.format == "custom-command" {
+        let block =
+            block.ok_or_else(|| anyhow!("the block {} is no longer in the file", r.block))?;
+        let command = block.restore.as_deref().ok_or_else(|| {
+            anyhow!(
+                "{} has no restore \"…\" command; restore {} by hand from {}",
+                r.block,
+                r.id,
+                files[0].1.display()
+            )
+        })?;
+        let hand = handoff_dir(rt, out, &format!("restore-{}", r.id))?;
+        temp.push(hand.clone());
+        let file = hand.join(&files[0].0);
+        std::fs::copy(&files[0].1, &file)?;
+        #[cfg(unix)]
+        if rt.owner.switch {
+            std::os::unix::fs::chown(&file, Some(rt.owner.uid), Some(rt.owner.gid))?;
+        }
+        return hook(rt, block, "restore", command, Some(&file), None).await;
+    }
     match rt.engine {
         Engine::Postgres => {
-            for f in &r.files {
-                let path = out.join(&f.name);
-                let db = database_of(&f.name, rt)
-                    .ok_or_else(|| anyhow!("{}: which database?", f.name))?;
-                let plain = unpack(&path, compress, &out).await?;
+            for (name, plain) in &files {
+                let db = database_of(name, rt).ok_or_else(|| anyhow!("{name}: which database?"))?;
+                if r.format == "directory" {
+                    let d = out.join(format!(".{name}.dir"));
+                    let _ = std::fs::remove_dir_all(&d);
+                    temp.push(d.clone());
+                    let (p2, d2) = (plain.clone(), d.clone());
+                    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                        tar::Archive::new(std::fs::File::open(&p2)?).unpack(&d2)?;
+                        Ok(())
+                    })
+                    .await??;
+                    #[cfg(unix)]
+                    if rt.owner.switch {
+                        // pg_restore runs as the database's account.
+                        chown_tree(&d, rt.owner.uid, rt.owner.gid)?;
+                        use std::os::unix::fs::PermissionsExt;
+                        std::fs::set_permissions(out, std::fs::Permissions::from_mode(0o711))?;
+                    }
+                    let mut c = rt.tool("pg_restore")?;
+                    c.args(["--clean", "--if-exists", "--no-owner", "--role"])
+                        .arg(super::app_role(&rt.project))
+                        .args(["-d", &db, "-Fd"])
+                        .arg(format!(
+                            "-j{}",
+                            block.and_then(|b| b.jobs).unwrap_or(2).max(1)
+                        ))
+                        .arg("-h")
+                        .arg(rt.run_dir())
+                        .args(["-p", &rt.port.unwrap_or(5432).to_string()])
+                        .args(["-U", &rt.owner.name])
+                        .arg(&d)
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::piped());
+                    let o = c.output().await?;
+                    if !o.status.success() {
+                        bail!("{name}: {}", String::from_utf8_lossy(&o.stderr).trim());
+                    }
+                    continue;
+                }
                 let mut cmd = if r.format == "custom" || r.format == "tar" {
                     let mut c = rt.tool("pg_restore")?;
                     c.args(["--clean", "--if-exists", "--no-owner", "--role"])
@@ -888,77 +1316,76 @@ pub async fn restore(rt: &Runtime, id: Option<&str>) -> anyhow::Result<String> {
                     .arg(rt.run_dir())
                     .args(["-p", &rt.port.unwrap_or(5432).to_string()])
                     .args(["-U", &rt.owner.name])
-                    .stdin(std::fs::File::open(&plain)?)
+                    .stdin(std::fs::File::open(plain)?)
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::piped());
                 let o = cmd.output().await?;
-                if plain != path {
-                    let _ = std::fs::remove_file(&plain);
-                }
                 if !o.status.success() {
-                    bail!("{}: {}", f.name, String::from_utf8_lossy(&o.stderr).trim());
+                    bail!("{name}: {}", String::from_utf8_lossy(&o.stderr).trim());
                 }
             }
         }
         Engine::Sqlite => {
-            let f = &r.files[0];
-            let plain = unpack(&out.join(&f.name), compress, &out).await?;
+            let plain = &files[0].1;
             if r.format == "sql" {
                 let tmp = rt.data.with_extension("restoring");
                 let _ = std::fs::remove_file(&tmp);
                 let mut c = rt.tool("sqlite3")?;
-                c.arg(&tmp).stdin(std::fs::File::open(&plain)?);
+                c.arg(&tmp).stdin(std::fs::File::open(plain)?);
                 let o = c.output().await?;
                 if !o.status.success() {
                     bail!("sqlite3: {}", String::from_utf8_lossy(&o.stderr).trim());
                 }
                 std::fs::rename(&tmp, &rt.data)?;
             } else {
-                std::fs::copy(&plain, rt.data.with_extension("restoring"))?;
+                std::fs::copy(plain, rt.data.with_extension("restoring"))?;
                 std::fs::rename(rt.data.with_extension("restoring"), &rt.data)?;
             }
             for side in ["-wal", "-shm"] {
                 let _ = std::fs::remove_file(format!("{}{side}", rt.data.display()));
             }
-            let _ = std::fs::remove_file(&plain);
         }
         Engine::Valkey => {
-            let f = &r.files[0];
-            let plain = unpack(&out.join(&f.name), compress, &out).await?;
             let dest = rt.data.join("dump.rdb");
-            std::fs::copy(&plain, &dest)?;
+            std::fs::copy(&files[0].1, &dest)?;
             #[cfg(unix)]
             if rt.owner.switch {
                 std::os::unix::fs::chown(&dest, Some(rt.owner.uid), Some(rt.owner.gid))?;
             }
-            if plain != out.join(&f.name) {
-                let _ = std::fs::remove_file(&plain);
-            }
         }
         Engine::Mysql | Engine::Mariadb => {
-            for f in &r.files {
-                let path = out.join(&f.name);
-                let plain = unpack(&path, compress, &out).await?;
+            for (name, plain) in &files {
                 let mut cmd = rt.tool(mysql::tools(rt.engine).client)?;
                 cmd.arg(format!(
                     "--defaults-file={}",
                     mysql::client_file(rt).display()
                 ))
-                .stdin(std::fs::File::open(&plain)?)
+                .stdin(std::fs::File::open(plain)?)
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::piped());
                 let o = cmd.output().await?;
-                if plain != path {
-                    let _ = std::fs::remove_file(&plain);
-                }
                 if !o.status.success() {
-                    bail!("{}: {}", f.name, String::from_utf8_lossy(&o.stderr).trim());
+                    bail!("{name}: {}", String::from_utf8_lossy(&o.stderr).trim());
                 }
             }
         }
         e => bail!("restoring {e} comes in a later pm3"),
     }
-    Ok(r.id.clone())
+    Ok(())
+}
+
+#[cfg(unix)]
+fn chown_tree(dir: &Path, uid: u32, gid: u32) -> anyhow::Result<()> {
+    std::os::unix::fs::chown(dir, Some(uid), Some(gid))?;
+    for e in std::fs::read_dir(dir)? {
+        let p = e?.path();
+        if p.is_dir() {
+            chown_tree(&p, uid, gid)?;
+        } else {
+            std::os::unix::fs::chown(&p, Some(uid), Some(gid))?;
+        }
+    }
+    Ok(())
 }
 
 /// `db-backup-20261229T031000Z-shop.dump` → `shop`.
@@ -970,18 +1397,19 @@ fn database_of(file: &str, rt: &Runtime) -> Option<String> {
         .find(|d| d == db)
 }
 
-/// A readable copy of a compressed backup (the file itself when it is not).
-async fn unpack(path: &Path, compress: Compress, dir: &Path) -> anyhow::Result<PathBuf> {
-    if compress == Compress::None
-        || !(path.to_string_lossy().ends_with(".zst") || path.to_string_lossy().ends_with(".gz"))
-    {
+/// A readable copy of a compressed backup file named `name` (the file
+/// itself when it is not compressed).
+async fn unpack_named(
+    path: &Path,
+    name: &str,
+    compress: Compress,
+    dir: &Path,
+) -> anyhow::Result<PathBuf> {
+    if compress == Compress::None || !(name.ends_with(".zst") || name.ends_with(".gz")) {
         return Ok(path.to_path_buf());
     }
     let src = path.to_path_buf();
-    let dest = dir.join(format!(
-        ".{}.restore",
-        path.file_name().unwrap_or_default().to_string_lossy()
-    ));
+    let dest = dir.join(format!(".{name}.restore"));
     let d2 = dest.clone();
     tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         let input = std::fs::File::open(&src)?;

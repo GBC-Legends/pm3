@@ -26,6 +26,8 @@ pub mod backup;
 pub mod commands;
 mod mysql;
 mod postgres;
+#[cfg(feature = "backups")]
+mod seal;
 mod valkey;
 
 use crate::engines::platform::Platform;
@@ -72,6 +74,9 @@ pub struct Runtime {
     pub provisioned: AtomicBool,
     /// This run goes on: its backup timers stop when it ends.
     pub alive: AtomicBool,
+    /// Where the project's file is: backup commands run there.
+    #[cfg_attr(not(feature = "backups"), allow(dead_code))]
+    pub project_dir: PathBuf,
     /// When this run was prepared (unix s).
     #[cfg_attr(not(feature = "backups"), allow(dead_code))]
     pub started_unix: i64,
@@ -584,6 +589,12 @@ pub async fn prepare(cfg: &ProcessConfig) -> anyhow::Result<Arc<Runtime>> {
         provisioned: AtomicBool::new(false),
         alive: AtomicBool::new(true),
         started_unix: pm3_common::time::now_unix_ms() / 1000,
+        project_dir: cfg
+            .infra_file
+            .as_ref()
+            .and_then(|f| f.parent())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| cfg.exec_dir.clone()),
     };
     // The password applications use.
     let mut secrets = Secrets::read(&state_dir);

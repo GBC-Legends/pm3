@@ -16,6 +16,7 @@ pub async fn run(
     cfg: &ProcessConfig,
     reveal: bool,
     arg: Option<String>,
+    from: Option<String>,
 ) -> anyhow::Result<String> {
     let project = project_of(cfg);
     let name = cfg.proc_name.to_string();
@@ -55,7 +56,7 @@ pub async fn run(
         #[cfg(feature = "backups")]
         DbAction::Restore => {
             let rt = runtime(&name)?;
-            let id = super::backup::restore(&rt, arg.as_deref()).await?;
+            let id = super::backup::restore(&rt, arg.as_deref(), from.as_deref()).await?;
             json!({ "name": name, "note": format!("restored backup {id}"), "engine": rt.engine })
         }
         #[cfg(feature = "backups")]
@@ -87,7 +88,7 @@ pub async fn run(
         }
         #[cfg(not(feature = "backups"))]
         DbAction::Backup | DbAction::Backups | DbAction::Restore | DbAction::BackupLog => {
-            let _ = arg;
+            let _ = (arg, from);
             bail!("this pm3 was built without backups (cargo feature backups)")
         }
     };

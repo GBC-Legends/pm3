@@ -129,6 +129,10 @@ pub enum Command {
         /// The backup block or backup id.
         #[serde(default)]
         arg: Option<String>,
+        /// `restore --from`: a `to` of the backup's block (its URL, or s3,
+        /// ssh, dsync, a path).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
     },
     /// A message to every alert channel of `pm3.kdl` now: `OK <json>`.
     NotifyTest,

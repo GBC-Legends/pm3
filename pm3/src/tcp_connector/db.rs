@@ -18,11 +18,22 @@ fn ask_with(
     reveal: bool,
     arg: Option<String>,
 ) -> Result<serde_json::Value> {
+    ask_from(action, target, reveal, arg, None)
+}
+
+fn ask_from(
+    action: DbAction,
+    target: &str,
+    reveal: bool,
+    arg: Option<String>,
+    from: Option<String>,
+) -> Result<serde_json::Value> {
     let reply = send_command(Command::Db {
         action,
         target: target.to_string(),
         reveal,
         arg,
+        from,
     })?;
     serde_json::from_str(&reply)
         .map_err(|e| ErrorReport::new(format!("the daemon's reply is not JSON: {e}")))
@@ -255,18 +266,32 @@ fn wait_healthy(name: &str) {
 
 /// Stops what uses the database, makes a safety backup, restores, starts
 /// them again.
-pub fn restore(target: String, id: Option<String>, yes: bool) -> Result<()> {
+pub fn restore(target: String, id: Option<String>, from: Option<String>, yes: bool) -> Result<()> {
     let v = ask(DbAction::Backups, &target, false)?;
     let records = v["records"].as_array().cloned().unwrap_or_default();
     let chosen = match id.as_deref() {
         Some(i) if i != "latest" => i.to_string(),
+        // From a `to`: the newest that reached one; else the newest here.
         _ => records
             .iter()
             .rev()
-            .find(|r| r["ok"].as_bool().unwrap_or(false) && r["local"].as_bool().unwrap_or(true))
+            .find(|r| {
+                r["ok"].as_bool().unwrap_or(false)
+                    && match &from {
+                        Some(_) => r["sent"]
+                            .as_array()
+                            .is_some_and(|s| s.iter().any(|t| t["ok"].as_bool() == Some(true))),
+                        None => r["local"].as_bool().unwrap_or(true),
+                    }
+            })
             .map(|r| text(r, "id"))
             .ok_or_else(|| {
-                ErrorReport::new(format!("{target} has no backup on this disk"))
+                let place = if from.is_some() {
+                    "sent anywhere"
+                } else {
+                    "on this disk"
+                };
+                ErrorReport::new(format!("{target} has no good backup {place}"))
                     .hint(format!("see them: pm3 db backups {target}"))
             })?,
     };
@@ -302,7 +327,13 @@ pub fn restore(target: String, id: Option<String>, yes: bool) -> Result<()> {
                 targets: vec![target.clone()],
             })?;
         }
-        let r = ask_with(DbAction::Restore, &target, false, Some(chosen.clone()));
+        let r = ask_from(
+            DbAction::Restore,
+            &target,
+            false,
+            Some(chosen.clone()),
+            from.clone(),
+        );
         if valkey {
             send_command(Command::Restart {
                 targets: vec![target.clone()],
