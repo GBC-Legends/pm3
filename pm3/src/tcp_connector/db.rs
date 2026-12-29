@@ -12,7 +12,7 @@ fn ask(action: DbAction, target: &str, reveal: bool) -> Result<serde_json::Value
         reveal,
     })?;
     serde_json::from_str(&reply)
-        .map_err(|e| ErrorReport::new(format!("the daemon's reply is not JSON: {e}")).into())
+        .map_err(|e| ErrorReport::new(format!("the daemon's reply is not JSON: {e}")))
 }
 
 fn text(v: &serde_json::Value, key: &str) -> String {
@@ -40,7 +40,7 @@ pub fn shell(target: String) -> Result<()> {
     {
         use std::os::unix::process::CommandExt;
         let e = cmd.exec();
-        Err(ErrorReport::new(format!("cannot run {program}: {e}")).into())
+        Err(ErrorReport::new(format!("cannot run {program}: {e}")))
     }
     #[cfg(not(unix))]
     {

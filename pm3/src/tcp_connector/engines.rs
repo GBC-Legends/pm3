@@ -9,7 +9,7 @@ use pm3_common::protocol::{Command, EnginesAction, ErrorReport};
 fn ask(action: EnginesAction, target: Option<String>) -> Result<serde_json::Value> {
     let reply = send_command(Command::Engines { action, target })?;
     serde_json::from_str(&reply)
-        .map_err(|e| ErrorReport::new(format!("the daemon's reply is not JSON: {e}")).into())
+        .map_err(|e| ErrorReport::new(format!("the daemon's reply is not JSON: {e}")))
 }
 
 fn s(v: &serde_json::Value) -> &str {
