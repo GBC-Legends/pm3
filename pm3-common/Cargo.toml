@@ -19,7 +19,7 @@ dsync-core.workspace = true
 ring.workspace = true
 tar.workspace = true
 flate2.workspace = true
-tokio = { version = "1", default-features = false, features = ["fs"] }
+tokio = { version = "1", default-features = false, features = ["fs", "rt", "rt-multi-thread"] }
 
 [features]
 # Parsing of `backup` blocks; on in pm3 and pm3-daemon by their own `backups`.

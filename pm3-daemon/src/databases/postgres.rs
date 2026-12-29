@@ -188,7 +188,7 @@ fn write_config(rt: &Runtime) -> anyhow::Result<()> {
             set("ssl_key_file", quote_conf(&key.to_string_lossy()));
         }
         Some(Tls::SelfSigned) => {
-            let (cert, key) = self_signed(rt)?;
+            let (cert, key) = super::self_signed(rt)?;
             set("ssl", "on".into());
             set("ssl_cert_file", quote_conf(&cert));
             set("ssl_key_file", quote_conf(&key));
@@ -238,43 +238,6 @@ fn write_config(rt: &Runtime) -> anyhow::Result<()> {
         }
     }
     owned_file(&rt.conf_dir().join("pg_hba.conf"), &hba, &rt.owner)
-}
-
-/// A certificate of its own for `tls "self-signed"`, made once with openssl.
-fn self_signed(rt: &Runtime) -> anyhow::Result<(String, String)> {
-    let cert = rt.conf_dir().join("server.crt");
-    let key = rt.conf_dir().join("server.key");
-    if !cert.exists() || !key.exists() {
-        let out = std::process::Command::new("openssl")
-            .args([
-                "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "3650", "-subj",
-            ])
-            .arg(format!("/CN={}", rt.name))
-            .arg("-keyout")
-            .arg(&key)
-            .arg("-out")
-            .arg(&cert)
-            .output()
-            .map_err(|e| anyhow!("tls \"self-signed\" needs openssl: {e}"))?;
-        if !out.status.success() {
-            bail!(
-                "openssl could not make a certificate: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        #[cfg(unix)]
-        for f in [&cert, &key] {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o600))?;
-            if rt.owner.switch {
-                std::os::unix::fs::chown(f, Some(rt.owner.uid), Some(rt.owner.gid))?;
-            }
-        }
-    }
-    Ok((
-        cert.to_string_lossy().into_owned(),
-        key.to_string_lossy().into_owned(),
-    ))
 }
 
 /// Asks the server over TCP whether it takes connections: a startup

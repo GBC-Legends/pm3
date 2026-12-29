@@ -1,6 +1,8 @@
 //! `pm3 db`: the address, a shell, a new password, trusting a changed build.
 
-use super::{Runtime, Secrets, app_role, connection, new_password, postgres, project_of, valkey};
+use super::{
+    Runtime, Secrets, app_role, connection, mysql, new_password, postgres, project_of, valkey,
+};
 use anyhow::{anyhow, bail};
 use pm3_common::config::ProcessConfig;
 use pm3_common::database::Engine;
@@ -105,6 +107,23 @@ fn shell(cfg: &ProcessConfig, project: &str, name: &str) -> anyhow::Result<serde
                 ],
             )
         }
+        Engine::Mysql | Engine::Mariadb => {
+            if let Some(p) = &c.password {
+                env.push(("MYSQL_PWD".into(), p.clone()));
+            }
+            (
+                mysql::tools(rt.engine).client,
+                vec![
+                    "-h".into(),
+                    c.host.clone(),
+                    "-P".into(),
+                    c.port.unwrap_or(3306).to_string(),
+                    "-u".into(),
+                    c.user.clone(),
+                    c.database.clone(),
+                ],
+            )
+        }
         Engine::Sqlite => (
             "sqlite3",
             vec![
@@ -158,6 +177,10 @@ async fn rotate(rt: &Runtime) -> anyhow::Result<String> {
                 }
                 bail!("valkey did not take the new password: {e}");
             }
+        }
+        Engine::Mysql | Engine::Mariadb => {
+            mysql::set_password(rt, &password).await?;
+            secrets.set(&rt.state, "password", &password)?;
         }
         Engine::Sqlite => bail!("sqlite has no password"),
         e => bail!("pm3 db rotate does not know {e} yet"),

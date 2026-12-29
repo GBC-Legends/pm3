@@ -7,6 +7,8 @@
 //! |----------|--------------------------------------|-------------------------------|---------------------------|
 //! | postgres | apt.postgresql.org (PGDG `.deb`)     | the PGDG `Packages` index     | SHA-256 in the index      |
 //! | valkey   | download.valkey.io (tar.gz)          | GitHub releases of valkey-io  | the `.sha256` next to it  |
+//! | mysql    | cdn.mysql.com (`linux-glibc` tar.xz) | dev.mysql.com download pages  | MD5 on the vendor's page, SHA-256 kept in the lock |
+//! | mariadb  | archive.mariadb.org (bintar)         | downloads.mariadb.org REST    | `sha256sums.txt` next to it |
 //! | sqlite   | the distribution's `sqlite3`         | the distribution's index      | SHA-256 in the index      |
 //! | libraries an engine needs and the system lacks: the distribution's index           |
 //!
@@ -23,14 +25,25 @@ pub const PGDG: &str = "https://apt.postgresql.org/pub/repos/apt";
 pub const VALKEY_DOWNLOADS: &str = "https://download.valkey.io/releases";
 pub const VALKEY_RELEASES: &str =
     "https://api.github.com/repos/valkey-io/valkey/releases?per_page=100";
+pub const MYSQL_PAGES: &str = "https://dev.mysql.com/downloads/mysql";
+pub const MYSQL_ARCHIVES: &str = "https://downloads.mysql.com/archives/community/";
+pub const MYSQL_CDN: &str = "https://cdn.mysql.com";
+pub const MARIADB_API: &str = "https://downloads.mariadb.org/rest-api/mariadb";
+pub const MARIADB_ARCHIVE: &str = "https://archive.mariadb.org";
 
 /// What to download for one build.
 #[derive(Debug, Clone)]
 pub enum Artifact {
     /// `.deb` packages (the engine's own; libraries are added at install).
     Debs(Vec<Pkg>),
-    /// One archive.
-    Tarball { url: String, sha256: String },
+    /// One archive (`.tar.gz`, `.tar.xz`), checked by the vendor's SHA-256,
+    /// or by its MD5 where that is all it publishes (the SHA-256 of what
+    /// was checked is then kept in the build's record).
+    Tarball {
+        url: String,
+        sha256: Option<String>,
+        md5: Option<String>,
+    },
 }
 
 /// A version found in the vendor's index, and how to get it.
@@ -305,7 +318,11 @@ pub async fn resolve(
                 variant: Vec::new(),
                 engine,
                 version,
-                artifact: Artifact::Tarball { url, sha256 },
+                artifact: Artifact::Tarball {
+                    url,
+                    sha256: Some(sha256),
+                    md5: None,
+                },
                 source: "download.valkey.io".into(),
             })
         }
@@ -345,10 +362,305 @@ pub async fn resolve(
                 source: "distribution packages".into(),
             })
         }
-        Engine::Mysql | Engine::Mariadb | Engine::Mongodb => bail!(
+        Engine::Mysql => mysql(req, p, cache).await,
+        Engine::Mariadb => mariadb(req, p, cache).await,
+        Engine::Mongodb => bail!(
             "this pm3 does not download {engine} yet; give a build of your own: image \"/opt/{engine}\""
         ),
     }
+}
+
+/// The `linux-glibc` archives on one MySQL download page: `(file, md5)`.
+pub fn mysql_files(html: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut rest = html;
+    while let Some(i) = rest.find("(mysql-") {
+        rest = &rest[i + 1..];
+        let Some(end) = rest.find(')') else { break };
+        let file = rest[..end].to_string();
+        rest = &rest[end..];
+        // The server, not its test suite or router (`mysql-test-…`).
+        let server = file
+            .strip_prefix("mysql-")
+            .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()));
+        if !server || !file.ends_with(".tar.xz") || !file.contains("-linux-glibc") {
+            continue;
+        }
+        let Some(m) = rest.find("class=\"md5\">") else {
+            break;
+        };
+        let after = &rest[m + "class=\"md5\">".len()..];
+        let md5: String = after.chars().take_while(char::is_ascii_hexdigit).collect();
+        if md5.len() == 32 && !out.iter().any(|(f, _)| *f == file) {
+            out.push((file, md5.to_ascii_lowercase()));
+        }
+    }
+    out
+}
+
+/// `mysql-8.4.6-linux-glibc2.28-x86_64-minimal.tar.xz` → `8.4.6`.
+fn mysql_version_of(file: &str) -> Option<&str> {
+    let rest = file.strip_prefix("mysql-")?;
+    Some(&rest[..rest.find("-linux-")?])
+}
+
+/// The archive of version `v` for this system: the smallest one (minimal),
+/// built for a C library this one runs.
+fn mysql_pick_file(
+    files: &[(String, String)],
+    v: &str,
+    arch: &str,
+    have: (u32, u32),
+) -> anyhow::Result<(String, String)> {
+    let arch = match arch {
+        "aarch64" => "aarch64",
+        _ => "x86_64",
+    };
+    // (glibc, minimal, file)
+    type Best<'a> = ((u32, u32), bool, &'a (String, String));
+    let mut best: Option<Best> = None;
+    for f in files {
+        if mysql_version_of(&f.0) != Some(v) {
+            continue;
+        }
+        let Some(rest) = f.0.split("-linux-glibc").nth(1) else {
+            continue;
+        };
+        let (glibc, tail) = rest.split_once('-').unwrap_or((rest, ""));
+        let Some((a, b)) = glibc.split_once('.') else {
+            continue;
+        };
+        let (Ok(a), Ok(b)) = (a.parse::<u32>(), b.parse::<u32>()) else {
+            continue;
+        };
+        let minimal = tail == format!("{arch}-minimal.tar.xz");
+        if !(minimal || tail == format!("{arch}.tar.xz")) || (a, b) > have {
+            continue;
+        }
+        let better = match &best {
+            None => true,
+            Some((g, m, _)) => (minimal, (a, b)) > (*m, *g),
+        };
+        if better {
+            best = Some(((a, b), minimal, f));
+        }
+    }
+    best.map(|(_, _, f)| f.clone()).ok_or_else(|| {
+        anyhow!(
+            "MySQL publishes no {arch} build of {v} for glibc {}.{}: give a build of your own with image",
+            have.0,
+            have.1
+        )
+    })
+}
+
+/// MySQL: the newest version of a series from its download page, an older
+/// one from the vendor's archive; the MD5 is the one published beside it.
+async fn mysql(req: &VersionReq, p: &Platform, cache: &Path) -> anyhow::Result<Resolved> {
+    let engine = Engine::Mysql;
+    let major = match req {
+        VersionReq::Default => engine.default_major().unwrap_or("8.4").to_string(),
+        VersionReq::Major(m) => m.clone(),
+        VersionReq::Exact(v) | VersionReq::Pre(v) => major_of(engine, v),
+    };
+    // 8.0 and 8.4 have pages of their own; the newest innovation series is
+    // on the main page.
+    let page = if major == "8.0" || major == "8.4" {
+        format!("{MYSQL_PAGES}/{major}.html?os=2")
+    } else {
+        format!("{MYSQL_PAGES}/?os=2")
+    };
+    let (current, page_err) = match cached_page(&page, &format!("mysql-{major}.html"), cache).await
+    {
+        Ok(html) => (mysql_files(&html), None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
+    let newest = current
+        .iter()
+        .filter_map(|(f, _)| mysql_version_of(f))
+        .find(|v| major_of(engine, v) == major)
+        .map(str::to_string);
+    let version = match (req, &newest) {
+        (VersionReq::Exact(v) | VersionReq::Pre(v), _) => v.clone(),
+        (_, Some(v)) => v.clone(),
+        (_, None) => {
+            let list = cached_page(MYSQL_ARCHIVES, "mysql-archives.html", cache)
+                .await
+                .unwrap_or_default();
+            let versions = option_values(&list);
+            if versions.is_empty()
+                && let Some(e) = page_err
+            {
+                return Err(e);
+            }
+            pick(engine, req, &versions)?
+        }
+    };
+    let (files, base) = if newest.as_deref() == Some(version.as_str()) {
+        (current, format!("{MYSQL_CDN}/Downloads/MySQL-{major}"))
+    } else {
+        let html = cached_page(
+            &format!("{MYSQL_ARCHIVES}?tpl=platform&os=2&version={version}"),
+            &format!("mysql-archive-{version}.html"),
+            cache,
+        )
+        .await?;
+        let files = mysql_files(&html);
+        if files.is_empty() {
+            let list = cached_page(MYSQL_ARCHIVES, "mysql-archives.html", cache)
+                .await
+                .unwrap_or_default();
+            let mut versions = option_values(&list);
+            if let Some(v) = &newest {
+                versions.push(v.clone());
+            }
+            pick(engine, &VersionReq::Exact(version.clone()), &versions)?;
+            bail!("MySQL's archive lists no Linux builds of {version}");
+        }
+        (files, format!("{MYSQL_CDN}/archives/mysql-{major}"))
+    };
+    let have = p.glibc().ok_or_else(|| {
+        anyhow!(
+            "MySQL's builds are for glibc; this system has another C library: give a build of your own with image"
+        )
+    })?;
+    let (file, md5) = mysql_pick_file(&files, &version, p.arch, have)?;
+    Ok(Resolved {
+        engine,
+        source: format!("cdn.mysql.com {file}"),
+        version,
+        artifact: Artifact::Tarball {
+            url: format!("{base}/{file}"),
+            sha256: None,
+            md5: Some(md5),
+        },
+        variant: Vec::new(),
+    })
+}
+
+/// `<option value="8.4.6">` values of a page.
+fn option_values(html: &str) -> Vec<String> {
+    html.split("<option value=\"")
+        .skip(1)
+        .filter_map(|s| s.split('"').next())
+        .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+        .map(str::to_string)
+        .collect()
+}
+
+/// A page cached like an index; an address without a file name is fine.
+async fn cached_page(url: &str, name: &str, cache: &Path) -> anyhow::Result<String> {
+    let file = cache.join(name);
+    let age = std::fs::metadata(&file)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| std::time::SystemTime::now().duration_since(t).ok());
+    if age.is_some_and(|a| a < debian::INDEX_TTL)
+        && let Ok(text) = std::fs::read_to_string(&file)
+    {
+        return Ok(text);
+    }
+    tokio::fs::create_dir_all(cache).await?;
+    match pm3_common::net::fetch_page_async(url, cache).await {
+        Ok(text) => {
+            let _ = std::fs::write(&file, &text);
+            Ok(text)
+        }
+        Err(e) => std::fs::read_to_string(&file).map_err(|_| anyhow!("{url}: {e}")),
+    }
+}
+
+/// MariaDB: series and their status from MariaDB's REST API (only a
+/// `Stable` series is taken without its full number), the build from
+/// archive.mariadb.org, checked against `sha256sums.txt` beside it.
+async fn mariadb(req: &VersionReq, p: &Platform, cache: &Path) -> anyhow::Result<Resolved> {
+    let engine = Engine::Mariadb;
+    if p.arch != "x86_64" {
+        bail!(
+            "MariaDB publishes Linux builds for x86_64 only; on {} give a build of your own: image \"/opt/mariadb\"",
+            p.arch
+        );
+    }
+    if p.glibc().is_none() {
+        bail!(
+            "MariaDB's builds are for glibc; this system has another C library: give a build of your own with image"
+        );
+    }
+    let text = cached_page(&format!("{MARIADB_API}/"), "mariadb-series.json", cache).await?;
+    let json: serde_json::Value = serde_json::from_str(&text)?;
+    let series: Vec<(String, String)> = json["major_releases"]
+        .as_array()
+        .ok_or_else(|| anyhow!("{MARIADB_API}/: no list of series"))?
+        .iter()
+        .filter_map(|r| {
+            Some((
+                r["release_id"].as_str()?.to_string(),
+                r["release_status"].as_str().unwrap_or("").to_string(),
+            ))
+        })
+        .collect();
+    let major = match req {
+        VersionReq::Default => engine.default_major().unwrap_or("11.8").to_string(),
+        VersionReq::Major(m) => m.clone(),
+        VersionReq::Exact(v) | VersionReq::Pre(v) => major_of(engine, v),
+    };
+    let status = series
+        .iter()
+        .find(|(id, _)| *id == major)
+        .map(|(_, s)| s.clone())
+        .ok_or_else(|| {
+            anyhow!(
+                "there is no mariadb {major}; there are: {}",
+                series
+                    .iter()
+                    .filter(|(_, s)| s == "Stable")
+                    .map(|(id, _)| id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })?;
+    let text = cached_page(
+        &format!("{MARIADB_API}/{major}/"),
+        &format!("mariadb-{major}.json"),
+        cache,
+    )
+    .await?;
+    let json: serde_json::Value = serde_json::from_str(&text)?;
+    let versions: Vec<String> = json["releases"]
+        .as_object()
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+    let version = match req {
+        VersionReq::Exact(_) | VersionReq::Pre(_) => pick(engine, req, &versions)?,
+        _ if status != "Stable" => bail!(
+            "mariadb {major} is not stable yet ({status}); write its full version to take it: engine \"mariadb {}\"",
+            versions
+                .iter()
+                .max_by(|a, b| compare_versions(a, b))
+                .cloned()
+                .unwrap_or_else(|| format!("{major}.0"))
+        ),
+        _ => pick(engine, &VersionReq::Major(major.clone()), &versions)?,
+    };
+    let dir = format!("{MARIADB_ARCHIVE}/mariadb-{version}/bintar-linux-systemd-x86_64");
+    let file = format!("mariadb-{version}-linux-systemd-x86_64.tar.gz");
+    let sums = pm3_common::net::fetch_text_async(&format!("{dir}/sha256sums.txt"), cache)
+        .await
+        .map_err(|e| anyhow!("{dir}/sha256sums.txt: {e}"))?;
+    let sha256 = pm3_common::net::sum_for(&sums, &file)
+        .ok_or_else(|| anyhow!("{dir}/sha256sums.txt has no sum for {file}"))?
+        .to_ascii_lowercase();
+    Ok(Resolved {
+        engine,
+        version,
+        source: "archive.mariadb.org".into(),
+        artifact: Artifact::Tarball {
+            url: format!("{dir}/{file}"),
+            sha256: Some(sha256),
+            md5: None,
+        },
+        variant: Vec::new(),
+    })
 }
 
 /// The package of a postgres extension for major `major`, and the name
@@ -487,5 +799,28 @@ mod tests {
         );
         assert_eq!(packages_for_soname("libz.so.1"), ["zlib1g"]);
         assert_eq!(extension_package("pgvector", "18").1, "vector");
+    }
+
+    #[test]
+    fn mysql_pages_are_read() {
+        let html = r#"
+            <td class="sub-text">(mysql-8.4.13.1-linux-glibc2.28-aarch64.tar.xz)</td>
+            MD5: <code class="md5">33b980aeda4fd6a708d0c286b3846aed</code> |
+            <td class="sub-text">(mysql-8.4.13.1-linux-glibc2.28-x86_64-minimal.tar.xz)</td>
+            MD5: <code class="md5">3CDDBB125559AF4E109C3203CC9E549C</code> |
+            <td class="sub-text">(mysql-8.4.13.1-linux-glibc2.28-x86_64.tar.xz)</td>
+            MD5: <code class="md5">664debedae0ec2ac0ffd327ab972bf16</code> |
+            <td class="sub-text">(mysql-test-8.4.13.1-linux-glibc2.28-x86_64-minimal.tar.xz)</td>
+            MD5: <code class="md5">53dd0be19abb06596598021e624e7fb9</code> |
+            <option value="8.4.6"><option value="8.4.5"><option value="">"#;
+        let files = mysql_files(html);
+        assert_eq!(files.len(), 3, "{files:?}");
+        let (f, md5) = mysql_pick_file(&files, "8.4.13.1", "x86_64", (2, 41)).unwrap();
+        assert_eq!(f, "mysql-8.4.13.1-linux-glibc2.28-x86_64-minimal.tar.xz");
+        assert_eq!(md5, "3cddbb125559af4e109c3203cc9e549c");
+        let (f, _) = mysql_pick_file(&files, "8.4.13.1", "aarch64", (2, 36)).unwrap();
+        assert!(f.ends_with("aarch64.tar.xz"));
+        assert!(mysql_pick_file(&files, "8.4.13.1", "x86_64", (2, 17)).is_err());
+        assert_eq!(option_values(html), ["8.4.6", "8.4.5"]);
     }
 }

@@ -603,8 +603,17 @@ fn cross_checks(ctx: &Ctx, blocks: &[Read]) -> Vec<Problem> {
             Some((b, p, p + n - 1))
         })
         .collect();
+    // A database without `port` takes the next free one when its engine's
+    // is taken (by another database too): only processes clash with it.
+    let floating = |r: &Read| {
+        r.cfg.kind == Kind::Database && r.cfg.database.as_ref().is_some_and(|d| d.port.is_none())
+    };
     for (i, (a, a0, a1)) in ranges.iter().enumerate() {
         for (b, b0, b1) in &ranges[..i] {
+            let both_db = a.cfg.kind == Kind::Database && b.cfg.kind == Kind::Database;
+            if both_db && (floating(a) || floating(b)) {
+                continue;
+            }
             if a0 <= b1 && b0 <= a1 {
                 let at = a.nodes.get("port").copied().unwrap_or(a.node);
                 problems.push(ctx.err(

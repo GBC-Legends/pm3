@@ -24,6 +24,7 @@
 #[cfg(feature = "backups")]
 pub mod backup;
 pub mod commands;
+mod mysql;
 mod postgres;
 mod valkey;
 
@@ -101,6 +102,9 @@ impl Runtime {
         Ok(cmd)
     }
 }
+
+/// Ports given to databases of this daemon, and to whom.
+static TAKEN_PORTS: Mutex<Option<HashMap<u16, String>>> = Mutex::new(None);
 
 /// Runtimes of the databases started since the daemon started, by name.
 static RUNTIMES: Mutex<Option<HashMap<String, Arc<Runtime>>>> = Mutex::new(None);
@@ -409,18 +413,27 @@ pub fn owned_file(path: &Path, text: &str, owner: &Owner) -> anyhow::Result<()> 
 
 /// The port: `port`, or the one it had, or the engine's if free, else the
 /// next free one.
-fn choose_port(db: &DbSettings, state: &State) -> anyhow::Result<Option<u16>> {
+fn choose_port(name: &str, db: &DbSettings, state: &State) -> anyhow::Result<Option<u16>> {
+    let mut taken = TAKEN_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    let taken = taken.get_or_insert_with(HashMap::new);
+    let mut take = |p: u16| {
+        taken.insert(p, name.to_string());
+        Ok(Some(p))
+    };
     if let Some(p) = db.port {
-        return Ok(Some(p));
+        return take(p);
     }
     if let Some(p) = state.port {
-        return Ok(Some(p));
+        return take(p);
     }
     let Some(default) = db.engine.default_port() else {
         return Ok(None);
     };
     for p in default..default.saturating_add(100) {
-        if crate::process_runner::ports::check_free(p).is_ok() {
+        // Two databases starting at once must not pick the same free port.
+        let other = taken.get(&p).is_some_and(|n| n != name);
+        if !other && crate::process_runner::ports::check_free(p).is_ok() {
+            taken.insert(p, name.to_string());
             return Ok(Some(p));
         }
     }
@@ -522,7 +535,7 @@ pub async fn prepare(cfg: &ProcessConfig) -> anyhow::Result<Arc<Runtime>> {
         state.version = Some(b.version.clone());
         state.build = Some(b.name.clone());
     }
-    let port = choose_port(&db, &state)?;
+    let port = choose_port(&cfg.proc_name, &db, &state)?;
     state.engine = Some(db.engine);
     state.port = port;
     state.write(&state_dir)?;
@@ -579,6 +592,7 @@ pub async fn prepare(cfg: &ProcessConfig) -> anyhow::Result<Arc<Runtime>> {
     match db.engine {
         Engine::Postgres => postgres::prepare(&mut rt, &mut secrets).await?,
         Engine::Valkey => valkey::prepare(&mut rt, &mut secrets).await?,
+        Engine::Mysql | Engine::Mariadb => mysql::prepare(&mut rt, &mut secrets).await?,
         Engine::Sqlite => prepare_sqlite(&mut rt).await?,
         other => bail!("this pm3 does not run {other} yet"),
     }
@@ -628,6 +642,7 @@ pub async fn ready(name: &str) -> Result<(), String> {
     match rt.engine {
         Engine::Postgres => postgres::ready(&rt).await,
         Engine::Valkey => valkey::ready(&rt).await,
+        Engine::Mysql | Engine::Mariadb => mysql::ready(&rt).await,
         Engine::Sqlite => Ok(()),
         _ => Err("unknown engine".into()),
     }
@@ -694,6 +709,43 @@ pub fn uses_env(cfg: &ProcessConfig) -> anyhow::Result<Vec<(String, String)>> {
         out.extend(c.vars(u.env.as_deref()));
     }
     Ok(out)
+}
+
+/// A certificate of its own for `tls "self-signed"`, made once with openssl.
+pub fn self_signed(rt: &Runtime) -> anyhow::Result<(String, String)> {
+    let cert = rt.conf_dir().join("server.crt");
+    let key = rt.conf_dir().join("server.key");
+    if !cert.exists() || !key.exists() {
+        let out = std::process::Command::new("openssl")
+            .args([
+                "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "3650", "-subj",
+            ])
+            .arg(format!("/CN={}", rt.name))
+            .arg("-keyout")
+            .arg(&key)
+            .arg("-out")
+            .arg(&cert)
+            .output()
+            .map_err(|e| anyhow!("tls \"self-signed\" needs openssl: {e}"))?;
+        if !out.status.success() {
+            bail!(
+                "openssl could not make a certificate: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        #[cfg(unix)]
+        for f in [&cert, &key] {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o600))?;
+            if rt.owner.switch {
+                std::os::unix::fs::chown(f, Some(rt.owner.uid), Some(rt.owner.gid))?;
+            }
+        }
+    }
+    Ok((
+        cert.to_string_lossy().into_owned(),
+        key.to_string_lossy().into_owned(),
+    ))
 }
 
 /// Settings values as KDL wrote them, for an engine's config file:

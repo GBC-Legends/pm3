@@ -347,7 +347,15 @@ impl Store {
                     "usr/lib".into(),
                 ],
             ),
-            _ => ("bin".into(), vec!["lib".into()]),
+            // Libraries the system lacks come from its packages, into usr/lib.
+            _ => (
+                "bin".into(),
+                vec![
+                    "lib".into(),
+                    format!("usr/lib/{triplet}"),
+                    format!("lib/{triplet}"),
+                ],
+            ),
         };
         match &r.artifact {
             Artifact::Debs(pkgs) => {
@@ -364,20 +372,40 @@ impl Store {
                     downloads.extend(more);
                 }
             }
-            Artifact::Tarball { url, sha256 } => {
-                let file = pm3_common::net::download_async(url, &dl, Some(sha256))
+            Artifact::Tarball { url, sha256, md5 } => {
+                let file = pm3_common::net::download_async(url, &dl, sha256.as_deref())
                     .await
                     .map_err(|e| anyhow!("{url}: {e}"))?;
+                if let Some(want) = md5 {
+                    let f2 = file.clone();
+                    let got = tokio::task::spawn_blocking(move || md5_file(&f2)).await??;
+                    if !got.eq_ignore_ascii_case(want) {
+                        bail!(
+                            "{url} does not match the MD5 its vendor publishes (expected {want}, got {got}); nothing was installed"
+                        );
+                    }
+                }
+                let sum = match sha256 {
+                    Some(s) => s.clone(),
+                    None => pm3_common::net::sha256_file(&file)?,
+                };
                 downloads.push(format!(
-                    "{} {} {sha256}",
+                    "{} {} {sum}",
                     pm3_common::net::file_name(url).unwrap_or(url),
                     r.version
                 ));
                 let x = tmp.join("x");
                 tokio::fs::create_dir_all(&x).await?;
                 let x2 = x.clone();
-                tokio::task::spawn_blocking(move || pm3_common::archive::unpack_tar_gz(&file, &x2))
-                    .await??;
+                let xz = url.ends_with(".tar.xz");
+                tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                    if xz {
+                        unpack_tar_xz(&file, &x2)
+                    } else {
+                        Ok(pm3_common::archive::unpack_tar_gz(&file, &x2)?)
+                    }
+                })
+                .await??;
                 // One top directory: its contents are the build.
                 let mut top: Vec<PathBuf> =
                     std::fs::read_dir(&x)?.flatten().map(|e| e.path()).collect();
@@ -421,6 +449,7 @@ impl Store {
         for l in &lib {
             soname_links(&tree.join(l))?;
         }
+        t64_links(&missing, &lib_dirs)?;
         let missing = missing_in(&checked);
         if !missing.is_empty() {
             bail!(
@@ -614,8 +643,115 @@ fn prune(engine: Engine, tree: &Path) -> anyhow::Result<()> {
             "valkey-check-rdb",
             "valkey-check-aof",
         ],
+        Engine::Mysql => &["mysqld", "mysql", "mysqladmin", "mysqldump"],
+        Engine::Mariadb => &[
+            "mariadbd",
+            "mariadb",
+            "mariadb-admin",
+            "mariadb-dump",
+            "mariadb-backup",
+            "mariadb-install-db",
+            "my_print_defaults",
+            "resolveip",
+            "mbstream",
+        ],
         _ => return Ok(()),
     };
+    if matches!(engine, Engine::Mysql | Engine::Mariadb) {
+        // Only what the server runs: programs, libraries, messages and the
+        // system tables' SQL. Tests (hundreds of MB), manuals, headers,
+        // documentation and support scripts go.
+        let top_keep = ["bin", "lib", "share", "scripts", "LICENSE", "COPYING"];
+        for e in std::fs::read_dir(tree)?.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !top_keep.contains(&name.as_str()) {
+                let p = e.path();
+                if p.is_dir() {
+                    std::fs::remove_dir_all(&p)?;
+                } else {
+                    std::fs::remove_file(&p)?;
+                }
+            }
+        }
+        for gone in [
+            "share/man",
+            "share/doc",
+            "share/mysql-test",
+            "share/sql-bench",
+            "lib/pkgconfig",
+            // MeCab's Japanese dictionaries for full-text search: 130 MB.
+            "lib/mecab",
+            "include",
+            "mysql-test",
+            "sql-bench",
+        ] {
+            let _ = std::fs::remove_dir_all(tree.join(gone));
+        }
+        remove_matching(tree, &|p: &Path| {
+            let s = p.to_string_lossy();
+            s.ends_with(".a") || s.ends_with(".pdb") || s.contains("/debug/")
+        })?;
+        // MariaDB's plugins: the ones a server may load, not its tests,
+        // examples and big engines nobody asked for (RocksDB, Mroonga,
+        // Spider, CONNECT, S3: 300+ MB).
+        let plugins = tree.join("lib/plugin");
+        if engine == Engine::Mariadb && plugins.is_dir() {
+            const KEEP: &[&str] = &[
+                "auth_ed25519",
+                "auth_gssapi",
+                "auth_gssapi_client",
+                "caching_sha2_password",
+                "client_ed25519",
+                "dialog",
+                "mysql_clear_password",
+                "parsec",
+                "disks",
+                "file_key_management",
+                "hashicorp_key_management",
+                "ha_archive",
+                "ha_blackhole",
+                "ha_federatedx",
+                "locales",
+                "metadata_lock_info",
+                "password_reuse_check",
+                "provider_bzip2",
+                "provider_lz4",
+                "provider_lzma",
+                "provider_lzo",
+                "provider_snappy",
+                "query_cache_info",
+                "query_response_time",
+                "server_audit",
+                "simple_password_check",
+                "sql_errlog",
+                "type_mysql_json",
+                "type_mysql_timestamp",
+                "zstd",
+            ];
+            for e in std::fs::read_dir(&plugins)?.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let stem = name.strip_suffix(".so").unwrap_or("");
+                if !KEEP.contains(&stem) {
+                    let p = e.path();
+                    let _ = if p.is_dir() {
+                        std::fs::remove_dir_all(&p)
+                    } else {
+                        std::fs::remove_file(&p)
+                    };
+                }
+            }
+            let _ = std::fs::remove_file(tree.join("lib/libgalera_smm.so"));
+        }
+        strip_debug(tree);
+        // mariadb-install-db lives in scripts/ and wants its tools in bin/.
+        if engine == Engine::Mariadb && tree.join("scripts/mariadb-install-db").is_file() {
+            let _ = std::fs::remove_file(tree.join("bin/mariadb-install-db"));
+            std::fs::copy(
+                tree.join("scripts/mariadb-install-db"),
+                tree.join("bin/mariadb-install-db"),
+            )?;
+        }
+    }
     let bin = tree.join("bin");
     for e in std::fs::read_dir(&bin)?.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
@@ -629,6 +765,112 @@ fn prune(engine: Engine, tree: &Path) -> anyhow::Result<()> {
         for name in ["valkey-check-rdb", "valkey-check-aof"] {
             let _ = std::fs::remove_file(bin.join(name));
             std::os::unix::fs::symlink("valkey-server", bin.join(name))?;
+        }
+    }
+    Ok(())
+}
+
+/// Debug symbols out of the programs and libraries (MariaDB ships
+/// `mariadbd` at 400 MB with them), when the system has `strip`.
+fn strip_debug(tree: &Path) {
+    let Ok(probe) = std::process::Command::new("strip")
+        .arg("--version")
+        .output()
+    else {
+        return;
+    };
+    if !probe.status.success() {
+        return;
+    }
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            let Ok(m) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if m.is_dir() {
+                walk(&p, out);
+            } else if m.is_file() && is_elf(&p) {
+                out.push(p);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(&tree.join("bin"), &mut files);
+    walk(&tree.join("lib"), &mut files);
+    for chunk in files.chunks(64) {
+        let _ = std::process::Command::new("strip")
+            .arg("--strip-debug")
+            .args(chunk)
+            .output();
+    }
+}
+
+/// Removes files under `dir` that `gone` names.
+fn remove_matching(dir: &Path, gone: &dyn Fn(&Path) -> bool) -> anyhow::Result<()> {
+    for e in std::fs::read_dir(dir)?.flatten() {
+        let p = e.path();
+        let meta = std::fs::symlink_metadata(&p)?;
+        if meta.is_dir() {
+            remove_matching(&p, gone)?;
+        } else if gone(&p) {
+            std::fs::remove_file(&p)?;
+        }
+    }
+    Ok(())
+}
+
+/// Unpacks a `.tar.xz` through a temporary `.tar` beside it: the whole
+/// archive never sits in memory.
+fn unpack_tar_xz(file: &Path, dest: &Path) -> anyhow::Result<()> {
+    let tar = file.with_extension("");
+    {
+        let input = std::fs::File::open(file)?;
+        let mut out = std::io::BufWriter::new(std::fs::File::create(&tar)?);
+        lzma_rs::xz_decompress(&mut std::io::BufReader::new(input), &mut out)
+            .map_err(|e| anyhow!("{}: {e:?}", file.display()))?;
+        use std::io::Write;
+        out.flush()?;
+    }
+    // The archive is no longer needed: its sum is in the record.
+    let _ = std::fs::remove_file(file);
+    let r =
+        pm3_common::archive::unpack_tar(std::io::BufReader::new(std::fs::File::open(&tar)?), dest);
+    let _ = std::fs::remove_file(&tar);
+    Ok(r?)
+}
+
+/// MD5 of a file in hex: what MySQL publishes for its archives.
+fn md5_file(path: &Path) -> anyhow::Result<String> {
+    use md5::Digest;
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut h = md5::Md5::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(pm3_common::net::hex(&h.finalize()))
+}
+
+/// Debian 13 and Ubuntu 24.04 renamed some libraries for 64-bit time:
+/// `libaio.so.1` is `libaio.so.1t64` there. A link under the old name lets
+/// a vendor's build find it.
+fn t64_links(missing: &[String], dirs: &[PathBuf]) -> anyhow::Result<()> {
+    for so in missing {
+        for d in dirs {
+            let t64 = d.join(format!("{so}t64"));
+            if t64.symlink_metadata().is_ok() && d.join(so).symlink_metadata().is_err() {
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(format!("{so}t64"), d.join(so))?;
+            }
         }
     }
     Ok(())

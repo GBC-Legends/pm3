@@ -21,6 +21,7 @@ tower-http = { version = "0.6", default-features = false, features = ["cors"], o
 # zstd: Ubuntu packages and backups; xz: Debian packages (pure Rust).
 zstd = { version = "0.13", default-features = false }
 lzma-rs = "0.3"
+md5 = { package = "md-5", version = "0.10" }
 blake3 = "1"
 tar.workspace = true
 dsync-core.workspace = true

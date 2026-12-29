@@ -37,6 +37,15 @@ fn err(message: impl Into<String>) -> NetError {
 /// The settings of one download: `sha256` makes dsync check the file.
 fn config(sha256: Option<&str>) -> Result<dsync::Config, NetError> {
     let mut cfg = dsync::Config::default();
+    // Some vendors (dev.mysql.com) refuse a request whose only agent is dsync's.
+    cfg.set(
+        "header",
+        concat!(
+            "User-Agent: pm3/",
+            env!("CARGO_PKG_VERSION"),
+            " (+https://pm3.stegailo.com)"
+        ),
+    )?;
     if let Some(sum) = sha256 {
         cfg.set("digest", &format!("sha256:{sum}"))?;
     }
@@ -78,16 +87,44 @@ pub fn download(url: &str, dir: &Path, sha256: Option<&str>) -> Result<PathBuf, 
     Ok(path)
 }
 
-/// [`download`] on the caller's Tokio runtime (for the daemon).
+/// A multi-threaded runtime of its own for dsync's work: parts of dsync
+/// call `block_in_place`, which a current-thread runtime (the daemon's)
+/// does not allow.
+fn dsync_runtime() -> &'static tokio::runtime::Runtime {
+    static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("pm3-dsync")
+            .enable_all()
+            .build()
+            .expect("a runtime for dsync")
+    })
+}
+
+/// Runs `f` (dsync's work) on [`dsync_runtime`] and waits for it from any runtime.
+pub async fn on_dsync_runtime<F, T>(f: F) -> T
+where
+    F: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    match dsync_runtime().spawn(f).await {
+        Ok(v) => v,
+        Err(e) => std::panic::resume_unwind(e.into_panic()),
+    }
+}
+
+/// [`download`] for async callers (the daemon).
 pub async fn download_async(
     url: &str,
     dir: &Path,
     sha256: Option<&str>,
 ) -> Result<PathBuf, NetError> {
-    let name = check_url(url)?;
+    let name = check_url(url)?.to_string();
     let cfg = config(sha256)?;
-    let report = dsync::sync_async(url, &dir.to_string_lossy(), &cfg).await?;
-    let path = finish(dir, name, report)?;
+    let (u, d) = (url.to_string(), dir.to_string_lossy().into_owned());
+    let report = on_dsync_runtime(async move { dsync::sync_async(&u, &d, &cfg).await }).await?;
+    let path = finish(dir, &name, report)?;
     verify(&path, sha256)?;
     Ok(path)
 }
@@ -114,6 +151,47 @@ pub async fn fetch_text_async(url: &str, scratch: &Path) -> Result<String, NetEr
             .map_err(|e| err(format!("{url}: {e}"))),
         Err(e) => Err(e),
     };
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    out
+}
+
+/// A web page whose address names no file (`…/community/?version=8.4.6`):
+/// dsync saves it under a name of its own, the only file of a fresh directory.
+pub async fn fetch_page_async(url: &str, scratch: &Path) -> Result<String, NetError> {
+    if !url.starts_with("https://") {
+        return Err(err(format!("'{url}' is not an https:// address")));
+    }
+    let dir = scratch.join(format!("fetch-{}", unique()));
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|e| err(format!("{}: {e}", dir.display())))?;
+    let out = async {
+        let cfg = config(None)?;
+        let (u, d) = (url.to_string(), dir.to_string_lossy().into_owned());
+        let report = on_dsync_runtime(async move { dsync::sync_async(&u, &d, &cfg).await }).await?;
+        if report.errors() > 0 {
+            return Err(err(format!("the download of {url} had errors")));
+        }
+        let file = std::fs::read_dir(&dir)
+            .map_err(|e| err(format!("{}: {e}", dir.display())))?
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.is_file())
+            .ok_or_else(|| err(format!("the download of {url} left no file")))?;
+        let bytes = std::fs::read(&file).map_err(|e| err(format!("{url}: {e}")))?;
+        // Some servers compress whatever the client says; pages need not be UTF-8.
+        let bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
+            let mut out = Vec::new();
+            flate2::read::GzDecoder::new(&bytes[..])
+                .read_to_end(&mut out)
+                .map_err(|e| err(format!("{url}: {e}")))?;
+            out
+        } else {
+            bytes
+        };
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+    .await;
     let _ = tokio::fs::remove_dir_all(&dir).await;
     out
 }

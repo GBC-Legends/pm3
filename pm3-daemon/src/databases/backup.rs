@@ -8,7 +8,7 @@
 //! gets the files through dsync, and `keep`/`keep=`/`keep-local` remove
 //! the old ones, by the names pm3 gave them.
 
-use super::{Runtime, app_databases, valkey};
+use super::{Runtime, app_databases, mysql, valkey};
 use anyhow::{Context, anyhow, bail};
 use pm3_common::database::{Backup, Compress, Engine, Keep, Target};
 use serde::{Deserialize, Serialize};
@@ -310,6 +310,27 @@ async fn make(
             }
         }
         (Engine::Postgres, f) => bail!("postgres backups in format {f} come in a later pm3"),
+        (Engine::Mysql | Engine::Mariadb, "sql") => {
+            // One transaction's view of InnoDB; routines, triggers, events.
+            for db in app_databases(&rt.settings, &rt.project) {
+                let mut cmd = rt.tool(mysql::tools(rt.engine).dump)?;
+                cmd.arg(format!(
+                    "--defaults-file={}",
+                    mysql::client_file(rt).display()
+                ))
+                .args([
+                    "--single-transaction",
+                    "--routines",
+                    "--triggers",
+                    "--events",
+                    "--no-tablespaces",
+                    "--databases",
+                    &db,
+                ]);
+                let name = format!("{base}-{db}.sql{}", compress.suffix());
+                files.push(capture(cmd, &out.join(&name), compress).await?);
+            }
+        }
         (Engine::Valkey, _) => {
             let before = valkey::admin(rt, &["LASTSAVE"])
                 .await
@@ -522,7 +543,15 @@ async fn send(
     }
     for f in &record.files {
         let src = out.join(&f.name);
-        let report = dsync::sync_async(&src.to_string_lossy(), &dest, &cfg)
+        let (s2, d2, c2) = (
+            src.to_string_lossy().into_owned(),
+            dest.clone(),
+            cfg.clone(),
+        );
+        let report =
+            pm3_common::net::on_dsync_runtime(
+                async move { dsync::sync_async(&s2, &d2, &c2).await },
+            )
             .await
             .map_err(|e| anyhow!("{e}"))?;
         if report.errors() > 0 {
@@ -535,11 +564,15 @@ async fn send(
         },
         None => block.keep,
     };
-    let listed = match dsync::list_async(&t.url, &cfg).await {
-        Ok(l) => l,
-        // Nothing to rotate yet.
-        Err(_) => return Ok(()),
-    };
+    let (u2, c2) = (t.url.clone(), cfg.clone());
+    let listed =
+        match pm3_common::net::on_dsync_runtime(async move { dsync::list_async(&u2, &c2).await })
+            .await
+        {
+            Ok(l) => l,
+            // Nothing to rotate yet.
+            Err(_) => return Ok(()),
+        };
     let prefix = block_prefix(rt, block);
     let mut runs: Vec<(String, Vec<String>)> = Vec::new();
     for e in listed {
@@ -561,7 +594,11 @@ async fn send(
         .flat_map(|(_, f)| f)
         .collect();
     if !old.is_empty() {
-        let report = dsync::remove_async(&t.url, &old, &cfg)
+        let (u2, c2) = (t.url.clone(), cfg.clone());
+        let report =
+            pm3_common::net::on_dsync_runtime(
+                async move { dsync::remove_async(&u2, &old, &c2).await },
+            )
             .await
             .map_err(|e| anyhow!("removing old backups: {e}"))?;
         if report.errors() > 0 {
@@ -750,6 +787,27 @@ pub async fn restore(rt: &Runtime, id: Option<&str>) -> anyhow::Result<String> {
             }
             if plain != out.join(&f.name) {
                 let _ = std::fs::remove_file(&plain);
+            }
+        }
+        Engine::Mysql | Engine::Mariadb => {
+            for f in &r.files {
+                let path = out.join(&f.name);
+                let plain = unpack(&path, compress, &out).await?;
+                let mut cmd = rt.tool(mysql::tools(rt.engine).client)?;
+                cmd.arg(format!(
+                    "--defaults-file={}",
+                    mysql::client_file(rt).display()
+                ))
+                .stdin(std::fs::File::open(&plain)?)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped());
+                let o = cmd.output().await?;
+                if plain != path {
+                    let _ = std::fs::remove_file(&plain);
+                }
+                if !o.status.success() {
+                    bail!("{}: {}", f.name, String::from_utf8_lossy(&o.stderr).trim());
+                }
             }
         }
         e => bail!("restoring {e} comes in a later pm3"),
