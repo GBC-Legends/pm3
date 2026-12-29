@@ -12,9 +12,28 @@ The full list of shipped work is on the [roadmap page](/roadmap/). Follow the [G
 
 In release order, without dates.
 
-- **0.8.0, alerts and metrics**: crash notifications (webhook, Telegram, Slack), Prometheus export with a Grafana dashboard, health checks and alert rules, a year of minute averages.
-- **Platforms**: `pm3 run` in containers, macOS (launchd), Windows service, OpenRC.
+- **0.8.1, a year of metrics**: seconds for a day, minutes for a month, 15 minutes for a year, each point with its average and maximum. The step and retention of each tier are settings, like log rotation, down to a year of seconds for those who want it. Server CPU, memory and disk in `pm3 monit`.
+- **0.8.2, MongoDB** as a database engine.
+- **0.8.3, Windows 11**: a release zip with `install.ps1` and a Windows service, then databases and backups there.
+- **0.8.x**: backups restored aside on a schedule to verify them (`verify`), and engines built from source where the vendor has no build.
+- **Platforms**: `pm3 run` in containers, macOS (launchd), OpenRC.
 - **Later**: `pm3-web`, a panel for many servers.
+
+## 0.8.0
+
+Databases next to your processes, alerts and metrics export. See [Databases](/docs/databases/databases/), [Alerts](/docs/monitoring/alerts/) and [Metrics export](/docs/monitoring/metrics-export/).
+
+- **Databases in the project file**: `database "db" { engine "postgres 18" }`, also MySQL, MariaDB, Valkey and SQLite. pm3 installs the vendor's build into a shared store, runs the database as its own OS user on loopback, makes the app's role and databases, and gives the processes that `uses` it `DATABASE_URL` and the engine's variables. Postgres extensions from PGDG packages. `pm3 db url`, `shell`, `rotate`, `trust`; `pm3 engines ls`, `gc`, `repair`.
+- **Backups**: a schedule, retention by count or by day, week and month, copies to a directory, S3, SSH or dsync, `encrypt-env`, `before`/`after` hooks and commands of your own. `pm3 db backup`, `backups`, `restore`, `import --from URL | --from-file`, and `pm3 logs db --backup`. `pm3 ls` shows each backup block under its database.
+- **Updates**: minor releases on a schedule, with a backup first and the old build back if the new one does not start; `pm3 db update --now`. Another major version is never taken by itself: `pm3 db upgrade --to 18` moves the data (`pg_upgrade` for postgres) and keeps the old copy until `--finish`.
+- **Alerts**: Telegram, Slack and webhooks for crashes, failed jobs and backups, a filling disk and rules for memory, CPU, restarts and backup age; `pm3 notify test`. The same notices under `pm3 ls`.
+- **The disk**: `warn`, `free` and `critical` levels; at `free` old log archives and sent backups go first, `logs-max-total` caps all logs.
+- **Metrics export**: a Prometheus `/metrics` endpoint, VictoriaMetrics and OTLP push.
+- **`pm3 schema`, `pm3 explain PATH`** and problems with their fix in `pm3 check --json`, for editors and AI tools.
+- **`pm3 init`** finds the databases a project uses and offers `database` blocks for them; `pm3 describe` shows a database with its users.
+- **`pm3 update`** downloads with resumable transfers, checks `SHA256SUMS` and rolls back if the new daemon cannot read `~/.pm3`.
+- **Windows**: the code builds for Windows without databases and backups, a step towards 0.8.3; there is no Windows release yet.
+- `import compose` is not planned: pm3 does not run Docker images.
 
 ## 0.7.2
 

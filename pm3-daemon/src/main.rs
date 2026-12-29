@@ -7,11 +7,14 @@ use pm3_daemon::start_application;
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.as_slice() == ["--version"] {
-        println!("pm3-daemon {}", env!("CARGO_PKG_VERSION"));
+        println!("pm3-daemon {}", pm3_daemon::version_line());
         return;
     }
+    if args.as_slice() == ["--self-test"] {
+        std::process::exit(pm3_daemon::self_test());
+    }
     if !args.is_empty() {
-        eprintln!("Usage: pm3-daemon [--version]");
+        eprintln!("Usage: pm3-daemon [--version | --self-test]");
         std::process::exit(2);
     }
     match start_application().await {

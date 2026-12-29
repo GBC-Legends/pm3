@@ -14,21 +14,38 @@ pm3-common.workspace = true
 base64.workspace = true
 rand_core.workspace = true
 serde_json.workspace = true
+serde.workspace = true
 # HTTP metrics/logs API: kept in the tree but compiled out unless `--features http-api`.
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"], optional = true }
 tower-http = { version = "0.6", default-features = false, features = ["cors"], optional = true }
-zstd = { version = "0.13", default-features = false, optional = true }
+# zstd: Ubuntu packages and backups; xz: Debian packages (pure Rust).
+zstd = { version = "0.13", default-features = false }
+lzma-rs = "0.3"
+md5 = { package = "md-5", version = "0.10" }
+blake3 = "1"
+# encrypt-env of backups (pm3-common has it for the protocol).
+chacha20poly1305.workspace = true
+tar.workspace = true
+dsync-core.workspace = true
 bytes = { version = "1.0", optional = true }
 tokio-stream = { version = "0.1", optional = true }
 dotenvy = "0.15"
+# Alerts and metrics export: the same TLS stack dsync-core already brings.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls-native-certs = "0.8"
+webpki-roots = "1"
 regex-lite = "0.1"
 # Gzip for rotated logs; the pure-Rust backend keeps cross builds free of C.
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [features]
-default = []
+# Database backups: jobs, formats, compression, encryption, `to`, verify,
+# restore, import. dsync-core stays in both builds (updates, engines).
+default = ["backups"]
+backups = ["pm3-common/backups"]
 # Unauthenticated loopback HTTP API (metrics, log streaming). Off by default.
-http-api = ["dep:axum", "dep:tower-http", "dep:zstd", "dep:bytes", "dep:tokio-stream"]
+http-api = ["dep:axum", "dep:tower-http", "dep:bytes", "dep:tokio-stream"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

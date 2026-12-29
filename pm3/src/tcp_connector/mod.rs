@@ -1,15 +1,21 @@
 pub mod apply;
 pub mod batch;
 pub mod check;
+pub mod db;
 pub mod describe;
+pub mod engines;
 pub mod export;
 pub mod import;
 pub mod init;
+#[cfg(unix)]
+pub mod install;
 pub mod jobs;
 pub mod logs;
 pub mod metrics;
 pub mod monitor;
+pub mod notify;
 pub mod project;
+pub mod schema;
 pub mod start;
 pub mod status;
 pub mod update;
@@ -111,6 +117,9 @@ fn command_name(cmd: &Command) -> &'static str {
         Command::Scale { .. } => "scale",
         Command::Reload { .. } => "reload",
         Command::Job { .. } => "job",
+        Command::Db { .. } => "db",
+        Command::Engines { .. } => "engines",
+        Command::NotifyTest => "notify test",
     }
 }
 
@@ -168,6 +177,15 @@ fn reply_timeout(cmd: &Command) -> Option<Duration> {
         | Command::Scale { .. } => Some(Duration::from_secs(120)),
         // Waits for each layer, and each instance, to be ready.
         Command::Apply(_) | Command::Reload { .. } => Some(Duration::from_secs(900)),
+        // Downloads and unpacks an engine.
+        // pg_upgrade copies the data.
+        Command::Db {
+            action: pm3_common::protocol::DbAction::Upgrade,
+            ..
+        } => Some(Duration::from_secs(3900)),
+        Command::Engines { .. } | Command::Db { .. } => Some(Duration::from_secs(600)),
+        // Each channel is given 15 s.
+        Command::NotifyTest => Some(Duration::from_secs(60)),
         _ => Some(Duration::from_secs(10)),
     }
 }

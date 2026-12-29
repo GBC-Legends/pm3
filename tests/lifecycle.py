@@ -131,6 +131,37 @@ def free_ports(count):
     raise RuntimeError('no free ports')
 
 
+def resp(url, *command):
+    """One command to valkey at a redis:// URL; the reply as text."""
+    from urllib.parse import urlsplit
+    u = urlsplit(url)
+    s = socket.create_connection((u.hostname, u.port), timeout=10)
+    f = s.makefile('rb')
+
+    def send(*words):
+        s.sendall(b''.join([f'*{len(words)}\r\n'.encode()]
+                           + [f'${len(w.encode())}\r\n{w}\r\n'.encode() for w in words]))
+        line = f.readline().decode().rstrip('\r\n')
+        if line.startswith('$'):
+            n = int(line[1:])
+            return None if n < 0 else f.read(n + 2)[:-2].decode()
+        if line.startswith('-'):
+            raise RuntimeError(line)
+        return line[1:]
+    try:
+        if u.password:
+            send(*(['AUTH', u.username, u.password] if u.username else ['AUTH', u.password]))
+        return send(*command)
+    finally:
+        s.close()
+
+
+def needs_root(test):
+    """Databases run as their own OS users: the daemon must be root."""
+    return unittest.skipUnless(os.geteuid() == 0 and not os.environ.get('PM3_NO_DB_TESTS'),
+                               'databases need a root daemon (set PM3_NO_DB_TESTS to skip)')(test)
+
+
 class Lifecycle(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='pm3-lifecycle-')
@@ -1508,6 +1539,174 @@ else:
         ready = float((project/'ready-at').read_text())
         self.assertGreaterEqual(api['t'], ready)
         self.assertEqual(self.proc('db')['health'], 'healthy')
+
+
+    # Databases. Engines come from /var/lib/pm3/engines (downloaded once).
+
+    def db_cleanup(self, project_name, *entities):
+        import hashlib, shutil
+        def clean():
+            home = str(self.home/'.pm3')
+            base = Path('/var/lib/pm3/instances')/hashlib.sha256(home.encode()).hexdigest()[:12]
+            shutil.rmtree(base, ignore_errors=True)
+            for e in entities:
+                subprocess.run(['userdel', f'pm3-{project_name}-{e}'], capture_output=True)
+        # Runs after delete all (cleanups run last first).
+        self.addCleanup(clean)
+
+    def ls_entity(self, name):
+        tree = json.loads(self.cli('--json', 'ls'))
+        return next(e for p in tree['projects'] for e in p['entities'] if e['name'] == name)
+
+    @needs_root
+    def test_sqlite_is_given_to_its_users_backed_up_and_restored(self):
+        import sqlite3
+        self.db_cleanup('lclite')
+        project = self.project('lite')
+        self.write_infra(project, 'project "lclite"\n',
+                         'database "lite" {\n    engine "sqlite"\n    file "data/app.db"\n    backup "0 3 * * *"\n}\n',
+                         self.block('api', uses='"lite"'))
+        self.apply_json(project)
+        api = self.wait_runs(project, 'api', 1)
+        self.assertIn('app.db', api['env']['DATABASE_URL'])
+        db = project/'data/app.db'
+        con = sqlite3.connect(db)
+        con.execute('CREATE TABLE t(v)')
+        con.execute("INSERT INTO t VALUES ('before')")
+        con.commit()
+        con.close()
+        self.assertIn('lite', self.cli('db', 'backup', 'lite'))
+        row = self.ls_entity('lite')['backups'][0]
+        self.assertEqual((row['block'], row['last_run']['result']), ('backup', 'ok'))
+        self.assertIsNotNone(row['next_run'])
+        con = sqlite3.connect(db)
+        con.execute("UPDATE t SET v = 'after'")
+        con.commit()
+        con.close()
+        self.cli('db', 'restore', 'lite', '--yes')
+        con = sqlite3.connect(db)
+        self.assertEqual(con.execute('SELECT v FROM t').fetchall(), [('before',)])
+        con.close()
+        info = json.loads(self.cli('describe', 'lite', '--json'))['database']
+        self.assertEqual(info['used_by'][0]['name'], 'api')
+        self.assertIn('DATABASE_URL', info['used_by'][0]['vars'])
+
+    @needs_root
+    def test_valkey_keeps_its_data_through_a_major_upgrade(self):
+        self.db_cleanup('lcvk', 'kv')
+        project = self.project('vk')
+        self.write_infra(project, 'project "lcvk"\n',
+                         'database "kv" {\n    engine "valkey 8"\n}\n',
+                         self.block('api', uses='"kv"'))
+        self.apply_json(project)
+        api = self.wait_runs(project, 'api', 1)
+        self.assertTrue(api['env']['REDIS_URL'].startswith('redis'))
+        url = json.loads(self.cli('--json', 'db', 'url', 'kv', '--reveal'))['url']
+        self.wait_for(lambda: self.proc('kv')['health'] == 'healthy', timeout=30)
+        # The app's user may not SAVE; valkey writes its data when it stops.
+        resp(url, 'SET', 'k', 'kept')
+        infra = project/'infra.pm3.kdl'
+        infra.write_text(infra.read_text().replace('valkey 8', 'valkey 9'))
+        self.apply_json(project)
+        # Another major version in the file: it runs what its data is, and says so.
+        self.wait_for(lambda: self.proc('kv')['health'] == 'healthy', timeout=30)
+        self.assertIn('pm3 db upgrade kv --to 9', self.cli('ls'))
+        self.assertEqual(resp(url, 'GET', 'k'), 'kept')
+        no_backup = self.run_cli('db', 'upgrade', 'kv', '--to', '9')
+        self.assertNotEqual(no_backup.returncode, 0)
+        self.assertIn('--yes', no_backup.stdout + no_backup.stderr)
+        out = self.cli('db', 'upgrade', 'kv', '--to', '9', '--yes')
+        self.assertRegex(out, r'valkey 8\.[\d.]+ → 9\.')
+        self.assertEqual(resp(url, 'GET', 'k'), 'kept')
+        self.assertNotIn('db upgrade kv --to', self.cli('ls'))
+        self.assertIn('removed', self.cli('db', 'upgrade', 'kv', '--finish'))
+
+    def psql(self, url, sql):
+        """psql of the build the database runs on, as the app."""
+        build = Path('/var/lib/pm3/engines')/json.loads(self.cli('describe', 'db', '--json'))['database']['build']
+        psql = next(p for p in build.rglob('psql') if p.is_file())
+        libs = ':'.join(str(d) for d in build.rglob('x86_64-linux-gnu') if d.is_dir())
+        out = subprocess.run([str(psql), url, '-tAc', sql], capture_output=True, text=True, timeout=30,
+                             env={'LD_LIBRARY_PATH': libs, 'PATH': '/usr/bin:/bin'})
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return out.stdout.strip()
+
+    @needs_root
+    def test_postgres_takes_a_dump_and_comes_back_from_a_backup(self):
+        self.db_cleanup('lcpg', 'db')
+        project = self.project('pg')
+        self.write_infra(project, 'project "lcpg"\n',
+                         'database "db" {\n    engine "postgres 18"\n    backup "0 3 * * *"\n}\n',
+                         self.block('api', uses='"db"'))
+        self.apply_json(project)
+        api = self.wait_runs(project, 'api', 1)
+        for var in ('DATABASE_URL', 'PGHOST', 'PGPORT', 'PGUSER', 'PGPASSWORD', 'PGDATABASE'):
+            self.assertIn(var, api['env'])
+        (project/'dump.sql').write_text(
+            'CREATE TABLE t(v text);\nINSERT INTO t SELECT g::text FROM generate_series(1, 500) g;\n')
+        self.cli('db', 'import', 'db', '--from-file', str(project/'dump.sql'), '--yes')
+        url = api['env']['DATABASE_URL']
+        # Handed to the app's role: it may change what it got.
+        self.assertEqual(self.psql(url, 'SELECT count(*) FROM t'), '500')
+        self.cli('db', 'backup', 'db')
+        self.psql(url, 'DELETE FROM t')
+        self.cli('db', 'restore', 'db', '--yes')
+        self.assertEqual(self.psql(url, 'SELECT count(*) FROM t'), '500')
+        info = json.loads(self.cli('describe', 'db', '--json'))['database']
+        self.assertEqual(info['listen'][0], '127.0.0.1')
+        self.assertEqual(info['backups'][0]['last']['ok'], True)
+
+    def test_alerts_reach_a_webhook_and_metrics_are_served(self):
+        import http.server, threading, urllib.request
+        got = []
+
+        class Hook(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                got.append(self.rfile.read(int(self.headers['Content-Length'])).decode())
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+        hook_port, metrics_port = free_ports(1), free_ports(1)
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', hook_port), Hook)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        (self.home/'.pm3/.env').write_text(f'HOOK_URL="http://127.0.0.1:{hook_port}/pm3"\n')
+        (self.home/'.pm3/pm3.kdl').write_text(
+            f'notify "webhook" url-env="HOOK_URL"\nmetrics {{\n    prometheus "127.0.0.1:{metrics_port}"\n}}\n')
+        self.stop_daemon()
+        self.start_daemon()
+        self.assertIn('webhook', self.cli('notify', 'test'))
+        self.wait_for(lambda: got)
+        self.assertIn('test', got[0].lower())
+        self.start_app()
+
+        def scrape():
+            try:
+                with urllib.request.urlopen(f'http://127.0.0.1:{metrics_port}/metrics', timeout=2) as r:
+                    return r.read().decode()
+            except OSError:
+                return ''
+        self.wait_for(lambda: 'name="probe"' in scrape(), timeout=20)
+        self.assertRegex(scrape(), r'pm3_up\{[^}]*name="probe"[^}]*\} 1')
+
+    def test_schema_explain_and_check_problems_for_tools(self):
+        schema = json.loads(self.cli('--json', 'schema'))
+        names = [n['name'] for n in schema['files']['infra.pm3.kdl']]
+        self.assertEqual(names, ['project', 'process', 'cluster', 'job', 'database'])
+        self.assertIn('s3://', self.cli('explain', 'database.backup.to'))
+        wrong = self.run_cli('explain', 'database.bakup')
+        self.assertNotEqual(wrong.returncode, 0)
+        self.assertIn("did you mean 'backup'", wrong.stdout + wrong.stderr)
+        project = self.project('ck')
+        self.write_infra(project, 'project "shop"\n', self.block('api', restrat='"always"'))
+        out = self.run_cli('--json', 'check', str(project/'infra.pm3.kdl'))
+        self.assertEqual(out.returncode, 1)
+        problem = json.loads(out.stdout)['files'][0]['problems'][0]
+        self.assertEqual((problem['code'], problem['fix']['replace'], problem['fix']['with']),
+                         ('unknown-setting', 'restrat', 'restart'))
 
 
 if __name__ == '__main__':

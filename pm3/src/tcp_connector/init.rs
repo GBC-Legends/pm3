@@ -2,10 +2,12 @@
 //!
 //! It looks at the project to offer what to run (`package.json` scripts,
 //! Python entry points, Cargo and Go binaries, executable scripts) and the
-//! port it listens on, then asks at most five questions, each with a
+//! port it listens on, then asks at most seven questions, each with a
 //! default: the name, what to run, whether it is a web application (its
 //! port and a check that it answers), how many instances (more than one is
-//! a cluster) and whether a job runs on a schedule. The file is minimal,
+//! a cluster), whether a job runs on a schedule, and, when the dependencies
+//! point at databases (pg, ioredis, psycopg, sqlx, ...), whether to add them
+//! and back them up every night. The file is minimal,
 //! with commented hints at the settings people add next. It shows the file
 //! and the plan of `pm3 up --dry-run`, then writes it and starts it if
 //! asked. `--add` adds an entity to a file that exists; the rest of it,
@@ -291,6 +293,182 @@ pub struct Entity {
     pub schedule: Option<String>,
     /// `.env` is there.
     pub env_file: bool,
+    /// Databases of the file it connects to.
+    pub uses: Vec<String>,
+}
+
+/// A database the project's dependencies point at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Db {
+    pub name: String,
+    /// `postgres`, `mysql`, `mariadb`, `valkey`, `sqlite`.
+    pub engine: &'static str,
+    /// What gave it away: `pg in package.json`.
+    pub why: String,
+    pub backup: bool,
+}
+
+impl Db {
+    pub fn render(&self) -> String {
+        let mut s = format!(
+            "database {} {{
+",
+            quote(&self.name)
+        );
+        let engine = match self.engine {
+            "postgres" => "postgres 18",
+            "mysql" => "mysql 8.4",
+            "mariadb" => "mariadb 11.8",
+            "valkey" => "valkey 9",
+            other => other,
+        };
+        s.push_str(&format!(
+            "    engine {}
+",
+            quote(engine)
+        ));
+        if self.engine == "sqlite" {
+            s.push_str("    file \"data/app.db\"\n");
+        }
+        if self.backup {
+            s.push_str("    backup \"0 3 * * *\"\n");
+        } else {
+            s.push_str("    // backup \"0 3 * * *\"\n");
+        }
+        s.push_str("}\n");
+        s
+    }
+}
+
+/// Databases the project's dependencies and `.env.example` point at, one
+/// per engine.
+pub fn detect_databases(dir: &Path) -> Vec<(&'static str, String)> {
+    let mut found: Vec<(&'static str, String)> = Vec::new();
+    let mut add = |engine: &'static str, why: String| {
+        if !found.iter().any(|(e, _)| *e == engine) {
+            found.push((engine, why));
+        }
+    };
+    let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+    if let Some(pkg) = read_json(&dir.join("package.json")) {
+        let mut deps: Vec<String> = Vec::new();
+        for section in ["dependencies", "devDependencies"] {
+            if let Some(o) = pkg[section].as_object() {
+                deps.extend(o.keys().cloned());
+            }
+        }
+        for d in &deps {
+            let engine = match d.as_str() {
+                "pg" | "postgres" | "pg-promise" => Some("postgres"),
+                "mysql2" | "mysql" => Some("mysql"),
+                "mariadb" => Some("mariadb"),
+                "ioredis" | "redis" => Some("valkey"),
+                "better-sqlite3" | "sqlite3" => Some("sqlite"),
+                "prisma" | "@prisma/client" => {
+                    let schema = read("prisma/schema.prisma");
+                    let provider = schema
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| l.starts_with("provider") && !l.contains("prisma-client"))
+                        .unwrap_or_default()
+                        .to_string();
+                    if provider.contains("postgres") {
+                        Some("postgres")
+                    } else if provider.contains("mysql") {
+                        Some("mysql")
+                    } else if provider.contains("sqlite") {
+                        Some("sqlite")
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(e) = engine {
+                add(e, format!("{d} in package.json"));
+            }
+        }
+    }
+    let python = format!("{}\n{}", read("requirements.txt"), read("pyproject.toml")).to_lowercase();
+    for (pkg, engine) in [
+        ("psycopg", "postgres"),
+        ("asyncpg", "postgres"),
+        ("pymysql", "mysql"),
+        ("mysqlclient", "mysql"),
+        ("redis", "valkey"),
+    ] {
+        if python.contains(pkg) {
+            add(engine, format!("{pkg} in the Python dependencies"));
+        }
+    }
+    let cargo = read("Cargo.toml");
+    if let Some(line) = cargo.lines().find(|l| l.trim_start().starts_with("sqlx")) {
+        for (feature, engine) in [
+            ("postgres", "postgres"),
+            ("mysql", "mysql"),
+            ("sqlite", "sqlite"),
+        ] {
+            if line.contains(&format!("\"{feature}\"")) {
+                add(engine, "sqlx in Cargo.toml".into());
+            }
+        }
+    }
+    for (krate, engine) in [
+        ("redis", "valkey"),
+        ("rusqlite", "sqlite"),
+        ("tokio-postgres", "postgres"),
+    ] {
+        if cargo.lines().any(|l| {
+            l.trim_start().starts_with(&format!("{krate} "))
+                || l.trim_start().starts_with(&format!("{krate}="))
+        }) {
+            add(engine, format!("{krate} in Cargo.toml"));
+        }
+    }
+    for line in read(".env.example").lines() {
+        let Some((_, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim().trim_matches('"');
+        let engine = if value.starts_with("postgres://") || value.starts_with("postgresql://") {
+            "postgres"
+        } else if value.starts_with("mysql://") {
+            "mysql"
+        } else if value.starts_with("mariadb://") {
+            "mariadb"
+        } else if value.starts_with("redis://") || value.starts_with("valkey://") {
+            "valkey"
+        } else {
+            continue;
+        };
+        add(engine, ".env.example".into());
+    }
+    let order = ["postgres", "mysql", "mariadb", "valkey", "sqlite"];
+    found.sort_by_key(|(e, _)| order.iter().position(|o| o == e));
+    found
+}
+
+/// Names for the databases found: db, cache, local.
+fn name_databases(found: &[(&'static str, String)], taken: &[String], backup: bool) -> Vec<Db> {
+    let mut taken = taken.to_vec();
+    found
+        .iter()
+        .map(|(engine, why)| {
+            let base = match *engine {
+                "valkey" => "cache",
+                "sqlite" => "local",
+                _ => "db",
+            };
+            let name = free_name(base, &taken);
+            taken.push(name.clone());
+            Db {
+                name,
+                engine,
+                why: why.clone(),
+                backup,
+            }
+        })
+        .collect()
 }
 
 /// A KDL string.
@@ -351,7 +529,12 @@ impl Entity {
             line("// retries 2".into());
         } else {
             line("// max-memory \"512M\"".into());
-            line("// depends-on \"db\"".into());
+        }
+        if !self.uses.is_empty() {
+            let names: Vec<String> = self.uses.iter().map(|u| quote(u)).collect();
+            line(format!("uses {}", names.join(" ")));
+        } else if self.schedule.is_none() {
+            line("// uses \"db\"".into());
         }
         s.push_str("}\n");
         s
@@ -359,12 +542,16 @@ impl Entity {
 }
 
 /// A new project file.
-pub fn compose(project: &str, entities: &[Entity]) -> String {
+pub fn compose(project: &str, entities: &[Entity], dbs: &[Db]) -> String {
     let mut out = format!(
         "// pm3 up starts this project, pm3 down stops it; pm3 check shows every setting.\n\
          project {}\n",
         quote(project)
     );
+    for d in dbs {
+        out.push('\n');
+        out.push_str(&d.render());
+    }
     for e in entities {
         out.push('\n');
         out.push_str(&e.render());
@@ -379,14 +566,18 @@ pub fn compose(project: &str, entities: &[Entity]) -> String {
 }
 
 /// `existing` with the entities added at its end.
-pub fn append(existing: &str, entities: &[Entity]) -> String {
+pub fn append(existing: &str, entities: &[Entity], dbs: &[Db]) -> String {
     let mut out = existing.to_string();
-    for e in entities {
+    let blocks = dbs
+        .iter()
+        .map(Db::render)
+        .chain(entities.iter().map(Entity::render));
+    for block in blocks {
         if !out.ends_with('\n') {
             out.push('\n');
         }
         out.push('\n');
-        out.push_str(&e.render());
+        out.push_str(&block);
     }
     out
 }
@@ -685,11 +876,13 @@ fn defaults(
         instances: 1,
         schedule: None,
         env_file: dir.join(".env").is_file(),
+        uses: Vec::new(),
     };
     let text = match existing {
-        Some(text) => append(text, std::slice::from_ref(&entity)),
-        None => compose(dir_name, std::slice::from_ref(&entity)),
+        Some(text) => append(text, std::slice::from_ref(&entity), &[]),
+        None => compose(dir_name, std::slice::from_ref(&entity), &[]),
     };
+    let found = detect_databases(dir);
     check(&text, file)?;
     write(file, &text)?;
     if !ui::json() {
@@ -701,6 +894,16 @@ fn defaults(
             entity.name,
             entity.run
         );
+        if !found.is_empty() {
+            let engines: Vec<&str> = found.iter().map(|(e, _)| *e).collect();
+            println!(
+                "{}",
+                ui::dim(format!(
+                    "found {} in the dependencies; pm3 init --add (without --yes) adds them as databases",
+                    engines.join(", ")
+                ))
+            );
+        }
     }
     apply_now(file)
 }
@@ -753,7 +956,7 @@ fn ask_command(dir: &Path, candidates: &[Candidate], title: &str) -> std::io::Re
     Ok(line.trim().to_string())
 }
 
-/// The questions; at most five, each with a default.
+/// The questions; at most seven, each with a default.
 fn interview(
     file: &Path,
     dir: &Path,
@@ -848,6 +1051,7 @@ fn interview(
         instances,
         schedule: None,
         env_file: dir.join(".env").is_file(),
+        uses: Vec::new(),
     }];
 
     // 5. A job on a schedule.
@@ -891,12 +1095,48 @@ fn interview(
             instances: 1,
             schedule: Some(schedule),
             env_file: dir.join(".env").is_file(),
+            uses: Vec::new(),
         });
     }
 
+    // 6. Databases the dependencies point at; 7. a nightly backup of them.
+    let mut dbs = Vec::new();
+    let found = detect_databases(dir);
+    if !found.is_empty() {
+        let engines: Vec<&str> = found.iter().map(|(e, _)| *e).collect();
+        let why: Vec<&str> = found.iter().map(|(_, w)| w.as_str()).collect();
+        let add = cliclack::select(format!(
+            "Found {}: add as databases?",
+            engines.join(" and ")
+        ))
+        .item(
+            true,
+            "Yes",
+            "pm3 installs and runs them; the app gets DATABASE_URL",
+        )
+        .item(false, "No", "")
+        .initial_value(true)
+        .interact()?;
+        if add {
+            cliclack::log::remark(format!("from: {}", why.join(", ")))?;
+            let backup = cliclack::select("Back them up every night at 03:00?")
+                .item(false, "No", "add a backup block later")
+                .item(true, "Yes", "kept here, 7 copies")
+                .initial_value(false)
+                .interact()?;
+            let mut all_taken: Vec<String> = taken.to_vec();
+            all_taken.extend(entities.iter().map(|e| e.name.clone()));
+            dbs = name_databases(&found, &all_taken, backup);
+            let names: Vec<String> = dbs.iter().map(|d| d.name.clone()).collect();
+            for e in entities.iter_mut() {
+                e.uses = names.clone();
+            }
+        }
+    }
+
     let text = match existing {
-        Some(text) => append(text, &entities),
-        None => compose(&name, &entities),
+        Some(text) => append(text, &entities, &dbs),
+        None => compose(&name, &entities, &dbs),
     };
     let parsed = match check(&text, file) {
         Ok(parsed) => parsed,
@@ -1002,6 +1242,7 @@ mod tests {
             instances: 4,
             schedule: None,
             env_file: true,
+            uses: vec!["db".into()],
         };
         let job = Entity {
             name: "nightly".into(),
@@ -1010,28 +1251,64 @@ mod tests {
             instances: 1,
             schedule: Some("0 3 * * *".into()),
             env_file: false,
+            uses: Vec::new(),
         };
-        let text = compose("shop", &[web, job.clone()]);
+        let db = Db {
+            name: "db".into(),
+            engine: "postgres",
+            why: "pg in package.json".into(),
+            backup: true,
+        };
+        let text = compose("shop", &[web, job.clone()], &[db]);
         for want in [
             "project \"shop\"\n",
             "cluster \"shop\" {\n    run \"./run.sh --name \\\"a b\\\"\"\n    instances 4\n    port 3000\n    health \"tcp:{port}\"\n",
             "    env-file \".env\"\n",
             "job \"nightly\" {\n    run \"./backup.sh\"\n    schedule \"0 3 * * *\"\n    // env-file \".env\"\n",
+            "database \"db\" {\n    engine \"postgres 18\"\n    backup \"0 3 * * *\"\n}\n",
+            "    uses \"db\"\n",
         ] {
             assert!(text.contains(want), "{want} in\n{text}");
         }
         let parsed = check(&text, &file).unwrap();
         assert_eq!(parsed.project, "shop");
-        assert_eq!(parsed.processes.len(), 2);
-        assert_eq!(parsed.processes[0].instances, 4);
-        assert_eq!(parsed.processes[0].exec_args, ["--name", "a b"]);
+        assert_eq!(parsed.processes.len(), 3);
+        let web = parsed
+            .processes
+            .iter()
+            .find(|p| p.proc_name == "shop")
+            .unwrap();
+        assert_eq!(web.instances, 4);
+        assert_eq!(web.exec_args, ["--name", "a b"]);
 
         // --add: the file stays as it is, the entity goes at its end.
         let mut more = job;
         more.name = "nightly-2".into();
-        let added = append(&text, &[more]);
+        let added = append(&text, &[more], &[]);
         assert!(added.starts_with(&text), "{added}");
-        assert_eq!(check(&added, &file).unwrap().processes.len(), 3);
+        assert_eq!(check(&added, &file).unwrap().processes.len(), 4);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn databases_are_found_in_the_dependencies() {
+        let d = project("dbs");
+        std::fs::write(
+            d.join("package.json"),
+            r#"{"dependencies": {"pg": "8", "ioredis": "5", "express": "4"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            d.join(".env.example"),
+            "DATABASE_URL=postgres://x\nQ=mysql://y\n",
+        )
+        .unwrap();
+        let found = detect_databases(&d);
+        let engines: Vec<&str> = found.iter().map(|(e, _)| *e).collect();
+        assert_eq!(engines, ["postgres", "mysql", "valkey"]);
+        let dbs = name_databases(&found, &["db".into()], false);
+        let names: Vec<&str> = dbs.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["db-2", "db-3", "cache"]);
         let _ = std::fs::remove_dir_all(d);
     }
 

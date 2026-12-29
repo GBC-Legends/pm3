@@ -25,7 +25,7 @@ export type ArgSpec = {
 	help: string;
 };
 
-export type CommandGroup = 'Processes' | 'Logs and monitoring' | 'Persistence' | 'Projects' | 'Moving from PM2' | 'Daemon and shell';
+export type CommandGroup = 'Processes' | 'Logs and monitoring' | 'Persistence' | 'Projects' | 'Databases' | 'Moving from PM2' | 'Daemon and shell';
 
 export type CommandSpec = {
 	name: string;
@@ -528,9 +528,9 @@ export const COMMANDS: CommandSpec[] = [
 		name: 'init',
 		aliases: [],
 		group: 'Projects',
-		summary: 'Write infra.pm3.kdl by answering five questions.',
+		summary: 'Write infra.pm3.kdl by answering a few questions.',
 		details:
-			'Looks at the directory (package.json scripts, Python, Cargo, Go, executable scripts) and asks: the name, what to run, whether it is a web application and its port, how many instances, and whether a job on a schedule goes with it. One instance is a process, more are a cluster. Then it shows the file and the plan of pm3 up --dry-run, and writes it and starts the project if you say so. If the file exists, pm3 init stops; pm3 init --add adds an entity to it.',
+			'Looks at the directory (package.json scripts, Python, Cargo, Go, executable scripts) and asks: the name, what to run, whether it is a web application and its port, how many instances, and whether a job on a schedule goes with it. One instance is a process, more are a cluster. It also finds the databases the project uses (package.json and its Prisma schema, Python, Cargo, .env.example) and offers a database block for each, with uses in the app. Then it shows the file and the plan of pm3 up --dry-run, and writes it and starts the project if you say so. If the file exists, pm3 init stops; pm3 init --add adds an entity to it.',
 		args: [
 			{
 				name: 'FILE',
@@ -768,7 +768,7 @@ export const COMMANDS: CommandSpec[] = [
 		group: 'Daemon and shell',
 		summary: 'Install the latest release with its own installer.',
 		details:
-			'Asks GitHub for the latest release (or TAG), then downloads that release\'s install.sh and runs it with sudo: it checks the download, saves the processes of every pm3 service on the server, switches the binaries, restarts the services and goes back to the old binaries if one does not come up. Works for a pm3 installed by install.sh, on Linux. Releases older than 0.7.0 are refused: they cannot read what 0.7 writes.',
+			'Asks GitHub for the latest release (or TAG), downloads the archive and its SHA256SUMS (resumed after a break, no curl needed), checks it, and lets the new build install itself with sudo: it saves the processes of every pm3 service on the server, checks the new daemon against ~/.pm3, switches the binaries, restarts the services and goes back to the old binaries if one does not come up. Works for a pm3 installed by install.sh, on Linux. Releases older than 0.7.0 are refused: they cannot read what 0.7 writes.',
 		args: [
 			{
 				name: 'TAG',
@@ -789,6 +789,103 @@ export const COMMANDS: CommandSpec[] = [
 			{ command: 'pm3 update --yes', note: 'Unattended, e.g. from a pm3 job' }
 		],
 		docs: '/docs/getting-started/updating/'
+	},
+	{
+		name: 'db',
+		aliases: [],
+		group: 'Databases',
+		summary: 'A database of a project: its address, client, password, backups and engine version.',
+		details:
+			'A database block in infra.pm3.kdl is installed and run by pm3; pm3 db works on it. url prints the address the apps get (the password hidden; --reveal shows it), shell opens psql, mysql, valkey-cli or sqlite3 as the app, rotate makes a new password and restarts the apps one at a time, trust accepts changed files of its engine build. backup, backups, restore and import handle its data; update installs a newer minor release, upgrade --to MAJOR moves the data to another major version and --finish drops the copy kept from before.',
+		args: [
+			{
+				name: 'ACTION',
+				kind: 'word',
+				required: true,
+				placeholder: 'url',
+				help: 'url, shell, rotate, trust, backup, backups, restore, import, update or upgrade.'
+			},
+			{ name: 'DB', kind: 'target', required: true, placeholder: 'db', help: 'The database: name or project/name.' },
+			{ name: 'ID', kind: 'word', required: false, placeholder: '20261229T030000Z', help: 'For restore: the backup to restore. Default: the newest.' }
+		],
+		options: [
+			{ flag: '--reveal', kind: 'flag', help: 'url: show the password.' },
+			{ flag: '--name', value: 'BLOCK', kind: 'text', placeholder: 'hourly', help: 'backup: the backup block. Default: the first.' },
+			{ flag: '--from', value: 'URL', kind: 'text', placeholder: 'postgres://old/shop', help: 'import: a database to read; restore: the `to` to take the backup from.' },
+			{ flag: '--from-file', value: 'FILE', kind: 'text', placeholder: 'shop.sql.gz', help: 'import: a dump file.' },
+			{ flag: '--now', kind: 'flag', help: 'update: install the newer release now.' },
+			{ flag: '--to', value: 'MAJOR', kind: 'text', placeholder: '18', help: 'upgrade: the major version to move the data to.' },
+			{ flag: '--finish', kind: 'flag', help: 'upgrade: drop the copy of the data kept from before.' },
+			{ flag: '--yes', short: '-y', kind: 'flag', help: 'Do not ask first.' }
+		],
+		examples: [
+			{ command: 'pm3 db url db', note: 'The address the apps get' },
+			{ command: 'pm3 db backups db', note: 'When, how big, where they went' },
+			{ command: 'pm3 db restore db', note: 'The newest backup, after a question' },
+			{ command: 'pm3 db update db', note: 'Is there a newer minor release?' },
+			{ command: 'pm3 db upgrade db --to 18', note: 'Move the data to postgres 18' }
+		],
+		docs: '/docs/databases/databases/'
+	},
+	{
+		name: 'engines',
+		aliases: [],
+		group: 'Databases',
+		summary: 'The engine builds pm3 installed for its databases.',
+		details:
+			'Every database of the server shares one store of engine builds. ls lists them with their size, the databases that use them and where they came from; gc removes the builds no database uses (also done daily); repair installs again the builds whose files changed.',
+		args: [
+			{ name: 'ACTION', kind: 'word', required: true, placeholder: 'ls', help: 'ls, gc or repair.' },
+			{ name: 'BUILD', kind: 'word', required: false, placeholder: 'postgres-18.1', help: 'repair: only this build.' }
+		],
+		options: [],
+		examples: [
+			{ command: 'pm3 engines ls', note: 'The builds and who uses them' },
+			{ command: 'pm3 engines gc', note: 'Remove unused builds' }
+		],
+		docs: '/docs/databases/updates/#the-store-of-builds'
+	},
+	{
+		name: 'notify',
+		aliases: [],
+		group: 'Logs and monitoring',
+		summary: 'Send a test message to every alert channel.',
+		details:
+			'The channels are the notify lines of ~/.pm3/pm3.kdl: telegram, slack or webhook, with their secrets in ~/.pm3/.env. pm3 notify test sends a message to each and says how each went.',
+		args: [{ name: 'ACTION', kind: 'word', required: true, placeholder: 'test', help: 'test.' }],
+		options: [],
+		examples: [{ command: 'pm3 notify test', note: 'Does every channel get through?' }],
+		docs: '/docs/monitoring/alerts/'
+	},
+	{
+		name: 'schema',
+		aliases: [],
+		group: 'Persistence',
+		summary: 'Every block and setting of infra.pm3.kdl and pm3.kdl.',
+		details:
+			'With their values, defaults and the version that added each. --json gives the same as data, for editors and AI tools. Works without the daemon or the network.',
+		args: [],
+		options: [],
+		examples: [
+			{ command: 'pm3 schema', note: 'All settings' },
+			{ command: 'pm3 schema --json', note: 'For a tool' }
+		],
+		docs: '/docs/reference/cli/#persistence'
+	},
+	{
+		name: 'explain',
+		aliases: [],
+		group: 'Persistence',
+		summary: 'One setting, with its values, default and an example.',
+		details:
+			'PATH names a block or a setting: database, database.backup.keep, job.schedule, or pm3.kdl.alerts for the daemon file. A name that is close to a real one gets a suggestion.',
+		args: [{ name: 'PATH', kind: 'word', required: true, placeholder: 'database.backup', help: 'block.setting, or pm3.kdl.setting.' }],
+		options: [],
+		examples: [
+			{ command: 'pm3 explain database.backup', note: 'The backup block' },
+			{ command: 'pm3 explain pm3.kdl.alerts', note: 'Alert rules' }
+		],
+		docs: '/docs/reference/cli/#persistence'
 	}
 ];
 
@@ -797,6 +894,7 @@ export const COMMAND_GROUPS: readonly CommandGroup[] = [
 	'Logs and monitoring',
 	'Persistence',
 	'Projects',
+	'Databases',
 	'Moving from PM2',
 	'Daemon and shell'
 ] as const;

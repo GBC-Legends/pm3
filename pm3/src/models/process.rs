@@ -40,6 +40,47 @@ pub struct PmProcessStatusInfo {
     pub job_at: Option<u64>,
     /// When it runs next (Unix seconds).
     pub job_next: Option<i64>,
+    /// A database's backup blocks.
+    pub backups: Vec<BackupRow>,
+}
+
+/// One backup block of a database, as `pm3 ls` shows it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BackupRow {
+    /// `None`: the unnamed block.
+    pub name: Option<String>,
+    /// ok or failed; `None`: it has not run.
+    pub last: Option<String>,
+    pub at: Option<u64>,
+    pub next: Option<i64>,
+    /// The `to` the last run reached, of how many.
+    pub sent: (u32, u32),
+}
+
+impl BackupRow {
+    /// `shop-db,ok,1798000000,1798100000,1/2` (after `bk=`).
+    pub fn parse(v: &str) -> Self {
+        let f: Vec<&str> = v.split(',').collect();
+        let get = |i: usize| f.get(i).copied().filter(|s| !s.is_empty());
+        let (ok, total) = get(4)
+            .and_then(|s| s.split_once('/'))
+            .map(|(a, b)| (a.parse().unwrap_or(0), b.parse().unwrap_or(0)))
+            .unwrap_or((0, 0));
+        BackupRow {
+            name: get(0).map(str::to_string),
+            last: get(1).map(str::to_string),
+            at: get(2).and_then(|s| s.parse().ok()),
+            next: get(3).and_then(|s| s.parse().ok()),
+            sent: (ok, total),
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match &self.name {
+            Some(n) => format!("backup:{n}"),
+            None => "backup".into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -48,6 +89,7 @@ pub enum Kind {
     Process,
     Job,
     Cluster,
+    Database,
 }
 
 impl Kind {
@@ -56,6 +98,7 @@ impl Kind {
             Kind::Process => "process",
             Kind::Job => "job",
             Kind::Cluster => "cluster",
+            Kind::Database => "database",
         }
     }
 }
@@ -87,4 +130,13 @@ pub enum ProcessStatus {
     Restarting,
     /// Kept crashing; the daemon gave up restarting it.
     Errored,
+    /// A database without a process (sqlite): its file is there.
+    Ready,
+}
+
+impl ProcessStatus {
+    /// Running, or a database file that is ready.
+    pub fn is_up(&self) -> bool {
+        matches!(self, ProcessStatus::Running | ProcessStatus::Ready)
+    }
 }

@@ -19,6 +19,28 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::{Duration, interval};
 
+/// The runner's queue, for work of the daemon itself (scheduled updates).
+static QUEUE: std::sync::OnceLock<mpsc::Sender<RunnerCommand>> = std::sync::OnceLock::new();
+
+pub fn set_queue(tx: mpsc::Sender<RunnerCommand>) {
+    let _ = QUEUE.set(tx);
+}
+
+/// Sends a command to the runner and waits for its reply.
+pub async fn ask(
+    make: impl FnOnce(oneshot::Sender<anyhow::Result<String>>) -> RunnerCommand,
+) -> anyhow::Result<String> {
+    let tx = QUEUE
+        .get()
+        .ok_or_else(|| anyhow::anyhow!("the runner is not started"))?;
+    let (reply, rx) = oneshot::channel();
+    tx.send(make(reply))
+        .await
+        .map_err(|_| anyhow::anyhow!("the runner stopped"))?;
+    rx.await
+        .map_err(|_| anyhow::anyhow!("the runner did not answer"))?
+}
+
 /// Time the daemon needs after the processes stop: log pipes are drained
 /// and files flushed (each step is bounded by 5 s).
 pub const SHUTDOWN_MARGIN_MS: u64 = 15_000;
@@ -335,7 +357,7 @@ impl ProcessRunner {
             if cfg.kind == Kind::Job {
                 jobs.insert(cfg.proc_name.to_string(), Arc::clone(&copies[0]));
             }
-            deps.push((cfg.proc_name.clone(), cfg.depends_on.clone()));
+            deps.push((cfg.proc_name.clone(), cfg.dependencies()));
         }
         let awaited: std::collections::HashSet<String> =
             deps.iter().flat_map(|(_, d)| d.iter().cloned()).collect();
@@ -442,19 +464,20 @@ impl ProcessRunner {
             );
             p.not_initialized().await;
         }
-        Self::start_all(
-            self.processes
-                .iter()
-                .filter(|p| !held.iter().any(|h| h.idx == p.idx))
-                .cloned()
-                .collect(),
-        )
-        .await;
-        for p in &self.processes {
-            if !held.iter().any(|h| h.idx == p.idx) {
+        let start: Vec<Arc<PmProcess>> = self
+            .processes
+            .iter()
+            .filter(|p| !held.iter().any(|h| h.idx == p.idx))
+            .cloned()
+            .collect();
+        // In its own task: waiting for a dependency's health needs the
+        // runner's timers, which run once this returns.
+        tokio::spawn(async move {
+            Self::start_all(start.clone()).await;
+            for p in &start {
                 p.catch_up().await;
             }
-        }
+        });
         Ok(())
     }
 
@@ -467,6 +490,8 @@ impl ProcessRunner {
         println!("Dispatching processes...");
         let mut sampler = Sampler::new();
         let mut tick = interval(Duration::from_secs(1));
+        let mut ticks: u64 = 0;
+        let export = crate::export::wanted();
 
         loop {
             tokio::select! {
@@ -486,6 +511,17 @@ impl ProcessRunner {
                     }
                     for p in &self.processes {
                         p.tick(&mut sampler).await;
+                    }
+                    ticks += 1;
+                    // What the metrics export reads, every 5 s.
+                    if export && ticks % 5 == 0 {
+                        let mut all = Vec::with_capacity(self.processes.len());
+                        for p in &self.processes {
+                            if let Ok(info) = p.get_current_status(&mut sampler).await {
+                                all.push(info.sample());
+                            }
+                        }
+                        crate::export::set_snapshot(all);
                     }
                 }
 
@@ -707,6 +743,12 @@ impl ProcessRunner {
                     out.push_str(&lines.join("\n"));
                     out.push('\n');
                 }
+                // What needs attention, after the processes: CLIs before
+                // 0.8 skip lines without a name.
+                for n in crate::notices::list_lines() {
+                    out.push_str(&n);
+                    out.push('\n');
+                }
 
                 let _ = reply.send(Ok(out));
                 Ok(())
@@ -849,6 +891,11 @@ impl ProcessRunner {
                         p.terminate(None).await?;
                         forget(&subs, p.idx).await;
                         env_file::remove(&p.proc_name);
+                        for what in ["backup", "flood", "growth", "alert"] {
+                            crate::notices::clear_prefix(&format!("{what}:{}:", p.proc_name));
+                        }
+                        crate::notices::clear(&format!("flood:{}", p.proc_name));
+                        crate::notices::clear(&format!("growth:{}", p.proc_name));
                         Ok(None)
                     }
                 });
@@ -941,6 +988,17 @@ impl ProcessRunner {
                 self.job(action, target, reply).await;
                 Ok(())
             }
+            RunnerCommand::Db {
+                action,
+                target,
+                reveal,
+                arg,
+                from,
+                reply,
+            } => {
+                self.db(action, target, reveal, arg, from, reply).await;
+                Ok(())
+            }
         }
     }
 
@@ -984,6 +1042,33 @@ impl ProcessRunner {
             out["port_note"] = serde_json::json!(format!(
                 "PORT in the .env is replaced for each instance (instance k gets {port} + k)"
             ));
+        }
+        if config.kind == pm3_common::config::Kind::Database
+            && let Some(rt) = crate::databases::runtime(&config.proc_name)
+        {
+            let mut db = crate::databases::describe(&rt);
+            // Who connects, and the variables they get (names only).
+            let mut users = Vec::new();
+            for other in &self.processes {
+                if other.instance.unwrap_or(0) != 0 {
+                    continue;
+                }
+                let c = other.config().await;
+                if let Some(u) = c.uses.iter().find(|u| u.name == config.proc_name) {
+                    let vars: Vec<String> =
+                        crate::databases::connection(&crate::databases::project_of(&c), &u.name)
+                            .map(|conn| {
+                                conn.vars(u.env.as_deref())
+                                    .into_iter()
+                                    .map(|(k, _)| k)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                    users.push(serde_json::json!({ "name": c.proc_name, "vars": vars }));
+                }
+            }
+            db["used_by"] = serde_json::json!(users);
+            out["database"] = db;
         }
         out["timezone_warning"] = serde_json::json!(p.zone_warning().await);
         out["health_spec"] = serde_json::json!(config.health.as_ref().map(|h| h.spec()));

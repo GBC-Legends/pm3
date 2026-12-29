@@ -18,6 +18,12 @@ pub(crate) fn app_env_defaults() -> &'static HashMap<String, String> {
     APP_ENV_DEFAULTS.get_or_init(HashMap::new)
 }
 
+// `pm3.kdl` as the daemon read it at start.
+static SETTINGS: OnceLock<Settings> = OnceLock::new();
+pub(crate) fn settings() -> &'static Settings {
+    SETTINGS.get_or_init(Settings::default)
+}
+
 #[derive(Clone, Debug)]
 pub struct DaemonConfig {
     pub port: u16,
@@ -64,7 +70,8 @@ impl DaemonConfig {
         };
         #[cfg(feature = "http-api")]
         let api_port = api.local_addr()?.port();
-        let defaults = settings.env.into_iter().collect();
+        let defaults = settings.env.clone().into_iter().collect();
+        let _ = SETTINGS.set(settings);
         APP_ENV_DEFAULTS
             .set(defaults)
             .map_err(|_| anyhow::anyhow!("daemon configuration initialized twice"))?;

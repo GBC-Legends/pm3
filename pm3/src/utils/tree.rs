@@ -42,7 +42,11 @@ impl<'a> Entity<'a> {
             .filter(|c| c.status == ProcessStatus::Running)
     }
     fn cpu(&self) -> f64 {
-        self.running().filter_map(|c| c.cpu).map(f64::from).sum()
+        // From +0.0: an empty `sum` of f64 is -0.0, printed as "-0.0%".
+        self.running()
+            .filter_map(|c| c.cpu)
+            .map(f64::from)
+            .fold(0.0, |a, b| a + b)
     }
     fn mem(&self) -> u64 {
         self.running().filter_map(|c| c.mem).sum()
@@ -65,10 +69,7 @@ impl Project<'_> {
     }
     fn up(&self) -> (usize, usize) {
         let all: Vec<_> = self.copies().collect();
-        let up = all
-            .iter()
-            .filter(|c| c.status == ProcessStatus::Running)
-            .count();
+        let up = all.iter().filter(|c| c.status.is_up()).count();
         (up, all.len())
     }
     fn jobs(&self) -> usize {
@@ -78,7 +79,10 @@ impl Project<'_> {
             .count()
     }
     fn cpu(&self) -> f64 {
-        self.entities.iter().map(Entity::cpu).sum()
+        self.entities
+            .iter()
+            .map(Entity::cpu)
+            .fold(0.0, |a, b| a + b)
     }
     fn mem(&self) -> u64 {
         self.entities.iter().map(Entity::mem).sum()
@@ -411,6 +415,42 @@ fn cluster_line(e: &Entity, prefix: String) -> Line {
     }
 }
 
+/// A backup block under its database: its last run, the next, the `to`.
+fn backup_line(b: &crate::models::process::BackupRow, prefix: String) -> Line {
+    let g = ui::glyphs();
+    let status = match (b.last.as_deref(), b.at) {
+        (Some("ok"), Some(at)) => (format!("{} ok {}", g.ok, clock(at)), Color::Green),
+        (Some(_), Some(at)) => (format!("{} failed {}", g.fail, clock(at)), Color::Red),
+        _ => (format!("{} never", g.stopped), Color::DarkGrey),
+    };
+    let (ok, total) = b.sent;
+    let to = if total == 0 {
+        String::new()
+    } else {
+        format!("{} {ok}/{total}", g.arrow)
+    };
+    Line {
+        id: String::new(),
+        prefix,
+        name: b.label(),
+        note: to.clone(),
+        kind: "backup".into(),
+        status,
+        rst: None,
+        cpu: None,
+        mem: None,
+        uptime: b.next.map(|next| {
+            format!(
+                "next {}",
+                ui::fmt_duration((next.max(0) as u64).saturating_sub(now()))
+            )
+        }),
+        port: to,
+        pid: None,
+        bold: false,
+    }
+}
+
 /// Whether an instance is shown under its cluster with `--compact`.
 fn troubled(c: &Info) -> bool {
     c.status != ProcessStatus::Running
@@ -425,6 +465,15 @@ fn entity_lines(e: &Entity, branch: &str, indent: &str, compact: bool) -> Vec<Li
     match head.kind {
         Kind::Job => vec![job_line(head, branch.into())],
         Kind::Process => vec![copy_line(head, branch.into(), false)],
+        Kind::Database => {
+            let mut out = vec![copy_line(head, branch.into(), false)];
+            let n = head.backups.len();
+            for (k, b) in head.backups.iter().enumerate() {
+                let branch = if k + 1 == n { last } else { mid };
+                out.push(backup_line(b, format!("{indent}{branch}")));
+            }
+            out
+        }
         Kind::Cluster => {
             let mut out = vec![cluster_line(e, branch.into())];
             let shown: Vec<&&Info> = e
@@ -607,7 +656,7 @@ fn footer(projects: &[Project]) -> Footer {
             None,
         );
     }
-    let cpu: f64 = projects.iter().map(Project::cpu).sum();
+    let cpu: f64 = projects.iter().map(Project::cpu).fold(0.0, |a, b| a + b);
     let mem: u64 = projects.iter().map(Project::mem).sum();
     let right: Vec<Part> = vec![
         ("CPU ".into(), Some(Color::DarkGrey)),
@@ -758,6 +807,19 @@ fn json_entity(e: &Entity) -> serde_json::Value {
         v["last_run"] = serde_json::json!({ "result": head.job_last, "started_at": head.job_at });
         v["next_run"] = serde_json::json!(head.job_next);
     }
+    if !head.backups.is_empty() {
+        v["backups"] = serde_json::json!(
+            head.backups
+                .iter()
+                .map(|b| serde_json::json!({
+                    "block": b.label(),
+                    "last_run": { "result": b.last, "started_at": b.at },
+                    "next_run": b.next,
+                    "sent": { "ok": b.sent.0, "to": b.sent.1 },
+                }))
+                .collect::<Vec<_>>()
+        );
+    }
     v
 }
 
@@ -814,6 +876,7 @@ mod tests {
             job_last: None,
             job_at: None,
             job_next: None,
+            backups: Vec::new(),
         }
     }
 

@@ -5,13 +5,72 @@ use pm3_common::protocol::Command;
 
 /// Every process, as the daemon reports it.
 pub fn fetch() -> Result<Vec<PmProcessStatusInfo>> {
+    Ok(fetch_all()?.0)
+}
+
+/// What needs attention: a full disk, a failed backup, an update waiting.
+#[derive(Debug, Clone)]
+pub struct Notice {
+    pub who: String,
+    pub level: String,
+    pub text: String,
+    pub hint: Option<String>,
+}
+
+/// The processes and the notices.
+pub fn fetch_all() -> Result<(Vec<PmProcessStatusInfo>, Vec<Notice>)> {
     let reply = send_command(Command::List)?;
-    // First line: the count; then one `key=value&...` line per process.
-    Ok(reply
-        .lines()
-        .skip(1)
-        .filter_map(|l| parse_process(l.as_bytes()))
-        .collect())
+    // First line: the count; then one `key=value&...` line per process,
+    // then one `notice=...` line per notice.
+    let mut processes = Vec::new();
+    let mut notices = Vec::new();
+    for l in reply.lines().skip(1) {
+        if l.starts_with("notice=") {
+            notices.extend(parse_notice(l));
+        } else if let Some(p) = parse_process(l.as_bytes()) {
+            processes.push(p);
+        }
+    }
+    Ok((processes, notices))
+}
+
+fn parse_notice(line: &str) -> Option<Notice> {
+    let mut n = Notice {
+        who: String::new(),
+        level: "warn".into(),
+        text: String::new(),
+        hint: None,
+    };
+    for field in line.split('&') {
+        let (k, v) = field.split_once('=')?;
+        let v = String::from_utf8_lossy(&percent_decode(v.as_bytes())).into_owned();
+        match k {
+            "who" => n.who = v,
+            "level" => n.level = v,
+            "text" => n.text = v,
+            "hint" => n.hint = Some(v),
+            _ => {}
+        }
+    }
+    (!n.text.is_empty()).then_some(n)
+}
+
+/// `! db: disk 93% full (/var)` lines under the table, with the hint.
+fn render_notices(notices: &[Notice]) -> String {
+    use crossterm::style::Color;
+    let mut out = String::new();
+    for n in notices {
+        let mark = match n.level.as_str() {
+            "critical" => crate::ui::paint(crate::ui::glyphs().fail, Color::Red),
+            "info" => crate::ui::dim(crate::ui::glyphs().dot),
+            _ => crate::ui::paint(crate::ui::glyphs().warn, Color::Yellow),
+        };
+        out.push_str(&format!("{mark} {}: {}\n", n.who, n.text));
+        if let Some(h) = &n.hint {
+            out.push_str(&format!("  {}\n", crate::ui::dim(h)));
+        }
+    }
+    out
 }
 
 pub struct ListOptions {
@@ -40,7 +99,8 @@ pub(crate) fn wanted(p: &PmProcessStatusInfo, targets: &[String]) -> bool {
 
 /// `pm3 ls`.
 pub fn list(opts: ListOptions) -> Result<()> {
-    let processes: Vec<PmProcessStatusInfo> = fetch()?
+    let (all, notices) = fetch_all()?;
+    let processes: Vec<PmProcessStatusInfo> = all
         .into_iter()
         .filter(|p| wanted(p, &opts.targets))
         .collect();
@@ -71,6 +131,10 @@ pub fn list(opts: ListOptions) -> Result<()> {
     } else {
         print!("{}", tree::render(&processes, width, opts.compact));
     }
+    // Under the whole list only: `pm3 ls api` is about api.
+    if !crate::ui::json() && opts.targets.is_empty() && !notices.is_empty() {
+        print!("\n{}", render_notices(&notices));
+    }
     Ok(())
 }
 
@@ -100,6 +164,7 @@ pub(crate) fn parse_process(line: &[u8]) -> Option<PmProcessStatusInfo> {
     let mut job_last = None;
     let mut job_at = None;
     let mut job_next = None;
+    let mut backups = Vec::new();
     let text = |v: &[u8]| Some(String::from_utf8_lossy(&percent_decode(v)).into_owned());
 
     for field in line.split(|b| *b == b'&') {
@@ -121,6 +186,7 @@ pub(crate) fn parse_process(line: &[u8]) -> Option<PmProcessStatusInfo> {
                 kind = match value {
                     b"job" => Kind::Job,
                     b"cluster" => Kind::Cluster,
+                    b"database" => Kind::Database,
                     _ => Kind::Process,
                 }
             }
@@ -136,12 +202,18 @@ pub(crate) fn parse_process(line: &[u8]) -> Option<PmProcessStatusInfo> {
             b"job_last" => job_last = text(value),
             b"job_at" => job_at = Some(atoi(value)),
             b"job_next" => job_next = Some(atoi(value) as i64),
+            b"bk" => {
+                if let Some(v) = text(value) {
+                    backups.push(crate::models::process::BackupRow::parse(&v));
+                }
+            }
             b"status" => {
                 status = match value {
                     b"running" => ProcessStatus::Running,
                     b"exited" => ProcessStatus::Exited,
                     b"restarting" => ProcessStatus::Restarting,
                     b"errored" => ProcessStatus::Errored,
+                    b"ready" => ProcessStatus::Ready,
                     _ => ProcessStatus::Stopped,
                 };
             }
@@ -202,6 +274,7 @@ pub(crate) fn parse_process(line: &[u8]) -> Option<PmProcessStatusInfo> {
         job_last,
         job_at,
         job_next,
+        backups,
     })
 }
 

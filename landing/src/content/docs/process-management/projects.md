@@ -41,15 +41,16 @@ cluster "web" {
 }
 ```
 
-A file holds three kinds of block:
+A file holds four kinds of block:
 
 | Block | What it is |
 | --- | --- |
 | `process` | A program that keeps running and is restarted when it exits. |
 | `cluster` | Several copies of one program, each on its own port. See [Clusters](/docs/process-management/clusters/). |
 | `job` | A command that runs to its end on a schedule, with a history of its runs. See [Jobs](/docs/process-management/jobs/). |
+| `database` | Postgres, MySQL, MariaDB, Valkey or SQLite that pm3 installs, runs and backs up; `uses "db"` gives an app its address. See [Running databases](/docs/databases/databases/). |
 
-Only `run` is required, and `schedule` in a job. Every other setting has a default, so you write only what differs. The [infra.pm3.kdl reference](/docs/process-management/infra-file/) lists every setting with its default.
+Only `run` is required, `schedule` in a job and `engine` in a database. Every other setting has a default, so you write only what differs. The [infra.pm3.kdl reference](/docs/process-management/infra-file/) lists every setting with its default.
 
 - `project "shop"` names the project. Without it, the project is named after the directory of the file. One file is one project.
 - `run "node server.js"` with one string is split into words the way a shell would split it: quotes and backslashes work. No shell is started, so `|`, `>`, `&&` and `;` are errors, and `$VAR` is passed as it is. For a pipe, write `run "sh" "-c" "..."`. With several strings, `run "node" "my app.js"`, each string is one argument.

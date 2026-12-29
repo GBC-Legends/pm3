@@ -5,13 +5,20 @@ mod utils;
 
 use crate::tcp_connector::Result;
 use crate::tcp_connector::{
-    apply, batch, check, describe, export, import, init, logs, metrics, monitor, project, start,
-    status,
+    apply, batch, check, describe, export, import, init, logs, metrics, monitor, project, schema,
+    start, status,
 };
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use pm3_common::protocol::{Command, ErrorReport};
 use std::path::PathBuf;
 use std::time::Duration;
+
+/// `0.8.0 (backups)`: the version and the cargo features of this build.
+pub const VERSION_LINE: &str = if cfg!(feature = "backups") {
+    concat!(env!("CARGO_PKG_VERSION"), " (backups)")
+} else {
+    env!("CARGO_PKG_VERSION")
+};
 
 /// pm3: a small process manager. Each account has its own daemon; this CLI
 /// talks to it over an encrypted loopback channel.
@@ -19,7 +26,7 @@ use std::time::Duration;
 #[command(
     name = "pm3",
     bin_name = "pm3",
-    version,
+    version = VERSION_LINE,
     about,
     propagate_version = true
 )]
@@ -86,10 +93,23 @@ pub enum Commands {
     /// Jobs: run one now, see its runs, or stop the current run
     #[command(subcommand)]
     Job(JobCommand),
+    /// Databases: the address, a shell, a new password
+    #[command(subcommand)]
+    Db(DbCommand),
+    /// Database engine builds: list, remove unused, reinstall changed
+    #[command(subcommand)]
+    Engines(EnginesCommand),
+    /// Alerts: send a test message to every channel of ~/.pm3/pm3.kdl
+    #[command(subcommand)]
+    Notify(NotifyCommand),
     /// Write infra.pm3.kdl from the processes pm3 has now
     Export(ExportArgs),
     /// Check the saved definitions (or an infra.pm3.kdl) without the daemon
     Check(CheckArgs),
+    /// What infra.pm3.kdl and pm3.kdl take: every node, value and default (--json for tools)
+    Schema,
+    /// One node of the files explained: pm3 explain database.backup.to
+    Explain(ExplainArgs),
     /// Move processes from PM2 to pm3, one at a time
     Import(ImportArgs),
     /// Live dashboard: processes, CPU/RAM charts and logs
@@ -97,8 +117,11 @@ pub enum Commands {
     Monit,
     /// Print a shell completion script (bash, zsh, fish, powershell, elvish)
     Completions(CompletionsArgs),
-    /// Install the latest release (or TAG) with its install.sh
+    /// Install the latest release (or TAG), checked against its SHA-256 sums
     Update(UpdateArgs),
+    /// Put an unpacked release in place (run as root by pm3 update)
+    #[command(hide = true)]
+    SelfInstall(SelfInstallArgs),
 }
 
 #[derive(Args, Debug)]
@@ -224,6 +247,135 @@ pub enum JobCommand {
     Cancel(JobArgs),
 }
 
+#[derive(Subcommand, Debug)]
+pub enum DbCommand {
+    /// The address applications use (the password hidden; --reveal shows it)
+    Url(DbUrlArgs),
+    /// Open the engine's client (psql, valkey-cli, sqlite3) as the application
+    Shell(DbArgs),
+    /// A new password; the processes that use the database restart one at a time
+    Rotate(DbArgs),
+    /// Accept the changed files of the database's engine build
+    Trust(DbArgs),
+    /// Make a backup now (the first backup block, or --name)
+    Backup(DbBackupArgs),
+    /// The backups: when, how big, where they went
+    Backups(DbArgs),
+    /// Restore a backup (the newest, or ID): stops what uses the database meanwhile
+    Restore(DbRestoreArgs),
+    /// Data from another database (--from URL) or a dump file (--from-file)
+    Import(DbImportArgs),
+    /// A newer release of the engine's major version: show it, or install it --now
+    Update(DbUpdateArgs),
+    /// Move the data to another major version (--to 18); --finish drops the copy kept from before
+    Upgrade(DbUpgradeArgs),
+}
+
+#[derive(Args, Debug)]
+#[command(group(clap::ArgGroup::new("what").required(true).args(["to", "finish"])))]
+pub struct DbUpgradeArgs {
+    /// The database: name or id
+    pub db: String,
+    /// The major version: 18 (postgres, valkey), 8.4 (mysql), 11.8 (mariadb)
+    #[arg(long)]
+    pub to: Option<String>,
+    /// Remove the data kept from before the last upgrade
+    #[arg(long)]
+    pub finish: bool,
+    /// Go on without a backup (when the database has no backup block)
+    #[arg(long, short = 'y')]
+    pub yes: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct DbUpdateArgs {
+    /// The database: name or id
+    pub db: String,
+    /// Install it now (a backup first, then a restart; back to the old build if it fails)
+    #[arg(long)]
+    pub now: bool,
+}
+
+#[derive(Args, Debug)]
+#[command(group(clap::ArgGroup::new("source").required(true).args(["from", "from_file"])))]
+pub struct DbImportArgs {
+    /// The database: name or id
+    pub db: String,
+    /// postgres://… or mysql://… to read with pm3's dump tool
+    #[arg(long, value_name = "URL")]
+    pub from: Option<String>,
+    /// A dump: SQL, a pg_dump custom/tar file, a sqlite file, an .rdb (.gz/.zst too)
+    #[arg(long, value_name = "FILE")]
+    pub from_file: Option<PathBuf>,
+    /// The database inside to import into (default: the first)
+    #[arg(long)]
+    pub database: Option<String>,
+    /// Do not ask first
+    #[arg(long, short)]
+    pub yes: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct DbBackupArgs {
+    /// The database: name or id
+    pub db: String,
+    /// The backup block: `hourly` for backup "hourly" { … }
+    #[arg(long)]
+    pub name: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct DbRestoreArgs {
+    /// The database: name or id
+    pub db: String,
+    /// The backup id from pm3 db backups, or latest
+    pub id: Option<String>,
+    /// Take the backup from one of its `to`: its URL, or s3, ssh, dsync, local
+    #[arg(long, value_name = "TO")]
+    pub from: Option<String>,
+    /// Do not ask first
+    #[arg(long, short)]
+    pub yes: bool,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum NotifyCommand {
+    /// Send a test message to every channel now and say how each went
+    Test,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum EnginesCommand {
+    /// The builds: size, which databases use them, where they came from
+    #[command(alias = "list")]
+    Ls,
+    /// Remove the builds no database uses
+    Gc,
+    /// Install again the builds whose files changed (or the one named)
+    Repair(EnginesRepairArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct EnginesRepairArgs {
+    /// `postgres 18.7` or a build name from pm3 engines ls
+    pub build: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct DbArgs {
+    /// The database: name or id
+    pub db: String,
+}
+
+#[derive(Args, Debug)]
+pub struct DbUrlArgs {
+    /// The database: name or id
+    pub db: String,
+    /// Show the password
+    #[arg(long)]
+    pub reveal: bool,
+}
+
 #[derive(Args, Debug)]
 pub struct JobArgs {
     /// The job: name or id
@@ -288,6 +440,9 @@ pub struct LogsArgs {
     /// One run of a job: `last`, `-2` (the one before last), or its number
     #[arg(long, value_name = "RUN", allow_hyphen_values = true, conflicts_with_all = ["since", "grep"])]
     pub run: Option<String>,
+    /// A database's backup log: of BLOCK, or of its first backup block
+    #[arg(long, value_name = "BLOCK", num_args = 0..=1, default_missing_value = "", conflicts_with_all = ["since", "grep", "run"])]
+    pub backup: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -348,6 +503,12 @@ pub struct ExportArgs {
 }
 
 #[derive(Args, Debug)]
+pub struct ExplainArgs {
+    /// A dotted path: process.health, database.backup.to, pm3.kdl.notify
+    pub path: String,
+}
+
+#[derive(Args, Debug)]
 pub struct CheckArgs {
     /// Files to check, also infra.pm3.kdl (default: every ~/.pm3/configs/*.kdl)
     pub files: Vec<PathBuf>,
@@ -400,6 +561,19 @@ pub struct UpdateArgs {
     /// Do not ask first (for cron or a deploy script)
     #[arg(long, short)]
     pub yes: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct SelfInstallArgs {
+    /// The unpacked bundle with pm3 and pm3-daemon
+    #[arg(long, value_name = "DIR")]
+    pub from_dir: PathBuf,
+    /// The release tag it came from
+    #[arg(long, value_name = "TAG")]
+    pub tag: String,
+    /// The account whose service is installed
+    #[arg(long, value_name = "USER")]
+    pub user: String,
 }
 
 #[derive(Args, Debug)]
@@ -628,6 +802,26 @@ fn dispatch(cmd: Commands) -> Result<()> {
         Commands::Job(JobCommand::Cancel(a)) => {
             project::job(pm3_common::protocol::JobAction::Cancel, a.job)
         }
+        Commands::Notify(NotifyCommand::Test) => tcp_connector::notify::test(),
+        Commands::Engines(EnginesCommand::Ls) => tcp_connector::engines::ls(),
+        Commands::Engines(EnginesCommand::Gc) => tcp_connector::engines::gc(),
+        Commands::Engines(EnginesCommand::Repair(a)) => tcp_connector::engines::repair(a.build),
+        Commands::Db(DbCommand::Url(a)) => tcp_connector::db::url(a.db, a.reveal),
+        Commands::Db(DbCommand::Shell(a)) => tcp_connector::db::shell(a.db),
+        Commands::Db(DbCommand::Rotate(a)) => tcp_connector::db::rotate(a.db),
+        Commands::Db(DbCommand::Trust(a)) => tcp_connector::db::trust(a.db),
+        Commands::Db(DbCommand::Backup(a)) => tcp_connector::db::backup(a.db, a.name),
+        Commands::Db(DbCommand::Backups(a)) => tcp_connector::db::backups(a.db),
+        Commands::Db(DbCommand::Update(a)) => tcp_connector::db::update(a.db, a.now),
+        Commands::Db(DbCommand::Upgrade(a)) => {
+            tcp_connector::db::upgrade(a.db, a.to, a.finish, a.yes)
+        }
+        Commands::Db(DbCommand::Import(a)) => {
+            tcp_connector::db::import(a.db, a.from, a.from_file, a.database, a.yes)
+        }
+        Commands::Db(DbCommand::Restore(a)) => {
+            tcp_connector::db::restore(a.db, a.id, a.from, a.yes)
+        }
         Commands::Delete(a) => batch::run_targets("delete", a.targets, a.yes),
         Commands::Flush(a) => batch::run_targets("flush", a.targets, false),
         Commands::Reset(a) => batch::run_targets("reset", a.targets, false),
@@ -659,6 +853,9 @@ fn dispatch(cmd: Commands) -> Result<()> {
             flat: a.flat,
             projects: a.projects,
         }),
+        Commands::Logs(a) if a.backup.is_some() => {
+            tcp_connector::db::backup_log(a.programs, a.backup.filter(|b| !b.is_empty()), a.lines)
+        }
         Commands::Logs(a) if a.run.is_some() => {
             logs::search::run_of(&a.programs, a.run.as_deref().unwrap_or("last"), a.raw)
         }
@@ -710,6 +907,8 @@ fn dispatch(cmd: Commands) -> Result<()> {
             only: a.only,
         }),
         Commands::Check(a) => check::run(a.files, a.effective),
+        Commands::Schema => schema::print(),
+        Commands::Explain(a) => schema::explain(&a.path),
         Commands::Import(a) => import::run(import::ImportOptions {
             apps: a.apps,
             dry_run: a.dry_run,
@@ -732,6 +931,16 @@ fn dispatch(cmd: Commands) -> Result<()> {
             dry_run: a.dry_run,
             yes: a.yes,
         }),
+        #[cfg(unix)]
+        Commands::SelfInstall(a) => {
+            tcp_connector::install::run_install(tcp_connector::install::InstallOptions {
+                from_dir: a.from_dir,
+                version: a.tag,
+                user: a.user,
+            })
+        }
+        #[cfg(not(unix))]
+        Commands::SelfInstall(_) => Err(ErrorReport::new("pm3 self-install works on Linux")),
         Commands::Completions(a) => {
             clap_complete::generate(a.shell, &mut Cli::command(), "pm3", &mut std::io::stdout());
             Ok(())

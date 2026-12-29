@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const PROTOCOL_VERSION: u8 = 4;
+pub const PROTOCOL_VERSION: u8 = 5;
 pub const AAD_REQUEST: &[u8] = b"pm3:v4:c2s";
 pub const AAD_REPLY: &[u8] = b"pm3:v4:s2c";
 /// Requests of older CLIs (0.4-0.6, 0.2/0.3 and 0.1), recognised only to tell them to update.
@@ -119,6 +119,63 @@ pub enum Command {
         action: JobAction,
         target: String,
     },
+    /// Databases: the address, a shell, a new password, trust a build.
+    Db {
+        action: DbAction,
+        target: String,
+        /// `url`: with the password.
+        #[serde(default)]
+        reveal: bool,
+        /// The backup block or backup id.
+        #[serde(default)]
+        arg: Option<String>,
+        /// `restore --from`: a `to` of the backup's block (its URL, or s3,
+        /// ssh, dsync, a path).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
+    /// A message to every alert channel of `pm3.kdl` now: `OK <json>`.
+    NotifyTest,
+    /// The engine store: list, remove unused builds, reinstall changed ones.
+    Engines {
+        action: EnginesAction,
+        #[serde(default)]
+        target: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EnginesAction {
+    Ls,
+    Gc,
+    Repair,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DbAction {
+    Url,
+    Shell,
+    Rotate,
+    Trust,
+    /// A backup now (`arg`: the block).
+    Backup,
+    /// The backups made.
+    Backups,
+    /// `arg`: the backup id, or none for the newest.
+    Restore,
+    /// The end of `backup.log` of a block (`arg`; none: the first block).
+    BackupLog,
+    /// Data from elsewhere: `from` is a URL or `file:PATH`; `arg` the
+    /// database inside (none: the first).
+    Import,
+    /// A newer release of the engine's major version: say (`arg` none) or
+    /// install it (`arg` "now").
+    Update,
+    /// Another major version: `arg` `to:18` (`to:18:yes` without backups),
+    /// or `finish` to drop the data kept from before.
+    Upgrade,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

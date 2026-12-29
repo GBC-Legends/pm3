@@ -184,12 +184,17 @@ impl LoggingService {
 
     /// The directory of a process's logs: its `log-dir`, or
     /// `~/.pm3/processes/NAME`; instance k > 0 of a cluster uses
-    /// `instances/k` inside it.
+    /// `instances/k` inside it. A database keeps them with its state:
+    /// `<state>/logs`.
     pub fn log_dir(cfg: &PmProcessConfig) -> PathBuf {
         let k = cfg.instance.filter(|k| *k > 0);
         match (&cfg.log_dir, k) {
             (Some(dir), None) => dir.clone(),
             (Some(dir), Some(k)) => dir.join("instances").join(k.to_string()),
+            (None, _) if cfg.kind == pm3_common::config::Kind::Database => {
+                crate::databases::state_dir(&crate::databases::project_of(cfg), &cfg.proc_name)
+                    .join("logs")
+            }
             (None, _) => pm3_safe_dir::pm3_home_dir_safe()
                 .join("processes")
                 .join(cfg.state_name()),

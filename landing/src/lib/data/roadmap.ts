@@ -17,7 +17,10 @@ export const ROADMAP_STATUS: Record<RoadmapStatus, { label: string; note: string
 
 /** What each planned release is about. */
 export const RELEASES: { version: string; theme: string }[] = [
-	{ version: '0.8.0', theme: 'Alerts and metrics, free' },
+	{ version: '0.8.1', theme: 'A year of metrics' },
+	{ version: '0.8.2', theme: 'MongoDB' },
+	{ version: '0.8.3', theme: 'Windows' },
+	{ version: '0.8.x', theme: 'Databases, further' },
 	{ version: 'Platforms', theme: 'Beyond Linux with systemd' },
 	{ version: 'Later', theme: 'Many servers' }
 ];
@@ -336,32 +339,68 @@ export const ROADMAP: RoadmapItem[] = [
 
 	// 0.8.0
 	{
-		status: 'planned',
-		release: '0.8.0',
-		title: 'Crash notifications',
-		body: 'Webhook, Telegram and Slack messages on crashes, errored processes and failed deploys, with the exit code and last stderr lines. Sent by a separate helper, not the daemon.',
-		tags: ['alerts']
+		status: 'shipped',
+		title: 'Databases in the project file',
+		body: 'Postgres, MySQL, MariaDB, Valkey and SQLite from the vendors\' own builds, no Docker: each runs as its own user on loopback, and the apps that use it get DATABASE_URL and start after it is ready.',
+		tags: ['databases', '0.8.0']
+	},
+	{
+		status: 'shipped',
+		title: 'Backups',
+		body: 'On a schedule, with daily, weekly and monthly retention, sent to a directory, S3, SSH or dsync, encrypted if you want. Restore, import from another database, and a log of every run.',
+		tags: ['databases', 'backups', '0.8.0']
+	},
+	{
+		status: 'shipped',
+		title: 'Engine updates and upgrades',
+		body: 'Minor releases on a schedule with a backup first and a rollback; pm3 db upgrade --to 18 moves the data to another major version and keeps the old copy until --finish.',
+		tags: ['databases', '0.8.0']
+	},
+	{
+		status: 'shipped',
+		title: 'Alerts',
+		body: 'Telegram, Slack and webhook messages on crashes, failed jobs and backups, a filling disk and rules for memory, CPU and restarts, with the same notices under pm3 ls.',
+		tags: ['alerts', '0.8.0']
+	},
+	{
+		status: 'shipped',
+		title: 'Prometheus, VictoriaMetrics, OpenTelemetry',
+		body: 'A /metrics endpoint, or a push to VictoriaMetrics or an OTLP collector, for every process and database. What PM2 sells in Plus, free.',
+		tags: ['metrics', '0.8.0']
+	},
+	{
+		status: 'shipped',
+		title: 'pm3 schema and pm3 explain',
+		body: 'Every setting with its values, default and version, offline; pm3 check --json gives each problem with its line and fix, for editors and AI tools.',
+		tags: ['cli', 'automation', '0.8.0']
 	},
 	{
 		status: 'planned',
-		release: '0.8.0',
-		title: 'Prometheus and Grafana',
-		body: 'pm3 metrics --prometheus and an optional local endpoint, with a ready Grafana dashboard. What PM2 sells in Plus, free.',
+		release: '0.8.1',
+		title: 'A year of metrics, in three tiers',
+		body: 'Seconds for a day, minutes for a month, 15 minutes for a year, each point with its average and maximum. Step and retention of each tier are yours to set, like log rotation, down to a year of seconds. Server CPU, memory and disk in monit.',
 		tags: ['metrics']
 	},
 	{
 		status: 'planned',
-		release: '0.8.0',
-		title: 'Health checks and alert rules',
-		body: 'The readiness check kept running after start, with restarts on failure, and thresholds for memory, CPU and restarts in KDL.',
-		tags: ['alerts', 'reliability']
+		release: '0.8.2',
+		title: 'MongoDB',
+		body: 'MongoDB as a database engine, with its backups, updates and upgrades.',
+		tags: ['databases']
 	},
 	{
 		status: 'planned',
-		release: '0.8.0',
-		title: 'A year of metrics',
-		body: 'A second ring file with minute averages next to the 24 hours of seconds, about 5 MB per process, plus server CPU, memory and disk in monit.',
-		tags: ['metrics']
+		release: '0.8.3',
+		title: 'Windows 11',
+		body: 'A release zip with install.ps1 and a Windows service for the daemon, processes, jobs and clusters, then databases and backups.',
+		tags: ['platform', 'databases']
+	},
+	{
+		status: 'planned',
+		release: '0.8.x',
+		title: 'Verified backups and engines from source',
+		body: 'A backup restored aside on a schedule to prove it works, and engines built from source where the vendor ships no build for the system.',
+		tags: ['databases', 'backups']
 	},
 
 	// Platforms
@@ -375,8 +414,8 @@ export const ROADMAP: RoadmapItem[] = [
 	{
 		status: 'planned',
 		release: 'Platforms',
-		title: 'macOS, Windows and Alpine',
-		body: 'Builds with a launchd agent on macOS, a Windows service, and OpenRC for Alpine and other non-systemd systems.',
+		title: 'macOS and Alpine',
+		body: 'Builds with a launchd agent on macOS, and OpenRC for Alpine and other non-systemd systems.',
 		tags: ['platform']
 	},
 

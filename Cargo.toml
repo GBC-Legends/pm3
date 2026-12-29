@@ -3,16 +3,22 @@ resolver = "3"
 members = ["pm3", "pm3-common", "pm3-daemon"]
 
 [workspace.package]
-version = "0.7.2"
+version = "0.8.0"
 edition = "2024"
 
 [workspace.dependencies]
-pm3-common = { path = "pm3-common" }
+pm3-common = { path = "pm3-common", default-features = false }
 base64 = "0.22"
 chacha20poly1305 = "0.10"
 rand_core = { version = "0.6", features = ["getrandom"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Downloads (pm3 update, engines), backup transfers to S3, SSH and dsync.
+dsync-core = "0.4.3"
+# SHA-256 of downloads; already in the tree through dsync-core.
+ring = "0.17"
+tar = { version = "0.4", default-features = false }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [profile.release]
 # Size over speed: smaller code means a smaller resident daemon, and the

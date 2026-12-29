@@ -14,16 +14,16 @@ pm3 update             # asks, then installs the latest release
 pm3 update v0.7.1      # a given release
 ```
 
-`pm3 update` downloads the `install.sh` of that release from GitHub and runs it with `sudo`, so everything in [What happens during an update](#what-happens-during-an-update) applies: the download is checked, the processes of every pm3 service are saved, the services restart, and the old binaries come back if a service does not. It works for a pm3 that `install.sh` put in `/opt/pm3`, on Linux, and needs `curl`. It does not go back to a release older than 0.7.0, which cannot read what 0.7 writes.
+`pm3 update` downloads the release archive and its `SHA256SUMS` from GitHub, over several connections and resumed after a break, checks the archive and unpacks it. Then the new build installs itself with `sudo` (`pm3 self-install`; a release older than 0.8 runs its `install.sh`), so everything in [What happens during an update](#what-happens-during-an-update) applies: the processes of every pm3 service are saved, the new daemon is checked against `~/.pm3` before the switch, the services restart, and the old binaries come back if a service does not. It works for a pm3 that `install.sh` put in `/opt/pm3`, on Linux, and needs no `curl`. It does not go back to a release older than 0.7.0, which cannot read what 0.7 writes.
 
 ```text
 $ pm3 update
-▲ Update pm3 0.7.1 → 0.7.2? Every pm3 service on this server restarts; their processes are saved first and started again. [y/N] y
+▲ Update pm3 0.7.2 → 0.8.0? Every pm3 service on this server restarts; their processes are saved first and started again. [y/N] y
 the installer needs root: sudo may ask for your password
 Verified pm3-linux-x86_64.tar.gz (SHA-256).
 Installed pm3-ubuntu.service. Daemon and applications run as ubuntu.
 …
-√ pm3 0.7.2 installed · what changed: https://github.com/StegailoDev/pm3/releases/tag/v0.7.2
+√ pm3 0.8.0 installed · what changed: https://github.com/StegailoDev/pm3/releases/tag/v0.8.0
 ```
 
 `--dry-run` shows the installer command without running it; `--json` with `--check` prints `{"current", "latest", "newer", "tag", "url"}`. Without a terminal, `pm3 update` needs `--yes`.

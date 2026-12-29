@@ -37,6 +37,10 @@ use crate::config::{
     Concurrency, Health, JobSettings, Kind, ProcessConfig, format_duration_ms, format_size,
     parse_duration_ms, parse_size,
 };
+use crate::database::{
+    Backup, Build, Compress, CustomExtension, DbSettings, Engine, Image, Keep, Tls, UpdateMode,
+    Uses,
+};
 use crate::kdl_config::{Ctx, Problem, parse_document, path_str, quote};
 use kdl::{KdlNode, KdlValue};
 use std::collections::HashMap;
@@ -52,7 +56,7 @@ pub enum Mode {
 }
 
 /// Settings of every kind.
-const COMMON: &[&str] = &[
+pub(crate) const COMMON: &[&str] = &[
     "run",
     "exec",
     "args",
@@ -68,6 +72,8 @@ const COMMON: &[&str] = &[
     "log-timestamps",
     "log-dir",
     "depends-on",
+    "uses",
+    "alerts",
 ];
 /// Restarts: processes and clusters.
 const RESTARTS: &[&str] = &[
@@ -89,14 +95,20 @@ const JOB: &[&str] = &[
     "concurrency",
     "catch-up",
     "keep-runs",
+    "on",
 ];
 /// Only in the saved state: what the project is not to say about itself.
 const SAVED: &[&str] = &["project", "infra-file"];
 
 /// The settings a block of `kind` takes.
 pub fn settings_for(kind: Kind, mode: Mode) -> Vec<&'static str> {
-    let mut all: Vec<&str> = COMMON.to_vec();
+    let mut all: Vec<&str> = if kind == Kind::Database {
+        DATABASE_COMMON.to_vec()
+    } else {
+        COMMON.to_vec()
+    };
     match kind {
+        Kind::Database => all.extend(DATABASE),
         Kind::Process => all.extend(RESTARTS),
         Kind::Cluster => {
             all.extend(RESTARTS);
@@ -123,6 +135,31 @@ fn canonical(key: &str) -> &str {
 /// Why a setting known to another kind is not taken here.
 fn misplaced(kind: Kind, key: &str, name: &str) -> Option<String> {
     Some(match (kind, key) {
+        (Kind::Database, "run" | "exec" | "args" | "cwd") => {
+            "a database runs its engine; write engine \"postgres 18\" (a program of your own is a process)".to_string()
+        }
+        (Kind::Database, "env-file") => {
+            "a database takes its password from password-env (its .env is pm3's)".to_string()
+        }
+        (Kind::Database, "health") => {
+            "pm3 checks a database itself, the way its engine answers".to_string()
+        }
+        (Kind::Database, "uses") => "a database does not use another database".to_string(),
+        (Kind::Database, "instances") => {
+            "a database runs as one process; replicas come in a later pm3".to_string()
+        }
+        (Kind::Database, "restart" | "max-restarts" | "min-uptime" | "restart-delay" | "cron") => {
+            format!("pm3 restarts a database itself; '{key}' is for a process")
+        }
+        (Kind::Database, "max-memory") => {
+            "a database has 'memory' (its cache); pm3 does not kill it for its size".to_string()
+        }
+        (Kind::Database, k) if JOB.contains(&k) => {
+            format!("'{k}' is a job setting; a database backs up on 'backup' and updates on 'update'")
+        }
+        (Kind::Process | Kind::Cluster | Kind::Job, k) if DATABASE.contains(&k) && k != "port" => {
+            format!("'{k}' is a database setting: write database \"{name}\" {{ engine \"postgres 18\" ... }}")
+        }
         (Kind::Process | Kind::Job, "instances") => {
             format!("'instances' is for a cluster: write cluster \"{name}\" {{ ... instances N }}")
         }
@@ -256,20 +293,7 @@ impl Ctx<'_> {
         };
         let check = Health::parse_spec(spec).map_err(|e| self.err(node, format!("health: {e}")))?;
         let mut h = Health::new(check);
-        let keys = [
-            "interval",
-            "timeout",
-            "retries",
-            "passes",
-            "start-period",
-            "start-interval",
-            "method",
-            "expect-status",
-            "body-regex",
-            "headers",
-            "max-response",
-            "on-unhealthy",
-        ];
+        let keys = HEALTH_KEYS;
         let mut seen = std::collections::HashSet::new();
         for child in node.children().map(|c| c.nodes()).unwrap_or_default() {
             let key = child.name().value();
@@ -345,7 +369,32 @@ impl Ctx<'_> {
     /// One setting line, stored into `cfg`.
     fn entity_setting(&self, child: &KdlNode, cfg: &mut ProcessConfig) -> Res<()> {
         let key = child.name().value();
+        if cfg.kind == Kind::Database && DATABASE.contains(&key) {
+            let db = cfg
+                .database
+                .get_or_insert_with(|| DbSettings::new(Engine::Postgres));
+            return self.database_setting(child, db);
+        }
         match key {
+            "uses" => self.uses(child, cfg)?,
+            "alerts" => {
+                let mut problems = Vec::new();
+                let rules = crate::watch::parse_rules(self, child, &mut problems);
+                if let Some(p) = problems.into_iter().next() {
+                    return Err(p);
+                }
+                cfg.alerts = Some(rules);
+            }
+            "on" if self.one(child)?.is_null() => job(cfg).on_up = false,
+            "on" => match self.string(child)?.as_str() {
+                "up" => job(cfg).on_up = true,
+                other => {
+                    return Err(self.err(
+                        child,
+                        format!("on \"{other}\": a job runs on \"up\" (each pm3 up/apply)"),
+                    ));
+                }
+            },
             "run" => {
                 let mut words = self.strings(child)?;
                 if words.len() == 1 {
@@ -505,13 +554,22 @@ impl Ctx<'_> {
         let Some(kind) = Kind::from_name(word) else {
             let mut msg = format!("unknown block '{word}'");
             if let Some(near) =
-                crate::suggest::closest(word, ["process", "job", "cluster", "project"])
+                crate::suggest::closest(word, ["process", "job", "cluster", "database", "project"])
             {
                 msg.push_str(&format!(" (did you mean '{near}'?)"));
             }
-            msg.push_str("; a file holds process, job and cluster blocks, and one project line");
+            msg.push_str(
+                "; a file holds process, job, cluster and database blocks, and one project line",
+            );
             return Err(self.err(node, msg));
         };
+        // The engines pm3 installs are Linux builds.
+        if cfg!(windows) && kind == Kind::Database {
+            return Err(self.err(
+                node,
+                "databases are not in the Windows build of pm3 yet (planned for 0.8.3); run them on Linux, or as a process of your own",
+            ));
+        }
         let mut name = None;
         let mut id = None;
         for entry in node.entries() {
@@ -569,6 +627,9 @@ impl Ctx<'_> {
         if kind == Kind::Job {
             cfg.restart.autorestart = false;
         }
+        if kind == Kind::Database {
+            cfg.database = Some(DbSettings::new(Engine::Postgres));
+        }
         let allowed = settings_for(kind, mode);
         let mut nodes: HashMap<&str, &KdlNode> = HashMap::new();
         let mut spelled: HashMap<&str, &str> = HashMap::new();
@@ -594,6 +655,13 @@ impl Ctx<'_> {
                 continue;
             }
             let canon = canonical(key);
+            if REPEATABLE.contains(&key) {
+                if let Err(e) = self.entity_setting(child, &mut cfg) {
+                    problems.push(e);
+                }
+                nodes.entry(key).or_insert(child);
+                continue;
+            }
             if let Some(first) = spelled.insert(canon, key) {
                 let msg = if first == key {
                     format!("'{key}' is given twice")
@@ -628,7 +696,23 @@ impl Ctx<'_> {
                 }
             }
         }
-        if !nodes.contains_key("run") && !nodes.contains_key("exec") {
+        if kind == Kind::Database {
+            if !nodes.contains_key("engine") {
+                problems.push(self.err(
+                    node,
+                    format!(
+                        "database \"{}\" needs an engine: engine \"postgres 18\"",
+                        cfg.proc_name
+                    ),
+                ));
+            }
+            if !nodes.contains_key("kill-timeout")
+                && !nodes.contains_key("kill-timeout-ms")
+                && let Some(db) = &cfg.database
+            {
+                cfg.kill_timeout_ms = db.engine.default_kill_timeout_ms();
+            }
+        } else if !nodes.contains_key("run") && !nodes.contains_key("exec") {
             problems.push(self.err(
                 node,
                 format!(
@@ -637,16 +721,16 @@ impl Ctx<'_> {
                 ),
             ));
         }
-        if kind == Kind::Job && !nodes.contains_key("schedule") {
+        if kind == Kind::Job && !nodes.contains_key("schedule") && !nodes.contains_key("on") {
             problems.push(self.err(
                 node,
                 format!(
-                    "job \"{}\" needs a schedule: schedule \"0 3 * * *\"",
+                    "job \"{}\" needs a schedule: schedule \"0 3 * * *\" (or on \"up\")",
                     cfg.proc_name
                 ),
             ));
         }
-        if mode == Mode::Saved && !nodes.contains_key("cwd") {
+        if mode == Mode::Saved && kind != Kind::Database && !nodes.contains_key("cwd") {
             problems.push(self.err(
                 node,
                 format!("{kind} \"{}\" is missing 'cwd'", cfg.proc_name),
@@ -685,6 +769,567 @@ impl Ctx<'_> {
                 self.err(at, e)
             })
             .collect()
+    }
+}
+
+/// Settings of a database block.
+const DATABASE: &[&str] = &[
+    "engine",
+    "file",
+    "image",
+    "build",
+    "extensions",
+    "extension",
+    "port",
+    "data",
+    "memory",
+    "databases",
+    "password-env",
+    "auth",
+    "listen",
+    "tls",
+    "allow",
+    "settings",
+    "update",
+    "backup",
+];
+/// Settings shared with the other kinds that a database takes too.
+const DATABASE_COMMON: &[&str] = &[
+    "active",
+    "kill-timeout",
+    "kill-timeout-ms",
+    "max-log-size",
+    "max-log-size-mb",
+    "log-timestamps",
+    "log-dir",
+    "depends-on",
+    "alerts",
+];
+/// The children of a `health` block.
+pub(crate) const HEALTH_KEYS: [&str; 12] = [
+    "interval",
+    "timeout",
+    "retries",
+    "passes",
+    "start-period",
+    "start-interval",
+    "method",
+    "expect-status",
+    "body-regex",
+    "headers",
+    "max-response",
+    "on-unhealthy",
+];
+pub(crate) const BUILD_KEYS: &[&str] = &[
+    "source",
+    "patch",
+    "configure",
+    "cmake-options",
+    "env",
+    "jobs",
+];
+pub(crate) const TLS_KEYS: &[&str] = &["cert", "key"];
+pub(crate) const UPDATE_KEYS: &[&str] = &["schedule", "mode", "backup"];
+pub(crate) const BACKUP_KEYS: &[&str] = &[
+    "schedule",
+    "timezone",
+    "format",
+    "compress",
+    "keep",
+    "keep-local",
+    "to",
+    "encrypt-env",
+    "verify",
+    "run",
+    "restore",
+    "before",
+    "after",
+    "timeout",
+    "jobs",
+];
+/// Settings that may be given more than once.
+const REPEATABLE: &[&str] = &["extension", "backup", "uses"];
+
+/// A KDL scalar as it is written: `"16MB"`, `200`, `#true`.
+fn literal(v: &KdlValue) -> String {
+    if let Some(s) = v.as_string() {
+        quote(s)
+    } else if let Some(b) = v.as_bool() {
+        bool_lit(b)
+    } else if v.is_null() {
+        "#null".into()
+    } else {
+        v.to_string()
+    }
+}
+
+impl Ctx<'_> {
+    fn children<'n>(&self, node: &'n KdlNode) -> &'n [KdlNode] {
+        node.children().map(|c| c.nodes()).unwrap_or_default()
+    }
+
+    /// A string property, if given.
+    fn prop_string(&self, node: &KdlNode, key: &str) -> Res<Option<String>> {
+        match Ctx::property(node, key) {
+            None => Ok(None),
+            Some(v) => v
+                .as_string()
+                .map(|s| Some(s.to_string()))
+                .ok_or_else(|| self.err(node, format!("{key}= must be a string"))),
+        }
+    }
+
+    fn prop_bool(&self, node: &KdlNode, key: &str) -> Res<bool> {
+        match Ctx::property(node, key) {
+            None => Ok(false),
+            Some(v) => self.boolean(node, v, &format!("{key}=")),
+        }
+    }
+
+    /// Children of a block, each known and given once (unless repeatable).
+    fn sub_block<'n>(
+        &self,
+        node: &'n KdlNode,
+        allowed: &[&str],
+        repeatable: &[&str],
+        what: &str,
+    ) -> Res<Vec<&'n KdlNode>> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for child in self.children(node) {
+            let key = child.name().value();
+            if !allowed.contains(&key) {
+                let mut msg = format!("unknown setting '{key}' in {what}");
+                if let Some(near) = crate::suggest::closest(key, allowed.iter().copied()) {
+                    msg.push_str(&format!(" (did you mean '{near}'?)"));
+                }
+                msg.push_str(&format!("; it takes: {}", allowed.join(", ")));
+                return Err(self.err(child, msg));
+            }
+            if !repeatable.contains(&key) && !seen.insert(key) {
+                return Err(self.err(child, format!("'{key}' is given twice in {what}")));
+            }
+            out.push(child);
+        }
+        Ok(out)
+    }
+
+    /// One setting line of a database block.
+    fn database_setting(&self, child: &KdlNode, db: &mut DbSettings) -> Res<()> {
+        let key = child.name().value();
+        match key {
+            "engine" => {
+                let text = self.string(child)?;
+                let mut words = text.split_whitespace();
+                let name = words.next().unwrap_or_default();
+                let version = words.next();
+                if words.next().is_some() {
+                    return Err(self.err(
+                        child,
+                        "engine is a name and a version: engine \"postgres 18\"",
+                    ));
+                }
+                let engine = Engine::parse(name).ok_or_else(|| {
+                    let mut msg = format!("unknown engine '{name}'");
+                    if let Some(near) = crate::suggest::closest(
+                        name,
+                        crate::database::ENGINES.iter().map(|e| e.as_str()),
+                    ) {
+                        msg.push_str(&format!(" (did you mean '{near}'?)"));
+                    }
+                    msg.push_str("; pm3 runs postgres, mysql, mariadb, valkey, mongodb and sqlite");
+                    self.err(child, msg)
+                })?;
+                db.engine = engine;
+                db.version = version.map(str::to_string);
+                crate::database::VersionReq::parse(engine, version)
+                    .map_err(|e| self.err(child, format!("engine: {e}")))?;
+            }
+            "file" => db.file = self.optional_path(child)?,
+            "data" => db.data = self.optional_path(child)?,
+            "image" => {
+                let values = self.args(child, &["sha256"])?;
+                db.image = match values.as_slice() {
+                    [v] if v.is_null() => None,
+                    [v] => Some(Image {
+                        source: v
+                            .as_string()
+                            .ok_or_else(|| self.err(child, "image must be a URL or a directory"))?
+                            .to_string(),
+                        sha256: self.prop_string(child, "sha256")?,
+                    }),
+                    _ => return Err(self.err(child, "image takes one URL or directory")),
+                };
+            }
+            "build" => {
+                if self
+                    .entries(child, &[])?
+                    .first()
+                    .is_some_and(|v| v.is_null())
+                {
+                    db.build = None;
+                    return Ok(());
+                }
+                let mut b = Build::default();
+                let mut source = false;
+                for n in self.sub_block(child, BUILD_KEYS, &["patch", "env"], "build")? {
+                    match n.name().value() {
+                        "source" => {
+                            source = true;
+                            let v = self.args(n, &["sha256", "ref", "commit"])?;
+                            b.source = v
+                                .first()
+                                .and_then(|v| v.as_string())
+                                .ok_or_else(|| {
+                                    self.err(
+                                        n,
+                                        "source is a URL: source \"https://…\" sha256=\"…\"",
+                                    )
+                                })?
+                                .to_string();
+                            b.sha256 = self.prop_string(n, "sha256")?;
+                            b.git_ref = self.prop_string(n, "ref")?;
+                            b.commit = self.prop_string(n, "commit")?;
+                        }
+                        "patch" => b.patches.push(PathBuf::from(self.string(n)?)),
+                        "configure" => b.configure = self.strings(n)?,
+                        "cmake-options" => b.cmake_options = self.strings(n)?,
+                        "env" => match self.strings(n)?.as_slice() {
+                            [k, v] => b.env.push((k.clone(), v.clone())),
+                            _ => {
+                                return Err(self.err(
+                                    n,
+                                    "env takes a name and a value: env \"CFLAGS\" \"-O2\"",
+                                ));
+                            }
+                        },
+                        "jobs" => b.jobs = Some(self.number(n, self.one(n)?, "jobs")?),
+                        _ => {}
+                    }
+                }
+                if !source {
+                    return Err(self.err(
+                        child,
+                        "build needs a source: source \"https://…\" sha256=\"…\"",
+                    ));
+                }
+                db.build = Some(b);
+            }
+            "extensions" => {
+                let values = self.args(child, &[])?;
+                db.extensions = match values.as_slice() {
+                    [v] if v.is_null() => Vec::new(),
+                    _ => self.strings(child)?,
+                };
+            }
+            "extension" => {
+                let values = self.args(child, &["from", "sha256", "preload", "build"])?;
+                let name = match values.as_slice() {
+                    [v] => v.as_string().map(str::to_string),
+                    _ => None,
+                }
+                .ok_or_else(|| {
+                    self.err(
+                        child,
+                        "extension takes a name: extension \"my_ext\" from=\"…\" sha256=\"…\"",
+                    )
+                })?;
+                let x = CustomExtension {
+                    name,
+                    from: self.prop_string(child, "from")?,
+                    sha256: self.prop_string(child, "sha256")?,
+                    preload: self.prop_bool(child, "preload")?,
+                    build: self.prop_bool(child, "build")?,
+                };
+                if x.from.is_some() && x.sha256.is_none() {
+                    return Err(self.err(child, "extension from=… needs sha256=\"…\""));
+                }
+                if x.from.is_none() && !x.build {
+                    return Err(self.err(child, "extension needs from=\"…\" sha256=\"…\", or build=#true; packaged ones go in 'extensions'"));
+                }
+                db.custom_extensions.push(x);
+            }
+            "port" => {
+                db.port =
+                    match null_or(self.one(child)?) {
+                        None => None,
+                        Some(v) => Some(self.number::<u16>(child, v, "port").map_err(|_| {
+                            self.err(child, "port must be a number from 1 to 65535")
+                        })?),
+                    };
+                if db.port == Some(0) {
+                    return Err(self.err(child, "port must be a number from 1 to 65535"));
+                }
+            }
+            "memory" => {
+                db.memory = match null_or(self.one(child)?) {
+                    None => None,
+                    Some(v) => Some(match v.as_string() {
+                        Some(t) => {
+                            parse_size(t).map_err(|e| self.err(child, format!("memory: {e}")))?
+                        }
+                        None => return Err(self.err(child, "memory is a size like \"512M\"")),
+                    }),
+                };
+            }
+            "databases" | "listen" | "allow" => {
+                let values = self.args(child, &[])?;
+                let list = match values.as_slice() {
+                    [v] if v.is_null() => Vec::new(),
+                    [] => return Err(self.err(child, format!("'{key}' needs at least one value"))),
+                    _ => self.strings(child)?,
+                };
+                match key {
+                    "databases" => db.databases = list,
+                    "listen" => db.listen = list,
+                    _ => db.allow = list,
+                }
+            }
+            "password-env" => db.password_env = self.opt_string(child, "\"DB_PASSWORD\"")?,
+            "auth" => db.auth = self.boolean(child, self.one(child)?, "auth")?,
+            "tls" => {
+                let values = self.entries(child, &[])?;
+                db.tls = match (values.as_slice(), child.children()) {
+                    ([v], None) if v.is_null() => None,
+                    ([v], None) if v.as_string() == Some("self-signed") => Some(Tls::SelfSigned),
+                    ([], Some(_)) => {
+                        let mut cert = None;
+                        let mut key = None;
+                        for n in self.sub_block(child, TLS_KEYS, &[], "tls")? {
+                            let p = PathBuf::from(self.string(n)?);
+                            if n.name().value() == "cert" {
+                                cert = Some(p);
+                            } else {
+                                key = Some(p);
+                            }
+                        }
+                        match (cert, key) {
+                            (Some(cert), Some(key)) => Some(Tls::Files { cert, key }),
+                            _ => {
+                                return Err(
+                                    self.err(child, "tls { cert \"…\"; key \"…\" } needs both")
+                                );
+                            }
+                        }
+                    }
+                    _ => {
+                        return Err(self.err(
+                            child,
+                            "tls is \"self-signed\" or { cert \"server.crt\"; key \"server.key\" }",
+                        ));
+                    }
+                };
+            }
+            "settings" => {
+                if self
+                    .entries(child, &[])?
+                    .first()
+                    .is_some_and(|v| v.is_null())
+                {
+                    db.settings.clear();
+                    return Ok(());
+                }
+                let mut seen = std::collections::HashSet::new();
+                for n in self.children(child) {
+                    let k = n.name().value().to_string();
+                    if !seen.insert(k.clone()) {
+                        return Err(self.err(n, format!("'{k}' is given twice in settings")));
+                    }
+                    let v = self.one(n)?;
+                    db.settings.push((k, literal(v)));
+                }
+            }
+            "update" => {
+                let values = self.entries(child, &[])?;
+                match (values.as_slice(), child.children()) {
+                    ([v], None) if v.as_string() == Some("off") => {
+                        db.update.mode = Some(UpdateMode::Off);
+                    }
+                    ([v], None) if v.as_string().is_some() => {
+                        db.update.schedule = v.as_string().unwrap_or_default().to_string();
+                    }
+                    ([], Some(_)) => {
+                        for n in self.sub_block(child, UPDATE_KEYS, &[], "update")? {
+                            match n.name().value() {
+                                "schedule" => db.update.schedule = self.string(n)?,
+                                "mode" => {
+                                    db.update.mode = Some(
+                                        UpdateMode::parse(&self.string(n)?).ok_or_else(|| {
+                                            self.err(n, "mode is \"auto\", \"notify\" or \"off\"")
+                                        })?,
+                                    )
+                                }
+                                _ => db.update.backup = self.boolean(n, self.one(n)?, "backup")?,
+                            }
+                        }
+                    }
+                    _ => {
+                        return Err(self.err(
+                            child,
+                            "update is a schedule (update \"0 4 * * 0\"), \"off\", or a block { schedule …; mode … }",
+                        ));
+                    }
+                }
+            }
+            "backup" => db.backups.push(self.backup(child)?),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// `backup "0 3 * * *"`, `backup { ... }` or `backup "NAME" { ... }`.
+    fn backup(&self, node: &KdlNode) -> Res<Backup> {
+        if !cfg!(feature = "backups") {
+            return Err(self.err(
+                node,
+                "this pm3 is built without backups (cargo feature \"backups\"); install a release build",
+            ));
+        }
+        let values = self.entries(node, &[])?;
+        let head = match values.as_slice() {
+            [] => None,
+            [v] => Some(
+                v.as_string()
+                    .ok_or_else(|| self.err(node, "backup takes a schedule or a name"))?
+                    .to_string(),
+            ),
+            _ => {
+                return Err(self.err(
+                    node,
+                    "backup takes one value: a schedule, or a name before { … }",
+                ));
+            }
+        };
+        let Some(_) = node.children() else {
+            return match head {
+                Some(schedule) => Ok(Backup::new(schedule)),
+                None => Err(self.err(node, "backup needs a schedule: backup \"0 3 * * *\"")),
+            };
+        };
+        let mut b = Backup::new(String::new());
+        b.name = head;
+        let mut schedule = false;
+        for n in self.sub_block(node, BACKUP_KEYS, &["to"], "backup")? {
+            match n.name().value() {
+                "schedule" => {
+                    schedule = true;
+                    b.schedule = self.string(n)?;
+                }
+                "timezone" => b.timezone = Some(self.string(n)?),
+                "format" => b.format = Some(self.string(n)?),
+                "compress" => {
+                    b.compress =
+                        Some(Compress::parse(&self.string(n)?).map_err(|e| self.err(n, e))?)
+                }
+                "keep" => {
+                    b.keep = match (self.entries(n, &[])?.as_slice(), n.children()) {
+                        ([v], None) => Keep::Count {
+                            n: self.number(n, v, "keep")?,
+                        },
+                        ([], Some(_)) => {
+                            let (mut d, mut w, mut m) = (0, 0, 0);
+                            for k in
+                                self.sub_block(n, &["daily", "weekly", "monthly"], &[], "keep")?
+                            {
+                                let v: u32 = self.number(k, self.one(k)?, k.name().value())?;
+                                match k.name().value() {
+                                    "daily" => d = v,
+                                    "weekly" => w = v,
+                                    _ => m = v,
+                                }
+                            }
+                            Keep::Calendar {
+                                daily: d,
+                                weekly: w,
+                                monthly: m,
+                            }
+                        }
+                        _ => {
+                            return Err(self
+                                .err(n, "keep is a number, or { daily 7; weekly 4; monthly 6 }"));
+                        }
+                    }
+                }
+                "keep-local" => b.keep_local = Some(self.number(n, self.one(n)?, "keep-local")?),
+                "to" => {
+                    let values = self.args(n, crate::database::TARGET_PROPS)?;
+                    let url = match values.as_slice() {
+                        [v] => v.as_string().map(str::to_string),
+                        _ => None,
+                    }
+                    .ok_or_else(|| {
+                        self.err(n, "to takes one address: to \"s3://bucket/prefix\"")
+                    })?;
+                    let mut props = std::collections::BTreeMap::new();
+                    for p in crate::database::TARGET_PROPS {
+                        if let Some(v) = Ctx::property(n, p) {
+                            let text = match (v.as_string(), v.as_integer()) {
+                                (Some(s), _) => s.to_string(),
+                                (None, Some(i)) => i.to_string(),
+                                _ => {
+                                    return Err(
+                                        self.err(n, format!("{p}= must be a string or a number"))
+                                    );
+                                }
+                            };
+                            props.insert(p.to_string(), text);
+                        }
+                    }
+                    b.to.push(crate::database::Target { url, props });
+                }
+                "encrypt-env" => b.encrypt_env = Some(self.string(n)?),
+                "verify" => b.verify = Some(self.string(n)?),
+                "run" => b.run = Some(self.string(n)?),
+                "restore" => b.restore = Some(self.string(n)?),
+                "before" => b.before = Some(self.string(n)?),
+                "after" => b.after = Some(self.string(n)?),
+                "timeout" => b.timeout_ms = Some(self.duration(n, self.one(n)?)?),
+                "jobs" => b.jobs = Some(self.number(n, self.one(n)?, "jobs")?),
+                _ => {}
+            }
+        }
+        if !schedule {
+            return Err(self.err(
+                node,
+                "the backup block needs a schedule: schedule \"0 3 * * *\"",
+            ));
+        }
+        Ok(b)
+    }
+
+    /// `uses "db" "cache"` or `uses "db" env="ANALYTICS_URL"`.
+    fn uses(&self, node: &KdlNode, cfg: &mut ProcessConfig) -> Res<()> {
+        let values = self.args(node, &["env"])?;
+        if let [v] = values.as_slice()
+            && v.is_null()
+        {
+            return Ok(());
+        }
+        let names: Vec<String> = values
+            .iter()
+            .map(|v| v.as_string().map(str::to_string))
+            .collect::<Option<_>>()
+            .ok_or_else(|| self.err(node, "uses names databases: uses \"db\""))?;
+        if names.is_empty() {
+            return Err(self.err(node, "uses names databases: uses \"db\""));
+        }
+        let env = self.prop_string(node, "env")?;
+        if env.is_some() && names.len() > 1 {
+            return Err(self.err(
+                node,
+                "env= names the variable of one database: uses \"db\" env=\"ANALYTICS_URL\"",
+            ));
+        }
+        for name in names {
+            if cfg.uses.iter().any(|u| u.name == name) {
+                return Err(self.err(node, format!("uses \"{name}\" is given twice")));
+            }
+            cfg.uses.push(Uses {
+                name,
+                env: env.clone(),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -851,12 +1496,21 @@ fn lines_in(cfg: &ProcessConfig, full: bool) -> Vec<(&'static str, String)> {
         vec![quote(&program)]
     };
     run.extend(cfg.exec_args.iter().map(|a| quote(a)));
-    let mut out = vec![
-        ("run", run.join(" ")),
-        ("cwd", path_str(&cfg.exec_dir)),
-        ("active", bool_lit(cfg.active)),
-    ];
+    let mut out = if cfg.kind == Kind::Database {
+        vec![("active", bool_lit(cfg.active))]
+    } else {
+        vec![
+            ("run", run.join(" ")),
+            ("cwd", path_str(&cfg.exec_dir)),
+            ("active", bool_lit(cfg.active)),
+        ]
+    };
     match cfg.kind {
+        Kind::Database => {
+            if let Some(db) = &cfg.database {
+                out.extend(db.lines());
+            }
+        }
         Kind::Process | Kind::Cluster => {
             if cfg.kind == Kind::Cluster {
                 out.push(("instances", cfg.instances.to_string()));
@@ -889,9 +1543,41 @@ fn lines_in(cfg: &ProcessConfig, full: bool) -> Vec<(&'static str, String)> {
             out.push(("concurrency", quote(job.concurrency.as_str())));
             out.push(("catch-up", bool_lit(job.catch_up)));
             out.push(("keep-runs", job.keep_runs.to_string()));
+            out.push((
+                "on",
+                if job.on_up {
+                    quote("up")
+                } else {
+                    "#null".into()
+                },
+            ));
+        }
+    }
+    if cfg.kind != Kind::Database {
+        if cfg.uses.is_empty() {
+            out.push(("uses", "#null".into()));
+        }
+        for u in &cfg.uses {
+            out.push((
+                "uses",
+                match &u.env {
+                    Some(env) => format!("{} env={}", quote(&u.name), quote(env)),
+                    None => quote(&u.name),
+                },
+            ));
         }
     }
     out.push(("kill-timeout", dur(cfg.kill_timeout_ms)));
+    if cfg.kind == Kind::Database {
+        out.push(("max-log-size", quote(&format_size(cfg.max_log_bytes()))));
+        out.push(("log-timestamps", bool_lit(cfg.log_timestamps)));
+        out.push(("log-dir", opt(&cfg.log_dir, |p| path_str(p))));
+        out.push(("depends-on", list_or_null(&cfg.depends_on)));
+        push_alerts(&mut out, cfg);
+        out.push(("project", opt(&cfg.project, |p| quote(p))));
+        out.push(("infra-file", opt(&cfg.infra_file, |p| path_str(p))));
+        return out;
+    }
     out.push((
         "stop-exit-codes",
         if cfg.stop_exit_codes.is_empty() {
@@ -924,15 +1610,40 @@ fn lines_in(cfg: &ProcessConfig, full: bool) -> Vec<(&'static str, String)> {
                 .join(" ")
         },
     ));
+    push_alerts(&mut out, cfg);
     out.push(("project", opt(&cfg.project, |p| quote(p))));
     out.push(("infra-file", opt(&cfg.infra_file, |p| path_str(p))));
     out
+}
+
+/// `alerts { memory "900M" for="5m"; restarts 5 in="10m" }`, on one line.
+fn push_alerts(out: &mut Vec<(&'static str, String)>, cfg: &ProcessConfig) {
+    if let Some(r) = &cfg.alerts {
+        let block = r.render("");
+        let inner: Vec<&str> = block
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with("alerts") && *l != "}")
+            .collect();
+        out.push(("alerts", format!("{{ {} }}", inner.join("; "))));
+    }
+}
+
+fn list_or_null(v: &[String]) -> String {
+    if v.is_empty() {
+        "#null".into()
+    } else {
+        v.iter().map(|d| quote(d)).collect::<Vec<_>>().join(" ")
+    }
 }
 
 /// An entity of `kind` with nothing but the defaults.
 pub fn default_of(kind: Kind) -> ProcessConfig {
     let mut cfg = ProcessConfig::new(String::new(), PathBuf::new(), PathBuf::new(), Vec::new());
     cfg.kind = kind;
+    if kind == Kind::Database {
+        cfg.database = Some(DbSettings::new(Engine::Postgres));
+    }
     if kind == Kind::Job {
         cfg.restart.autorestart = false;
         cfg.job = Some(JobSettings::new(String::new()));
@@ -946,7 +1657,7 @@ pub fn default_value(kind: Kind, setting: &str) -> Option<String> {
         .into_iter()
         .find(|(k, _)| *k == setting)
         .map(|(_, v)| v)
-        .filter(|_| !matches!(setting, "run" | "cwd" | "schedule"))
+        .filter(|_| !matches!(setting, "run" | "cwd" | "schedule" | "engine"))
 }
 
 /// The whole saved file of an entity: every setting spelled out.
@@ -992,15 +1703,23 @@ pub fn to_project_block_full(cfg: &ProcessConfig) -> String {
 }
 
 fn project_block(cfg: &ProcessConfig, full: bool) -> String {
-    let defaults: HashMap<&str, String> =
-        lines_in(&default_of(cfg.kind), false).into_iter().collect();
+    let mut base = default_of(cfg.kind);
+    if let (Some(d), Some(db)) = (&mut base.database, &cfg.database) {
+        // Defaults of its own engine.
+        *d = DbSettings::new(db.engine);
+        base.kill_timeout_ms = db.engine.default_kill_timeout_ms();
+    }
+    let defaults: HashMap<&str, String> = lines_in(&base, false).into_iter().collect();
     let mut out = format!("{} {} {{\n", cfg.kind, quote(&cfg.proc_name));
-    let mut words = vec![cfg.exec_name.to_string_lossy().into_owned()];
-    words.extend(cfg.exec_args.iter().cloned());
-    out.push_str(&format!("    run {}\n", quote(&crate::words::join(&words))));
+    if cfg.kind != Kind::Database {
+        let mut words = vec![cfg.exec_name.to_string_lossy().into_owned()];
+        words.extend(cfg.exec_args.iter().cloned());
+        out.push_str(&format!("    run {}\n", quote(&crate::words::join(&words))));
+    }
     for (key, value) in lines_in(cfg, false) {
         match key {
             "run" | "project" | "infra-file" => continue,
+            "engine" => {}
             "cwd"
                 if cfg.exec_dir.as_os_str().is_empty()
                     || cfg.exec_dir == std::path::Path::new(".") =>
@@ -1246,5 +1965,131 @@ mod tests {
             Some("\"5s\"")
         );
         assert_eq!(default_value(Kind::Job, "keep-runs").as_deref(), Some("50"));
+    }
+
+    #[test]
+    fn database_blocks_read_write_and_round_trip() {
+        let text = r#"database "db" {
+    engine "postgres 18"
+    extensions "pgvector" "postgis"
+    extension "my_ext" from="https://example.com/x.tar.gz" sha256="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" preload=#true
+    memory "512M"
+    databases "shop" "analytics"
+    listen "0.0.0.0"
+    auth #false
+    settings {
+        max_connections 200
+        work_mem "16MB"
+    }
+    update { mode "notify"; }
+    backup "0 3 * * *"
+    backup "hourly" {
+        schedule "0 * * * *"
+        keep { daily 7; weekly 4; monthly 6; }
+        to "s3://bucket/db" endpoint="https://s3.example.com" region="auto"
+    }
+}"#;
+        let cfg = block(text).unwrap();
+        assert_eq!(cfg.kind, Kind::Database);
+        let db = cfg.database.clone().unwrap();
+        assert_eq!(db.engine, Engine::Postgres);
+        assert_eq!(db.version.as_deref(), Some("18"));
+        assert_eq!(db.memory, Some(512 << 20));
+        assert!(!db.auth);
+        assert_eq!(db.settings[0], ("max_connections".into(), "200".into()));
+        assert_eq!(db.backups.len(), 2);
+        assert_eq!(db.backups[1].label(), "backup:hourly");
+        assert_eq!(db.update_mode(), crate::database::UpdateMode::Notify);
+        assert_eq!(cfg.kill_timeout_ms, 300_000);
+        // Outside without tls or a password: a warning, not an error.
+        assert_eq!(db.warnings().len(), 2);
+
+        let mut saved = cfg.clone();
+        saved.project = Some("shop".into());
+        saved.exec_dir = abs("srv");
+        let text = to_saved(&saved);
+        let back = read_saved(&text, "db").unwrap();
+        assert_eq!(back.database, saved.database, "{text}");
+
+        let short = to_project_block(&cfg);
+        assert!(
+            short.starts_with("database \"db\" {\n    engine \"postgres 18\"\n"),
+            "{short}"
+        );
+        assert!(
+            !short.contains("run ") && !short.contains("kill-timeout"),
+            "{short}"
+        );
+        assert_eq!(block(&short).unwrap().database, cfg.database, "{short}");
+
+        let cache = block("database \"cache\" {\n    engine \"valkey\"\n}").unwrap();
+        assert_eq!(cache.listen_port(), Some(6379));
+        assert_eq!(cache.kill_timeout_ms, 120_000);
+    }
+
+    #[test]
+    fn database_mistakes_are_errors() {
+        let err = |t: &str| block(t).unwrap_err().join("\n");
+        for (text, want) in [
+            ("database \"db\" {\n    port 5432\n}", "needs an engine"),
+            (
+                "database \"db\" {\n    engine \"postgress 18\"\n}",
+                "did you mean 'postgres'",
+            ),
+            ("database \"db\" {\n    engine \"mysql 8\"\n}", "8.0 or 8.4"),
+            (
+                "database \"db\" {\n    engine \"postgres\"\n    run \"x\"\n}",
+                "runs its engine",
+            ),
+            (
+                "database \"db\" {\n    engine \"postgres\"\n    health \"tcp\"\n}",
+                "checks a database itself",
+            ),
+            (
+                "database \"db\" {\n    engine \"postgres\"\n    settings { listen_addresses \"*\"; }\n}",
+                "'listen_addresses' is not set here",
+            ),
+            (
+                "database \"db\" {\n    engine \"postgres\"\n    tls \"self-signed\"\n}",
+                "goes with 'listen'",
+            ),
+            (
+                "database \"c\" {\n    engine \"valkey\"\n    listen \"0.0.0.0\"\n    allow \"10.0.0.0/8\"\n}",
+                "no filter by address",
+            ),
+            (
+                "database \"db\" {\n    engine \"postgres\"\n    backup { keep 3; }\n}",
+                "needs a schedule",
+            ),
+            (
+                "database \"db\" {\n    engine \"postgres\"\n    backup \"0 3 * * *\" { schedule \"x\"; }\n}",
+                "schedule",
+            ),
+            (
+                "database \"l\" {\n    engine \"sqlite\"\n}",
+                "needs its file",
+            ),
+            (
+                "process \"api\" {\n    run \"x\"\n    engine \"postgres\"\n}",
+                "is a database setting",
+            ),
+            (
+                "job \"m\" {\n    run \"x\"\n    on \"down\"\n}",
+                "a job runs on \"up\"",
+            ),
+            (
+                "process \"api\" {\n    run \"x\"\n    uses \"a\" \"b\" env=\"X\"\n}",
+                "names the variable of one",
+            ),
+        ] {
+            let e = err(text);
+            assert!(e.contains(want), "{want}: {e}");
+        }
+        let job =
+            block("job \"migrate\" {\n    run \"./migrate\"\n    on \"up\"\n    uses \"db\"\n}")
+                .unwrap();
+        assert!(job.job.as_ref().unwrap().on_up);
+        assert_eq!(job.uses[0].name, "db");
+        assert_eq!(job.dependencies(), ["db"]);
     }
 }
