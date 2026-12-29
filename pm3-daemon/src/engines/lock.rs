@@ -151,6 +151,11 @@ impl Lock {
         Ok(())
     }
 
+    /// The builds it holds.
+    pub fn names(&self) -> Vec<String> {
+        self.read().into_keys().collect()
+    }
+
     pub fn knows(&self, name: &str) -> bool {
         self.read().contains_key(name)
     }

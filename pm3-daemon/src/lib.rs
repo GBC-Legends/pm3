@@ -75,6 +75,7 @@ pub async fn start_application() -> anyhow::Result<()> {
     ));
     let metrics_task = tokio::spawn(MetricsService::dispatch(metrics_rx));
 
+    engines::commands::keep_clean();
     let restore_result = if std::env::var("PM3_RESTORE").as_deref() == Ok("1") {
         pm3_runner.restore().await
     } else {

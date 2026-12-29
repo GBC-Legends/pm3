@@ -401,6 +401,22 @@ impl TcpCommandHandler {
                 })
                 .await
             }
+            Command::Engines { action, target } => Ok(CmdReply::One(
+                crate::engines::commands::run(action, target).await?,
+            )),
+            Command::Db {
+                action,
+                target,
+                reveal,
+            } => {
+                Self::ask(tx, |reply| RunnerCommand::Db {
+                    action,
+                    target,
+                    reveal,
+                    reply,
+                })
+                .await
+            }
             Command::Logs {
                 targets,
                 lines,

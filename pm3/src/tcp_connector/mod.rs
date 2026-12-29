@@ -1,7 +1,9 @@
 pub mod apply;
 pub mod batch;
 pub mod check;
+pub mod db;
 pub mod describe;
+pub mod engines;
 pub mod export;
 pub mod import;
 pub mod init;
@@ -113,6 +115,8 @@ fn command_name(cmd: &Command) -> &'static str {
         Command::Scale { .. } => "scale",
         Command::Reload { .. } => "reload",
         Command::Job { .. } => "job",
+        Command::Db { .. } => "db",
+        Command::Engines { .. } => "engines",
     }
 }
 
@@ -170,6 +174,8 @@ fn reply_timeout(cmd: &Command) -> Option<Duration> {
         | Command::Scale { .. } => Some(Duration::from_secs(120)),
         // Waits for each layer, and each instance, to be ready.
         Command::Apply(_) | Command::Reload { .. } => Some(Duration::from_secs(900)),
+        // Downloads and unpacks an engine.
+        Command::Engines { .. } | Command::Db { .. } => Some(Duration::from_secs(600)),
         _ => Some(Duration::from_secs(10)),
     }
 }

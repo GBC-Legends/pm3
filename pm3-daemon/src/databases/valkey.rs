@@ -14,7 +14,6 @@ pub async fn prepare(rt: &mut Runtime, secrets: &mut Secrets) -> anyhow::Result<
     private_dir(&rt.run_dir(), &owner)?;
     private_dir(&rt.data, &owner)?;
     let db = rt.settings.clone();
-    let admin = secrets.get_or_make(&rt.state, "admin-password")?;
     let mut bind = vec!["127.0.0.1".to_string()];
     if std::net::TcpListener::bind("[::1]:0").is_ok() {
         bind.push("-::1".into());
@@ -56,6 +55,30 @@ pub async fn prepare(rt: &mut Runtime, secrets: &mut Secrets) -> anyhow::Result<
     }
     owned_file(&rt.conf_dir().join("valkey.conf"), &c, &owner)?;
 
+    write_acl(rt, secrets)?;
+
+    let b = rt
+        .build
+        .as_ref()
+        .ok_or_else(|| anyhow!("no valkey build"))?;
+    rt.exec = Some(b.tool("valkey-server"));
+    rt.args = vec![
+        rt.conf_dir()
+            .join("valkey.conf")
+            .to_string_lossy()
+            .into_owned(),
+    ];
+    rt.cwd = rt.data.clone();
+    rt.provisioned.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+/// The users: pm3's own, the application's, `default` off (or open with
+/// `auth #false`).
+pub fn write_acl(rt: &Runtime, secrets: &mut Secrets) -> anyhow::Result<()> {
+    let db = &rt.settings;
+    let owner = rt.owner.clone();
+    let admin = secrets.get_or_make(&rt.state, "admin-password")?;
     let sha = |p: &str| pm3_common::net::sha256_hex(p.as_bytes());
     let user = app_role(&rt.project);
     let mut acl = String::new();
@@ -75,22 +98,16 @@ pub async fn prepare(rt: &mut Runtime, secrets: &mut Secrets) -> anyhow::Result<
         acl.push_str("user default on nopass ~* &* +@all\n");
         acl.push_str(&format!("user {user} on nopass ~* &* +@all\n"));
     }
-    owned_file(&rt.conf_dir().join("users.acl"), &acl, &owner)?;
+    owned_file(&rt.conf_dir().join("users.acl"), &acl, &owner)
+}
 
-    let b = rt
-        .build
-        .as_ref()
-        .ok_or_else(|| anyhow!("no valkey build"))?;
-    rt.exec = Some(b.tool("valkey-server"));
-    rt.args = vec![
-        rt.conf_dir()
-            .join("valkey.conf")
-            .to_string_lossy()
-            .into_owned(),
-    ];
-    rt.cwd = rt.data.clone();
-    rt.provisioned.store(true, Ordering::Relaxed);
-    Ok(())
+/// One command as pm3's user; the first line of the answer.
+pub async fn admin(rt: &Runtime, args: &[&str]) -> Result<String, String> {
+    let admin = Secrets::read(&rt.state)
+        .get("admin-password")
+        .map(str::to_string)
+        .ok_or("no admin password")?;
+    command_after_auth(rt.port.unwrap_or(6379), &admin, args).await
 }
 
 /// `PING` as pm3's user: `+PONG` is ready, `-LOADING` is not yet.
@@ -99,7 +116,7 @@ pub async fn ready(rt: &Runtime) -> Result<(), String> {
         .get("admin-password")
         .map(str::to_string)
         .ok_or("no admin password")?;
-    let reply = command_after_auth(rt.port.unwrap_or(6379), &admin).await?;
+    let reply = command_after_auth(rt.port.unwrap_or(6379), &admin, &["PING"]).await?;
     if reply.starts_with("+PONG") {
         Ok(())
     } else {
@@ -117,10 +134,10 @@ fn resp(args: &[&str]) -> Vec<u8> {
     out
 }
 
-async fn command_after_auth(port: u16, admin: &str) -> Result<String, String> {
+async fn command_after_auth(port: u16, admin: &str, args: &[&str]) -> Result<String, String> {
     let mut s = connect(port).await?;
     let mut req = resp(&["AUTH", "pm3", admin]);
-    req.extend(resp(&["PING"]));
+    req.extend(resp(args));
     s.write_all(&req).await.map_err(|e| e.to_string())?;
     let auth = read_line(&mut s).await?;
     if !auth.starts_with("+OK") {

@@ -92,3 +92,10 @@ pub enum ProcessStatus {
     /// A database without a process (sqlite): its file is there.
     Ready,
 }
+
+impl ProcessStatus {
+    /// Running, or a database file that is ready.
+    pub fn is_up(&self) -> bool {
+        matches!(self, ProcessStatus::Running | ProcessStatus::Ready)
+    }
+}

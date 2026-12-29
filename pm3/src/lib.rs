@@ -93,6 +93,12 @@ pub enum Commands {
     /// Jobs: run one now, see its runs, or stop the current run
     #[command(subcommand)]
     Job(JobCommand),
+    /// Databases: the address, a shell, a new password
+    #[command(subcommand)]
+    Db(DbCommand),
+    /// Database engine builds: list, remove unused, reinstall changed
+    #[command(subcommand)]
+    Engines(EnginesCommand),
     /// Write infra.pm3.kdl from the processes pm3 has now
     Export(ExportArgs),
     /// Check the saved definitions (or an infra.pm3.kdl) without the daemon
@@ -232,6 +238,50 @@ pub enum JobCommand {
     History(JobArgs),
     /// Stop the run in progress
     Cancel(JobArgs),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DbCommand {
+    /// The address applications use (the password hidden; --reveal shows it)
+    Url(DbUrlArgs),
+    /// Open the engine's client (psql, valkey-cli, sqlite3) as the application
+    Shell(DbArgs),
+    /// A new password; the processes that use the database restart one at a time
+    Rotate(DbArgs),
+    /// Accept the changed files of the database's engine build
+    Trust(DbArgs),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum EnginesCommand {
+    /// The builds: size, which databases use them, where they came from
+    #[command(alias = "list")]
+    Ls,
+    /// Remove the builds no database uses
+    Gc,
+    /// Install again the builds whose files changed (or the one named)
+    Repair(EnginesRepairArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct EnginesRepairArgs {
+    /// `postgres 18.7` or a build name from pm3 engines ls
+    pub build: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct DbArgs {
+    /// The database: name or id
+    pub db: String,
+}
+
+#[derive(Args, Debug)]
+pub struct DbUrlArgs {
+    /// The database: name or id
+    pub db: String,
+    /// Show the password
+    #[arg(long)]
+    pub reveal: bool,
 }
 
 #[derive(Args, Debug)]
@@ -651,6 +701,13 @@ fn dispatch(cmd: Commands) -> Result<()> {
         Commands::Job(JobCommand::Cancel(a)) => {
             project::job(pm3_common::protocol::JobAction::Cancel, a.job)
         }
+        Commands::Engines(EnginesCommand::Ls) => tcp_connector::engines::ls(),
+        Commands::Engines(EnginesCommand::Gc) => tcp_connector::engines::gc(),
+        Commands::Engines(EnginesCommand::Repair(a)) => tcp_connector::engines::repair(a.build),
+        Commands::Db(DbCommand::Url(a)) => tcp_connector::db::url(a.db, a.reveal),
+        Commands::Db(DbCommand::Shell(a)) => tcp_connector::db::shell(a.db),
+        Commands::Db(DbCommand::Rotate(a)) => tcp_connector::db::rotate(a.db),
+        Commands::Db(DbCommand::Trust(a)) => tcp_connector::db::trust(a.db),
         Commands::Delete(a) => batch::run_targets("delete", a.targets, a.yes),
         Commands::Flush(a) => batch::run_targets("flush", a.targets, false),
         Commands::Reset(a) => batch::run_targets("reset", a.targets, false),

@@ -223,7 +223,7 @@ pub fn start(opts: StartOptions) -> Result<()> {
             .collect();
         let stopped: Vec<String> = matching
             .iter()
-            .filter(|p| p.status != crate::models::process::ProcessStatus::Running)
+            .filter(|p| !p.status.is_up())
             .map(|p| p.display_name())
             .collect();
         if stopped.is_empty() {
@@ -363,9 +363,7 @@ pub(crate) fn watch_first_second_of(
             return dead;
         };
         watched.retain(|name| {
-            let running = list.iter().any(|p| {
-                p.name == *name && p.status == crate::models::process::ProcessStatus::Running
-            });
+            let running = list.iter().any(|p| p.name == *name && p.status.is_up());
             if running {
                 return true;
             }

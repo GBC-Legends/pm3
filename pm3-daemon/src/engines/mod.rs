@@ -3,6 +3,7 @@
 
 #![allow(dead_code)]
 
+pub mod commands;
 pub mod debian;
 pub mod lock;
 pub mod platform;

@@ -65,10 +65,7 @@ impl Project<'_> {
     }
     fn up(&self) -> (usize, usize) {
         let all: Vec<_> = self.copies().collect();
-        let up = all
-            .iter()
-            .filter(|c| c.status == ProcessStatus::Running)
-            .count();
+        let up = all.iter().filter(|c| c.status.is_up()).count();
         (up, all.len())
     }
     fn jobs(&self) -> usize {

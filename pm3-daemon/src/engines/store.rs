@@ -72,6 +72,11 @@ pub struct Store {
 
 static INSTALLING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Held while builds are installed or removed: one change of the store at a time.
+pub async fn installing() -> tokio::sync::MutexGuard<'static, ()> {
+    INSTALLING.lock().await
+}
+
 impl Store {
     pub fn new(home: &Path) -> Self {
         #[cfg(unix)]
@@ -93,7 +98,7 @@ impl Store {
         }
     }
 
-    fn write_root(&self) -> &Path {
+    pub fn write_root(&self) -> &Path {
         if self.root { &self.shared } else { &self.own }
     }
 
@@ -174,6 +179,46 @@ impl Store {
         }
     }
 
+    /// Every build of this platform, of every engine.
+    pub fn all_installed(&self, p: &Platform) -> Vec<Build> {
+        pm3_common::database::ENGINES
+            .iter()
+            .flat_map(|e| self.installed(*e, p))
+            .collect()
+    }
+
+    /// Whether this daemon may remove or replace the build.
+    pub fn writes(&self, b: &Build) -> bool {
+        b.dir.starts_with(self.write_root())
+    }
+
+    /// Takes a build out of the store: renamed away first, so no one starts
+    /// half of it.
+    pub fn remove(&self, b: &Build) -> anyhow::Result<()> {
+        if !self.writes(b) {
+            bail!(
+                "{} is in the shared store; only the root daemon removes it",
+                b.name
+            );
+        }
+        let tmp = self.write_root().join(".tmp");
+        std::fs::create_dir_all(&tmp)?;
+        let away = tmp.join(format!("gone-{}", b.name.replace('/', "-")));
+        let _ = std::fs::remove_dir_all(&away);
+        std::fs::rename(&b.dir, &away)?;
+        std::fs::remove_dir_all(&away)?;
+        self.lock.forget(&b.name)
+    }
+
+    /// Installs the same version again from its source (the caller holds
+    /// [`installing`]).
+    pub async fn reinstall(&self, b: &Build, p: &Platform) -> anyhow::Result<Build> {
+        let req = VersionReq::Exact(b.version.clone());
+        let resolved = sources::resolve(b.engine, &req, p, &self.cache).await?;
+        self.remove(b)?;
+        self.install(resolved, p).await
+    }
+
     /// Removes what an interrupted install left.
     pub fn clean_tmp(&self) {
         let _ = std::fs::remove_dir_all(self.write_root().join(".tmp"));
@@ -199,6 +244,17 @@ impl Store {
             b.version,
             shown.join(", ")
         )
+    }
+
+    /// Records the build as it is now; returns the files that had changed.
+    pub fn trust(&self, b: &Build) -> anyhow::Result<Vec<String>> {
+        let changed = if self.lock.knows(&b.name) {
+            self.lock.check(&b.name, &b.dir)?
+        } else {
+            Vec::new()
+        };
+        self.lock.record(&b.name, &lock::scan(&b.dir)?)?;
+        Ok(changed)
     }
 
     /// The build for `req`: installed, or found in the vendor's index and

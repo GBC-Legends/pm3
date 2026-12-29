@@ -432,6 +432,55 @@ impl ProcessRunner {
         }
         super::jobs::handle(p, action, reply);
     }
+
+    pub(super) async fn db(
+        &mut self,
+        action: pm3_common::protocol::DbAction,
+        target: String,
+        reveal: bool,
+        reply: oneshot::Sender<anyhow::Result<String>>,
+    ) {
+        let copies = self.find(&target).await;
+        let Some(p) = copies.first().cloned() else {
+            let _ = reply.send(Err(self.not_found(&target).await.into()));
+            return;
+        };
+        let cfg = p.config().await;
+        if cfg.kind != Kind::Database {
+            let _ = reply.send(Err(ErrorReport::new(format!(
+                "{} is a {}, not a database",
+                p.proc_name, cfg.kind
+            ))
+            .into()));
+            return;
+        }
+        // Those that use it, to restart after a new password.
+        let mut users = Vec::new();
+        for q in &self.processes {
+            let c = q.config().await;
+            if c.project == cfg.project
+                && c.uses.iter().any(|u| *u.name == *cfg.proc_name)
+                && !users.contains(&c.proc_name.to_string())
+            {
+                users.push(c.proc_name.to_string());
+            }
+        }
+        tokio::spawn(async move {
+            let result = crate::databases::commands::run(action, &cfg, reveal)
+                .await
+                .and_then(|out| {
+                    let mut v: serde_json::Value = serde_json::from_str(&out)?;
+                    v["users"] = serde_json::json!(users);
+                    Ok(v.to_string())
+                })
+                .map_err(|e| {
+                    ErrorReport::new(format!("pm3 db: {}", cfg.proc_name))
+                        .detail("because", format!("{e:#}"))
+                        .into()
+                });
+            let _ = reply.send(result);
+        });
+    }
 }
 
 #[cfg(test)]

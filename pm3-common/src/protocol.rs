@@ -119,6 +119,37 @@ pub enum Command {
         action: JobAction,
         target: String,
     },
+    /// Databases: the address, a shell, a new password, trust a build.
+    Db {
+        action: DbAction,
+        target: String,
+        /// `url`: with the password.
+        #[serde(default)]
+        reveal: bool,
+    },
+    /// The engine store: list, remove unused builds, reinstall changed ones.
+    Engines {
+        action: EnginesAction,
+        #[serde(default)]
+        target: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EnginesAction {
+    Ls,
+    Gc,
+    Repair,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DbAction {
+    Url,
+    Shell,
+    Rotate,
+    Trust,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

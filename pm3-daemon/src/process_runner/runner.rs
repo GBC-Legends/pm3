@@ -942,6 +942,15 @@ impl ProcessRunner {
                 self.job(action, target, reply).await;
                 Ok(())
             }
+            RunnerCommand::Db {
+                action,
+                target,
+                reveal,
+                reply,
+            } => {
+                self.db(action, target, reveal, reply).await;
+                Ok(())
+            }
         }
     }
 

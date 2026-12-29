@@ -21,6 +21,7 @@
 //! - `.../init.log`: what initializing the data printed;
 //! - `<base>/data/<project>/<name>/`: the data, unless `data` says otherwise.
 
+pub mod commands;
 mod postgres;
 mod valkey;
 
@@ -100,6 +101,17 @@ impl Runtime {
 /// Runtimes of the databases started since the daemon started, by name.
 static RUNTIMES: Mutex<Option<HashMap<String, Arc<Runtime>>>> = Mutex::new(None);
 
+/// A database of this daemon that runs on build `name`.
+pub fn runtime_of_build(name: &str) -> Option<Arc<Runtime>> {
+    RUNTIMES
+        .lock()
+        .ok()?
+        .as_ref()?
+        .values()
+        .find(|r| r.build.as_ref().is_some_and(|b| b.name == name))
+        .cloned()
+}
+
 pub fn runtime(name: &str) -> Option<Arc<Runtime>> {
     RUNTIMES.lock().ok()?.as_ref()?.get(name).cloned()
 }
@@ -138,7 +150,7 @@ pub fn base_dir() -> PathBuf {
     }
 }
 
-fn project_of(cfg: &ProcessConfig) -> String {
+pub(crate) fn project_of(cfg: &ProcessConfig) -> String {
     cfg.project.clone().unwrap_or_else(|| "_".into())
 }
 
