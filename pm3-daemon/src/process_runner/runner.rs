@@ -468,6 +468,8 @@ impl ProcessRunner {
         println!("Dispatching processes...");
         let mut sampler = Sampler::new();
         let mut tick = interval(Duration::from_secs(1));
+        let mut ticks: u64 = 0;
+        let export = crate::export::wanted();
 
         loop {
             tokio::select! {
@@ -487,6 +489,17 @@ impl ProcessRunner {
                     }
                     for p in &self.processes {
                         p.tick(&mut sampler).await;
+                    }
+                    ticks += 1;
+                    // What the metrics export reads, every 5 s.
+                    if export && ticks % 5 == 0 {
+                        let mut all = Vec::with_capacity(self.processes.len());
+                        for p in &self.processes {
+                            if let Ok(info) = p.get_current_status(&mut sampler).await {
+                                all.push(info.sample());
+                            }
+                        }
+                        crate::export::set_snapshot(all);
                     }
                 }
 

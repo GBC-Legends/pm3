@@ -6,6 +6,7 @@ mod daemon_config;
 mod databases;
 mod disk;
 mod engines;
+mod export;
 mod http;
 mod logging;
 mod metrics;
@@ -83,6 +84,7 @@ pub async fn start_application() -> anyhow::Result<()> {
     engines::commands::keep_clean();
     alerts::start();
     disk::start();
+    export::start();
     let restore_result = if std::env::var("PM3_RESTORE").as_deref() == Ok("1") {
         pm3_runner.restore().await
     } else {

@@ -254,6 +254,29 @@ pub struct PmProcessStatusInfo {
 }
 
 impl PmProcessStatusInfo {
+    /// What the metrics export says about this copy.
+    pub fn sample(&self) -> crate::export::Sample {
+        let get = |k: &str| {
+            self.extra
+                .iter()
+                .find(|(key, _)| *key == k)
+                .map(|(_, v)| v.clone())
+        };
+        let (status, _) = self.status.label();
+        crate::export::Sample {
+            name: self.name.clone(),
+            project: get("project"),
+            kind: get("kind").unwrap_or_else(|| "process".into()),
+            instance: get("inst"),
+            status,
+            up: matches!(status, "running" | "ready"),
+            cpu: self.cpu_usage.unwrap_or(0.0) as f64,
+            mem: self.memory_usage.unwrap_or(0),
+            restarts: self.restarts,
+            uptime_s: self.uptime.unwrap_or(0),
+        }
+    }
+
     pub fn to_qs_line(&self) -> String {
         fn enc(s: &str) -> String {
             let mut out = String::with_capacity(s.len() + s.len() / 2);

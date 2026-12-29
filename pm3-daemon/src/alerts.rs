@@ -51,7 +51,7 @@ fn channels() -> &'static [Channel] {
     &crate::daemon_config::settings().notify
 }
 
-fn host() -> String {
+pub fn host() -> String {
     std::fs::read_to_string("/etc/hostname")
         .ok()
         .map(|s| s.trim().to_string())
