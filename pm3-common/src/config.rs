@@ -110,6 +110,13 @@ pub struct ProcessConfig {
     /// The schedule and run settings of a job.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job: Option<JobSettings>,
+    /// A database: its engine and everything pm3 does for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<crate::database::DbSettings>,
+    /// Databases of the project whose connection variables it gets; it
+    /// starts after they are healthy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uses: Vec<crate::database::Uses>,
     /// Which instance of a cluster this copy runs (k = 0..N-1). Set by the
     /// daemon at run time; never saved or sent.
     #[serde(skip)]
@@ -124,6 +131,7 @@ pub enum Kind {
     Process,
     Job,
     Cluster,
+    Database,
 }
 
 impl Kind {
@@ -137,6 +145,7 @@ impl Kind {
             Kind::Process => "process",
             Kind::Job => "job",
             Kind::Cluster => "cluster",
+            Kind::Database => "database",
         }
     }
 
@@ -145,6 +154,7 @@ impl Kind {
             "process" => Kind::Process,
             "job" => Kind::Job,
             "cluster" => Kind::Cluster,
+            "database" => Kind::Database,
             _ => return None,
         })
     }
@@ -341,6 +351,10 @@ pub struct JobSettings {
     pub catch_up: bool,
     /// Runs kept in the history.
     pub keep_runs: u32,
+    /// `on "up"`: runs at every `pm3 up`/`apply`, once what it uses and
+    /// depends on is up. The schedule may then be empty.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub on_up: bool,
 }
 
 impl JobSettings {
@@ -354,6 +368,7 @@ impl JobSettings {
             concurrency: Concurrency::Forbid,
             catch_up: false,
             keep_runs: DEFAULT_KEEP_RUNS,
+            on_up: false,
         }
     }
 }
@@ -413,6 +428,25 @@ fn default_min_uptime() -> u64 {
 }
 
 impl ProcessConfig {
+    /// What it waits for: `depends-on` and the databases it `uses`.
+    pub fn dependencies(&self) -> Vec<String> {
+        let mut all = self.depends_on.clone();
+        for u in &self.uses {
+            if !all.contains(&u.name) {
+                all.push(u.name.clone());
+            }
+        }
+        all
+    }
+
+    /// The port it listens on: its own, or its database's.
+    pub fn listen_port(&self) -> Option<u16> {
+        match &self.database {
+            Some(db) => db.port.or(db.engine.default_port()),
+            None => self.port,
+        }
+    }
+
     pub fn new(
         proc_name: String,
         exec_dir: PathBuf,
@@ -444,6 +478,8 @@ impl ProcessConfig {
             health: None,
             depends_on: Vec::new(),
             job: None,
+            database: None,
+            uses: Vec::new(),
             instance: None,
         }
     }
@@ -483,8 +519,12 @@ impl ProcessConfig {
     pub fn problems(&self) -> Vec<String> {
         let mut found = Vec::new();
         found.extend(validate_proc_name(&self.proc_name).err());
-        found.extend(absolute("exec_dir", &self.exec_dir).err());
-        found.extend(absolute("exec_name", &self.exec_name).err());
+        // A database's program and directory are its engine's and its
+        // data's, set by the daemon.
+        if self.kind != Kind::Database {
+            found.extend(absolute("exec_dir", &self.exec_dir).err());
+            found.extend(absolute("exec_name", &self.exec_name).err());
+        }
         if let Some(mb) = self.max_log_size
             && !(1..=MAX_LOG_SIZE_MB).contains(&mb)
         {
@@ -621,10 +661,43 @@ impl ProcessConfig {
                 );
             }
         }
+        for u in &self.uses {
+            found.extend(
+                validate_proc_name(&u.name)
+                    .err()
+                    .map(|e| format!("uses: {e}")),
+            );
+            if let Some(env) = &u.env
+                && !crate::database::valid_env_name(env)
+            {
+                found.push(format!("uses: env=\"{env}\" is not a variable name"));
+            }
+        }
+        match (self.kind, &self.database) {
+            (Kind::Database, None) => found.push("a database needs an engine".into()),
+            (Kind::Database, Some(db)) => {
+                found.extend(db.problems(&self.proc_name));
+                if !self.uses.is_empty() {
+                    found.push("uses: a database does not use another database".into());
+                }
+                if self.health.is_some() {
+                    found.push("health: pm3 checks a database itself".into());
+                }
+                if self.port.is_some() {
+                    found.push("port: write it inside the database block".into());
+                }
+            }
+            (_, Some(_)) => found.push(format!("engine: a {} has no engine", self.kind)),
+            _ => {}
+        }
         match (self.kind, &self.job) {
             (Kind::Job, None) => found.push("a job needs a schedule".into()),
             (Kind::Job, Some(job)) => {
-                if let Err(e) = crate::cron::Cron::parse(&job.schedule) {
+                if job.schedule.is_empty() && !job.on_up {
+                    found.push("a job needs a schedule, or on \"up\"".into());
+                } else if !job.schedule.is_empty()
+                    && let Err(e) = crate::cron::Cron::parse(&job.schedule)
+                {
                     found.push(format!("schedule: {e}"));
                 }
                 if let Some(tz) = &job.timezone {

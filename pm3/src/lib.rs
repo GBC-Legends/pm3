@@ -13,13 +13,20 @@ use pm3_common::protocol::{Command, ErrorReport};
 use std::path::PathBuf;
 use std::time::Duration;
 
+/// `0.8.0 (backups)`: the version and the cargo features of this build.
+pub const VERSION_LINE: &str = if cfg!(feature = "backups") {
+    concat!(env!("CARGO_PKG_VERSION"), " (backups)")
+} else {
+    env!("CARGO_PKG_VERSION")
+};
+
 /// pm3: a small process manager. Each account has its own daemon; this CLI
 /// talks to it over an encrypted loopback channel.
 #[derive(Parser)]
 #[command(
     name = "pm3",
     bin_name = "pm3",
-    version,
+    version = VERSION_LINE,
     about,
     propagate_version = true
 )]
@@ -97,8 +104,11 @@ pub enum Commands {
     Monit,
     /// Print a shell completion script (bash, zsh, fish, powershell, elvish)
     Completions(CompletionsArgs),
-    /// Install the latest release (or TAG) with its install.sh
+    /// Install the latest release (or TAG), checked against its SHA-256 sums
     Update(UpdateArgs),
+    /// Put an unpacked release in place (run as root by pm3 update)
+    #[command(hide = true)]
+    SelfInstall(SelfInstallArgs),
 }
 
 #[derive(Args, Debug)]
@@ -400,6 +410,19 @@ pub struct UpdateArgs {
     /// Do not ask first (for cron or a deploy script)
     #[arg(long, short)]
     pub yes: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct SelfInstallArgs {
+    /// The unpacked bundle with pm3 and pm3-daemon
+    #[arg(long, value_name = "DIR")]
+    pub from_dir: PathBuf,
+    /// The release tag it came from
+    #[arg(long, value_name = "TAG")]
+    pub tag: String,
+    /// The account whose service is installed
+    #[arg(long, value_name = "USER")]
+    pub user: String,
 }
 
 #[derive(Args, Debug)]
@@ -732,6 +755,16 @@ fn dispatch(cmd: Commands) -> Result<()> {
             dry_run: a.dry_run,
             yes: a.yes,
         }),
+        #[cfg(unix)]
+        Commands::SelfInstall(a) => {
+            tcp_connector::install::run_install(tcp_connector::install::InstallOptions {
+                from_dir: a.from_dir,
+                version: a.tag,
+                user: a.user,
+            })
+        }
+        #[cfg(not(unix))]
+        Commands::SelfInstall(_) => Err(ErrorReport::new("pm3 self-install works on Linux")),
         Commands::Completions(a) => {
             clap_complete::generate(a.shell, &mut Cli::command(), "pm3", &mut std::io::stdout());
             Ok(())

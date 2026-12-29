@@ -19,3 +19,8 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 cliclack = "0.5"
 console = "0.16"
 
+
+[features]
+default = ["backups"]
+# `pm3 db backup`, `backups`, `restore`, `import`.
+backups = ["pm3-common/backups"]

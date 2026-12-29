@@ -91,6 +91,7 @@ struct Written {
     cwd: Option<PathBuf>,
     env_file: Option<PathBuf>,
     log_dir: Option<PathBuf>,
+    database: Option<crate::database::DbSettings>,
 }
 
 impl Parsed {
@@ -112,6 +113,7 @@ impl Parsed {
                 cfg.exec_dir = w.cwd.clone().unwrap_or_else(|| PathBuf::from("."));
                 cfg.env_file = w.env_file.clone();
                 cfg.log_dir = w.log_dir.clone();
+                cfg.database = w.database.clone();
                 cfg
             })
             .collect();
@@ -421,6 +423,7 @@ pub fn parse(text: &str, source: &Source) -> Result<Parsed, Vec<Problem>> {
             cwd: b.has_cwd.then(|| b.cfg.exec_dir.clone()),
             env_file: b.cfg.env_file.clone(),
             log_dir: b.cfg.log_dir.clone(),
+            database: b.cfg.database.clone(),
         });
         resolve(&ctx, b, source, &dir, &mut problems);
         let cfg = &mut b.cfg;
@@ -467,7 +470,7 @@ pub fn parse(text: &str, source: &Source) -> Result<Parsed, Vec<Problem>> {
     if blocks.is_empty() {
         problems.push(Problem {
             line: 1,
-            message: "no process, job or cluster in the file".into(),
+            message: "no process, job, cluster or database in the file".into(),
         });
     }
     if problems.is_empty() {
@@ -508,9 +511,75 @@ fn cross_checks(ctx: &Ctx, blocks: &[Read]) -> Vec<Problem> {
             }
         }
     }
-    let deps: HashMap<&str, &[String]> = blocks
+    for b in blocks {
+        let at = b.nodes.get("uses").copied().unwrap_or(b.node);
+        let mut given: HashMap<String, String> = HashMap::new();
+        for u in &b.cfg.uses {
+            let Some(db) = blocks.iter().find(|o| o.cfg.proc_name == u.name) else {
+                let mut msg = format!(
+                    "{}: uses \"{}\", which is not in this file",
+                    b.cfg.proc_name, u.name
+                );
+                let dbs = blocks
+                    .iter()
+                    .filter(|o| o.cfg.kind == Kind::Database)
+                    .map(|o| o.cfg.proc_name.as_str());
+                if let Some(near) = crate::suggest::closest(&u.name, dbs) {
+                    msg.push_str(&format!(" (did you mean \"{near}\"?)"));
+                }
+                problems.push(ctx.err(at, msg));
+                continue;
+            };
+            let Some(settings) = &db.cfg.database else {
+                problems.push(ctx.err(
+                    at,
+                    format!(
+                        "{}: uses \"{}\", which is a {}, not a database (to wait for it, write depends-on)",
+                        b.cfg.proc_name, u.name, db.cfg.kind
+                    ),
+                ));
+                continue;
+            };
+            for var in crate::database::var_names(settings.engine, u.env.as_deref()) {
+                if let Some(other) = given.insert(var.clone(), u.name.clone()) {
+                    problems.push(ctx.err(
+                        at,
+                        format!(
+                            "{}: uses \"{other}\" and \"{}\" both set {var}; name one: uses \"{}\" env=\"ANALYTICS_URL\"",
+                            b.cfg.proc_name, u.name, u.name
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    // Two databases cannot share a data directory or a file.
+    let mut stores: HashMap<PathBuf, &str> = HashMap::new();
+    for b in blocks {
+        let Some(db) = &b.cfg.database else { continue };
+        for (key, path) in [("data", &db.data), ("file", &db.file)] {
+            if let Some(path) = path
+                && let Some(other) = stores.insert(path.clone(), &b.cfg.proc_name)
+            {
+                let at = b.nodes.get(key).copied().unwrap_or(b.node);
+                problems.push(ctx.err(
+                    at,
+                    format!(
+                        "{}: {key} {} is also that of \"{other}\"; each database needs its own",
+                        b.cfg.proc_name,
+                        path.display()
+                    ),
+                ));
+            }
+        }
+    }
+    let all_deps: Vec<(String, Vec<String>)> = blocks
         .iter()
-        .map(|b| (b.cfg.proc_name.as_str(), b.cfg.depends_on.as_slice()))
+        .map(|b| (b.cfg.proc_name.clone(), b.cfg.dependencies()))
+        .collect();
+    let deps: HashMap<&str, &[String]> = all_deps
+        .iter()
+        .map(|(n, d)| (n.as_str(), d.as_slice()))
         .collect();
     if let Some(cycle) = find_cycle(&deps)
         && let Some(b) = blocks.iter().find(|b| b.cfg.proc_name == cycle[0])
@@ -525,8 +594,9 @@ fn cross_checks(ctx: &Ctx, blocks: &[Read]) -> Vec<Problem> {
     let ranges: Vec<(&Read, u32, u32)> = blocks
         .iter()
         .filter_map(|b| {
-            let p = u32::from(b.cfg.port?);
-            Some((b, p, p + b.cfg.instances.max(1) - 1))
+            let p = u32::from(b.cfg.listen_port()?);
+            let n = if b.cfg.kind == Kind::Database { 1 } else { b.cfg.instances.max(1) };
+            Some((b, p, p + n - 1))
         })
         .collect();
     for (i, (a, a0, a1)) in ranges.iter().enumerate() {
@@ -536,8 +606,14 @@ fn cross_checks(ctx: &Ctx, blocks: &[Read]) -> Vec<Problem> {
                 problems.push(ctx.err(
                     at,
                     format!(
-                        "{}: ports {a0}-{a1} overlap those of \"{}\" ({b0}-{b1}); each instance needs its own port",
-                        a.cfg.proc_name, b.cfg.proc_name
+                        "{}: ports {a0}-{a1} overlap those of \"{}\" ({b0}-{b1}); each instance needs its own port{}",
+                        a.cfg.proc_name,
+                        b.cfg.proc_name,
+                        if a.cfg.kind == Kind::Database && a.cfg.database.as_ref().is_some_and(|d| d.port.is_none()) {
+                            " (a database without 'port' takes its engine's; give it another)"
+                        } else {
+                            ""
+                        }
                     ),
                 ));
             }
@@ -670,6 +746,50 @@ fn resolve(ctx: &Ctx, b: &mut Read, source: &Source, dir: &Path, problems: &mut 
             );
         }
         cfg.log_dir = Some(path);
+    }
+    if let Some(db) = &mut cfg.database {
+        let mut wrong: Vec<(&str, String)> = Vec::new();
+        if let Some(p) = db.data.take() {
+            db.data = Some(normalize(&dir.join(p)));
+        }
+        if let Some(p) = db.file.take() {
+            let path = normalize(&dir.join(p));
+            if !path.parent().is_some_and(Path::is_dir) {
+                wrong.push((
+                    "file",
+                    format!("the directory of 'file' does not exist: {}", path.display()),
+                ));
+            }
+            db.file = Some(path);
+        }
+        if let Some(crate::database::Tls::Files { cert, key }) = &mut db.tls {
+            for p in [&mut *cert, &mut *key] {
+                *p = normalize(&dir.join(&*p));
+                if !p.is_file() {
+                    wrong.push(("tls", format!("no such file: {}", p.display())));
+                }
+            }
+        }
+        if let Some(b) = &mut db.build {
+            for p in &mut b.patches {
+                *p = normalize(&dir.join(&*p));
+                if !p.is_file() {
+                    wrong.push(("build", format!("no such patch: {}", p.display())));
+                }
+            }
+        }
+        if let Some(image) = &mut db.image
+            && !image.source.contains("://")
+        {
+            let p = normalize(&dir.join(&image.source));
+            if !p.is_dir() {
+                wrong.push(("image", format!("'image' is not a directory: {}", p.display())));
+            }
+            image.source = p.to_string_lossy().into_owned();
+        }
+        for (key, e) in wrong {
+            complain(key, e);
+        }
     }
     cfg.infra_file = Some(source.file.to_path_buf());
 }

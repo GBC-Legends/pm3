@@ -15,3 +15,12 @@ rand_core.workspace = true
 regex-lite = "0.1"
 serde.workspace = true
 serde_json.workspace = true
+dsync-core.workspace = true
+ring.workspace = true
+tar.workspace = true
+flate2.workspace = true
+tokio = { version = "1", default-features = false, features = ["fs"] }
+
+[features]
+# Parsing of `backup` blocks; on in pm3 and pm3-daemon by their own `backups`.
+backups = []

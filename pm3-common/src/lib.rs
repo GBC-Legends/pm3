@@ -3,11 +3,14 @@
 pub mod config;
 pub mod cron;
 pub mod crypto;
+pub mod database;
 pub mod daemon_files;
 pub mod envfile;
 pub mod format;
 pub mod infra;
 pub mod kdl_config;
+pub mod net;
+pub mod archive;
 pub mod paths;
 pub mod protocol;
 pub mod suggest;

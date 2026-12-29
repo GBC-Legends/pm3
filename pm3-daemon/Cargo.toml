@@ -26,7 +26,10 @@ regex-lite = "0.1"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [features]
-default = []
+# Database backups: jobs, formats, compression, encryption, `to`, verify,
+# restore, import. dsync-core stays in both builds (updates, engines).
+default = ["backups"]
+backups = ["pm3-common/backups"]
 # Unauthenticated loopback HTTP API (metrics, log streaming). Off by default.
 http-api = ["dep:axum", "dep:tower-http", "dep:zstd", "dep:bytes", "dep:tokio-stream"]
 

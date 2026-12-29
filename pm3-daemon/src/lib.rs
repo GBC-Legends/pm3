@@ -185,3 +185,72 @@ fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = std::i
         Ok(async { tokio::signal::ctrl_c().await })
     }
 }
+
+/// `0.8.0 (backups)`: the version and the cargo features this build has.
+pub fn version_line() -> String {
+    let features: Vec<&str> = [("backups", cfg!(feature = "backups"))]
+        .into_iter()
+        .filter_map(|(name, on)| on.then_some(name))
+        .collect();
+    if features.is_empty() {
+        env!("CARGO_PKG_VERSION").to_string()
+    } else {
+        format!("{} ({})", env!("CARGO_PKG_VERSION"), features.join(", "))
+    }
+}
+
+/// `pm3-daemon --self-test`: run by `pm3 update` with a new build before it
+/// replaces the old one. Reads the account's files without changing them
+/// and says whether this build understands every one. Exit code 0: yes.
+pub fn self_test() -> i32 {
+    use pm3_common::daemon_files::Settings;
+    use pm3_common::kdl_config;
+    let home = pm3_common::paths::pm3_home_dir();
+    let mut bad = Vec::new();
+    let settings = home.join("pm3.kdl");
+    if let Ok(text) = std::fs::read_to_string(&settings)
+        && let Err(problems) = Settings::parse(&text)
+    {
+        for p in problems {
+            bad.push(format!("{}: {p}", settings.display()));
+        }
+    }
+    let mut definitions = 0;
+    let configs = home.join("configs");
+    let mut paths: Vec<_> = std::fs::read_dir(&configs)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "kdl"))
+        .collect();
+    paths.sort();
+    for path in paths {
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_string();
+        match std::fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|t| kdl_config::read_file(&t, &stem).map(|_| ()))
+        {
+            Ok(()) => definitions += 1,
+            Err(e) => bad.push(format!("{}: {e}", path.display())),
+        }
+    }
+    if bad.is_empty() {
+        println!(
+            "pm3-daemon {} reads {} ({definitions} definitions)",
+            version_line(),
+            home.display()
+        );
+        0
+    } else {
+        eprintln!("pm3-daemon {} cannot read:", version_line());
+        for b in bad {
+            eprintln!("  {b}");
+        }
+        1
+    }
+}

@@ -5,6 +5,8 @@ pub mod describe;
 pub mod export;
 pub mod import;
 pub mod init;
+#[cfg(unix)]
+pub mod install;
 pub mod jobs;
 pub mod logs;
 pub mod metrics;
