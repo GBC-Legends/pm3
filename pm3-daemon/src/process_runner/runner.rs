@@ -946,9 +946,10 @@ impl ProcessRunner {
                 action,
                 target,
                 reveal,
+                arg,
                 reply,
             } => {
-                self.db(action, target, reveal, reply).await;
+                self.db(action, target, reveal, arg, reply).await;
                 Ok(())
             }
         }

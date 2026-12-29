@@ -1,0 +1,843 @@
+//! Backups of a database (cargo feature `backups`): each `backup` block runs
+//! on its schedule while the database runs, or by hand (`pm3 db backup`).
+//!
+//! A backup is one file per database (postgres) or one file:
+//! `<entity>-<block>-<UTC yyyymmddThhmmssZ>[-<database>].<ext>`, written
+//! under a temporary name, synced and renamed, mode 0600, in
+//! `<state>/backups/`. `backups.jsonl` there records each run. Then each `to`
+//! gets the files through dsync, and `keep`/`keep=`/`keep-local` remove
+//! the old ones, by the names pm3 gave them.
+
+use super::{Runtime, app_databases, valkey};
+use anyhow::{Context, anyhow, bail};
+use pm3_common::database::{Backup, Compress, Engine, Keep, Target};
+use serde::{Deserialize, Serialize};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use tokio::io::AsyncWriteExt;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileRec {
+    pub name: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Sent {
+    pub to: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// One run, as `backups.jsonl` keeps it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Record {
+    /// `20261229T031000Z`.
+    pub id: String,
+    /// `backup` or `backup:hourly`.
+    pub block: String,
+    pub at: i64,
+    pub format: String,
+    pub compress: String,
+    pub files: Vec<FileRec>,
+    pub ms: u64,
+    pub engine: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub sent: Vec<Sent>,
+    /// Still on the local disk.
+    #[serde(default = "yes")]
+    pub local: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+pub fn dir(rt: &Runtime) -> PathBuf {
+    rt.state.join("backups")
+}
+
+fn records_file(rt: &Runtime) -> PathBuf {
+    dir(rt).join("backups.jsonl")
+}
+
+pub fn records(state: &Path) -> Vec<Record> {
+    std::fs::read_to_string(state.join("backups").join("backups.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
+}
+
+fn write_records(rt: &Runtime, all: &[Record]) -> anyhow::Result<()> {
+    let mut text = String::new();
+    for r in all {
+        text.push_str(&serde_json::to_string(r)?);
+        text.push('\n');
+    }
+    crate::engines::lock::write_private(&records_file(rt), text.as_bytes())
+}
+
+/// The block of the database named `label` (`backup`, `backup:hourly`,
+/// `hourly`), or the first one.
+pub fn block<'a>(rt: &'a Runtime, label: Option<&str>) -> anyhow::Result<&'a Backup> {
+    let all = &rt.settings.backups;
+    if all.is_empty() {
+        bail!(
+            "{} has no backup block; add one: backup \"0 3 * * *\"",
+            rt.name
+        );
+    }
+    match label {
+        None => Ok(&all[0]),
+        Some(l) => all
+            .iter()
+            .find(|b| b.label() == l || b.name.as_deref() == Some(l))
+            .ok_or_else(|| {
+                anyhow!(
+                    "{} has no backup block {l}; it has: {}",
+                    rt.name,
+                    all.iter().map(Backup::label).collect::<Vec<_>>().join(", ")
+                )
+            }),
+    }
+}
+
+/// One timer per block, while this run of the database lasts.
+pub fn schedule(rt: Arc<Runtime>) {
+    for (i, b) in rt.settings.backups.iter().enumerate() {
+        let Ok(cron) = pm3_common::cron::Cron::parse(&b.schedule) else {
+            continue;
+        };
+        let zone = match &b.timezone {
+            Some(z) => {
+                pm3_common::tz::Zone::named(z).unwrap_or_else(|_| pm3_common::tz::Zone::utc())
+            }
+            None => pm3_common::time::local_zone().clone(),
+        };
+        let rt = Arc::clone(&rt);
+        tokio::spawn(async move {
+            loop {
+                let now = pm3_common::time::now_unix_ms() / 1000;
+                let Some(next) = cron.next_in(now, &zone, None) else {
+                    return;
+                };
+                let wait = (next - now).max(1) as u64;
+                // Woken every minute to see whether this run is over.
+                let until = tokio::time::Instant::now() + std::time::Duration::from_secs(wait);
+                while tokio::time::Instant::now() < until {
+                    if !rt.alive.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let left = until - tokio::time::Instant::now();
+                    tokio::time::sleep(left.min(std::time::Duration::from_secs(60))).await;
+                }
+                if !rt.alive.load(Ordering::Relaxed) {
+                    return;
+                }
+                let block = rt.settings.backups[i].clone();
+                match run(&rt, &block).await {
+                    Ok(r) if r.ok => {}
+                    Ok(r) => eprintln!(
+                        "[pm3] {} {}: {}",
+                        rt.name,
+                        block.label(),
+                        r.error.unwrap_or_default()
+                    ),
+                    Err(e) => eprintln!("[pm3] {} {}: {e:#}", rt.name, block.label()),
+                }
+            }
+        });
+    }
+}
+
+/// One at a time per database.
+static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Makes a backup now, sends it, removes old ones. The record says how it went.
+pub async fn run(rt: &Runtime, block: &Backup) -> anyhow::Result<Record> {
+    let _one = RUNNING.lock().await;
+    let started = std::time::Instant::now();
+    // Ids are seconds: one run per second and database.
+    let taken: Vec<String> = records(&rt.state).into_iter().map(|r| r.id).collect();
+    let mut at = pm3_common::time::now_unix_ms() / 1000;
+    while taken.contains(&stamp(at)) {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        at = pm3_common::time::now_unix_ms() / 1000;
+    }
+    let id = stamp(at);
+    let format = block.format_of(rt.engine);
+    let compress = block.compress_of(rt.engine);
+    let mut record = Record {
+        id: id.clone(),
+        block: block.label(),
+        at,
+        format: format.clone(),
+        compress: compress.text(),
+        files: Vec::new(),
+        ms: 0,
+        engine: rt
+            .build
+            .as_ref()
+            .map(|b| format!("{} {}", b.engine, b.version))
+            .unwrap_or_else(|| rt.engine.to_string()),
+        ok: false,
+        error: None,
+        sent: Vec::new(),
+        local: true,
+    };
+    let out = dir(rt);
+    std::fs::create_dir_all(&out)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let timeout = std::time::Duration::from_millis(
+        block
+            .timeout_ms
+            .unwrap_or(pm3_common::database::DEFAULT_BACKUP_TIMEOUT_MS),
+    );
+    let made = tokio::time::timeout(timeout, make(rt, block, &format, compress, &id, &out)).await;
+    match made {
+        Ok(Ok(files)) => {
+            record.files = files;
+            record.ok = true;
+        }
+        Ok(Err(e)) => record.error = Some(format!("{e:#}")),
+        Err(_) => record.error = Some(format!("took longer than {}s", timeout.as_secs())),
+    }
+    if record.ok {
+        for t in &block.to {
+            let sent = send(rt, block, t, &record, &out).await;
+            if let Err(e) = &sent {
+                record.ok = false;
+                record
+                    .error
+                    .get_or_insert_with(|| format!("{}: {e:#}", t.url));
+            }
+            record.sent.push(Sent {
+                to: t.url.clone(),
+                ok: sent.is_ok(),
+                error: sent.err().map(|e| format!("{e:#}")),
+            });
+        }
+    }
+    record.ms = started.elapsed().as_millis() as u64;
+    let mut all = records(&rt.state);
+    all.push(record.clone());
+    keep_local(rt, block, &mut all)?;
+    write_records(rt, &all)?;
+    Ok(record)
+}
+
+fn stamp(at: i64) -> String {
+    let c = pm3_common::time::at_offset(at, 0);
+    format!(
+        "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+        c.year, c.month, c.day, c.hour, c.minute, c.second
+    )
+}
+
+/// `db-backup-20261229T031000Z`: what every file of one run starts with.
+fn base(rt: &Runtime, block: &Backup, id: &str) -> String {
+    format!("{}-{}-{id}", rt.name, block.label().replace(':', "-"))
+}
+
+/// The prefix of a block's files, for `keep`.
+fn block_prefix(rt: &Runtime, block: &Backup) -> String {
+    format!("{}-{}-", rt.name, block.label().replace(':', "-"))
+}
+
+async fn make(
+    rt: &Runtime,
+    block: &Backup,
+    format: &str,
+    compress: Compress,
+    id: &str,
+    out: &Path,
+) -> anyhow::Result<Vec<FileRec>> {
+    if block.run.is_some() {
+        bail!("run \"…\" backups come in a later pm3; use format");
+    }
+    let base = base(rt, block, id);
+    let mut files = Vec::new();
+    match (rt.engine, format) {
+        (Engine::Postgres, "custom" | "sql" | "tar") => {
+            let major: u32 = rt
+                .build
+                .as_ref()
+                .and_then(|b| b.version.split('.').next()?.parse().ok())
+                .unwrap_or(16);
+            for db in app_databases(&rt.settings, &rt.project) {
+                let mut cmd = rt.tool("pg_dump")?;
+                cmd.arg("-h")
+                    .arg(rt.run_dir())
+                    .args(["-p", &rt.port.unwrap_or(5432).to_string()])
+                    .args(["-U", &rt.owner.name, "-d", &db]);
+                let (ext, ours) = match format {
+                    "custom" => {
+                        cmd.arg("-Fc");
+                        match compress {
+                            Compress::None => cmd.arg("--compress=0"),
+                            Compress::Zstd { level } if major >= 16 => {
+                                cmd.arg(format!("--compress=zstd:{level}"))
+                            }
+                            Compress::Zstd { .. } => cmd.arg("--compress=6"),
+                            Compress::Gzip { level } => cmd.arg(format!("--compress={level}")),
+                        };
+                        ("dump", Compress::None)
+                    }
+                    "tar" => {
+                        cmd.arg("-Ft");
+                        ("tar", compress)
+                    }
+                    _ => {
+                        // Restoring it replaces what is there.
+                        cmd.args(["-Fp", "--clean", "--if-exists"]);
+                        ("sql", compress)
+                    }
+                };
+                let name = format!("{base}-{db}.{ext}{}", ours.suffix());
+                files.push(capture(cmd, &out.join(&name), ours).await?);
+            }
+        }
+        (Engine::Postgres, f) => bail!("postgres backups in format {f} come in a later pm3"),
+        (Engine::Valkey, _) => {
+            let before = valkey::admin(rt, &["LASTSAVE"])
+                .await
+                .map_err(|e| anyhow!("LASTSAVE: {e}"))?;
+            // LASTSAVE counts seconds: a save in the same second as the
+            // last one would not show.
+            let last: i64 = before.trim().trim_start_matches(':').parse().unwrap_or(0);
+            if pm3_common::time::now_unix_ms() / 1000 <= last {
+                tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+            }
+            let reply = valkey::admin(rt, &["BGSAVE"])
+                .await
+                .map_err(|e| anyhow!("BGSAVE: {e}"))?;
+            if reply.starts_with('-') && !reply.contains("already in progress") {
+                bail!("BGSAVE: {}", reply.trim());
+            }
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                let now = valkey::admin(rt, &["LASTSAVE"])
+                    .await
+                    .map_err(|e| anyhow!("LASTSAVE: {e}"))?;
+                if now != before {
+                    break;
+                }
+            }
+            let name = format!("{base}.rdb{}", compress.suffix());
+            files.push(copy_in(&rt.data.join("dump.rdb"), &out.join(&name), compress).await?);
+        }
+        (Engine::Sqlite, f) => {
+            let file = rt.data.clone();
+            if f == "sql" {
+                let mut cmd = rt.tool("sqlite3")?;
+                cmd.arg(&file).arg(".dump");
+                let name = format!("{base}.sql{}", compress.suffix());
+                files.push(capture(cmd, &out.join(&name), compress).await?);
+            } else {
+                // A consistent copy while applications write.
+                let tmp = out.join(format!(".{base}.db.part"));
+                let mut cmd = rt.tool("sqlite3")?;
+                cmd.arg(&file)
+                    .arg(format!(
+                        ".backup '{}'",
+                        tmp.to_string_lossy().replace('\'', "''")
+                    ))
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::piped());
+                let o = cmd.output().await.context("sqlite3")?;
+                if !o.status.success() {
+                    bail!(
+                        "sqlite3 .backup: {}",
+                        String::from_utf8_lossy(&o.stderr).trim()
+                    );
+                }
+                let name = format!("{base}.db{}", compress.suffix());
+                let r = copy_in(&tmp, &out.join(&name), compress).await;
+                let _ = std::fs::remove_file(&tmp);
+                files.push(r?);
+            }
+        }
+        (e, _) => bail!("backups of {e} come in a later pm3"),
+    }
+    Ok(files)
+}
+
+/// Runs a dump tool and writes what it prints to `dest`, compressed.
+async fn capture(
+    mut cmd: tokio::process::Command,
+    dest: &Path,
+    compress: Compress,
+) -> anyhow::Result<FileRec> {
+    let raw = dest.with_file_name(format!(
+        ".{}.raw",
+        dest.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().context("cannot start the dump tool")?;
+    let mut stdout = child.stdout.take().ok_or_else(|| anyhow!("no output"))?;
+    let mut file = tokio::fs::File::create(&raw).await?;
+    tokio::io::copy(&mut stdout, &mut file).await?;
+    file.flush().await?;
+    let o = child.wait_with_output().await?;
+    if !o.status.success() {
+        let _ = std::fs::remove_file(&raw);
+        bail!("{}", String::from_utf8_lossy(&o.stderr).trim());
+    }
+    let r = copy_in(&raw, dest, compress).await;
+    let _ = std::fs::remove_file(&raw);
+    r
+}
+
+/// Copies (and compresses) `src` into `dest` atomically, mode 0600.
+async fn copy_in(src: &Path, dest: &Path, compress: Compress) -> anyhow::Result<FileRec> {
+    let src = src.to_path_buf();
+    let dest = dest.to_path_buf();
+    tokio::task::spawn_blocking(move || -> anyhow::Result<FileRec> {
+        let part = dest.with_file_name(format!(
+            ".{}.part",
+            dest.file_name().unwrap_or_default().to_string_lossy()
+        ));
+        let mut input = std::fs::File::open(&src).with_context(|| src.display().to_string())?;
+        if input.metadata()?.len() == 0 {
+            bail!("the backup is empty");
+        }
+        let out = private_file(&part)?;
+        let out = match compress {
+            Compress::None => {
+                let mut out = out;
+                std::io::copy(&mut input, &mut out)?;
+                out
+            }
+            Compress::Zstd { level } => {
+                let mut z = zstd::stream::write::Encoder::new(out, i32::from(level))?;
+                std::io::copy(&mut input, &mut z)?;
+                z.finish()?
+            }
+            Compress::Gzip { level } => {
+                let mut z =
+                    flate2::write::GzEncoder::new(out, flate2::Compression::new(u32::from(level)));
+                std::io::copy(&mut input, &mut z)?;
+                z.finish()?
+            }
+        };
+        out.sync_all()?;
+        drop(out);
+        std::fs::rename(&part, &dest)?;
+        Ok(FileRec {
+            name: dest
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            size: std::fs::metadata(&dest)?.len(),
+            sha256: pm3_common::net::sha256_file(&dest)?,
+        })
+    })
+    .await?
+}
+
+fn private_file(path: &Path) -> anyhow::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    Ok(o.open(path)?)
+}
+
+/// dsync settings of one `to`: keys and tokens from the database's env file.
+fn dsync_config(rt: &Runtime, t: &Target) -> anyhow::Result<dsync::Config> {
+    let mut cfg = dsync::Config::default();
+    let env = crate::process_runner::env_file::load(&rt.name).unwrap_or_default();
+    let get = |name: &str| -> anyhow::Result<String> {
+        env.get(name)
+            .cloned()
+            .or_else(|| std::env::var(name).ok())
+            .ok_or_else(|| anyhow!("{name} is not set in the env file of {}", rt.name))
+    };
+    let p = &t.props;
+    if t.url.starts_with("s3://") {
+        if let Some(e) = p.get("endpoint") {
+            cfg.set("s3-endpoint", e)?;
+        }
+        if let Some(r) = p.get("region") {
+            cfg.set("s3-region", r)?;
+        }
+        let access = p
+            .get("access-key-env")
+            .map_or("AWS_ACCESS_KEY_ID", String::as_str);
+        let secret = p
+            .get("secret-key-env")
+            .map_or("AWS_SECRET_ACCESS_KEY", String::as_str);
+        if let (Ok(a), Ok(s)) = (get(access), get(secret)) {
+            cfg.set("s3-access-key", &a)?;
+            cfg.set("s3-secret-key", &s)?;
+        }
+    }
+    if let Some(name) = p.get("token-env") {
+        cfg.token = Some(get(name)?);
+    }
+    if let Some(id) = p.get("identity") {
+        cfg.set("ssh", &format!("ssh -i {id} -o BatchMode=yes"))?;
+    } else if !t.url.starts_with("s3://")
+        && !t.url.starts_with("dsync://")
+        && !t.url.starts_with('/')
+    {
+        cfg.set("ssh", "ssh -o BatchMode=yes")?;
+    }
+    if let Some(r) = p.get("remote-dsync") {
+        cfg.set("remote-dsync", r)?;
+    }
+    cfg.retries = 3;
+    Ok(cfg)
+}
+
+/// Sends the files of one run to one `to`, then applies its `keep=`.
+async fn send(
+    rt: &Runtime,
+    block: &Backup,
+    t: &Target,
+    record: &Record,
+    out: &Path,
+) -> anyhow::Result<()> {
+    let cfg = dsync_config(rt, t)?;
+    let dest = format!("{}/", t.url.trim_end_matches('/'));
+    if t.url.starts_with('/') {
+        std::fs::create_dir_all(&t.url)?;
+    }
+    for f in &record.files {
+        let src = out.join(&f.name);
+        let report = dsync::sync_async(&src.to_string_lossy(), &dest, &cfg)
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+        if report.errors() > 0 {
+            bail!("{} could not be sent ({} errors)", f.name, report.errors());
+        }
+    }
+    let keep = match t.props.get("keep") {
+        Some(k) => Keep::Count {
+            n: k.parse().map_err(|_| anyhow!("keep={k} is not a number"))?,
+        },
+        None => block.keep,
+    };
+    let listed = match dsync::list_async(&t.url, &cfg).await {
+        Ok(l) => l,
+        // Nothing to rotate yet.
+        Err(_) => return Ok(()),
+    };
+    let prefix = block_prefix(rt, block);
+    let mut runs: Vec<(String, Vec<String>)> = Vec::new();
+    for e in listed {
+        if e.path.contains('/') || !e.path.starts_with(&prefix) {
+            continue;
+        }
+        let id: String = e.path[prefix.len()..].chars().take(16).collect();
+        match runs.iter_mut().find(|(i, _)| *i == id) {
+            Some((_, files)) => files.push(e.path),
+            None => runs.push((id, vec![e.path])),
+        }
+    }
+    runs.sort_by(|a, b| b.0.cmp(&a.0));
+    let ids: Vec<String> = runs.iter().map(|(id, _)| id.clone()).collect();
+    let kept = kept(&ids, &keep);
+    let old: Vec<String> = runs
+        .into_iter()
+        .filter(|(id, _)| !kept.contains(id))
+        .flat_map(|(_, f)| f)
+        .collect();
+    if !old.is_empty() {
+        let report = dsync::remove_async(&t.url, &old, &cfg)
+            .await
+            .map_err(|e| anyhow!("removing old backups: {e}"))?;
+        if report.errors() > 0 {
+            bail!("{} old backups could not be removed", report.errors());
+        }
+    }
+    Ok(())
+}
+
+/// The ids (newest first) that `keep` keeps.
+pub fn kept(ids: &[String], keep: &Keep) -> Vec<String> {
+    match keep {
+        Keep::Count { n } => ids.iter().take(*n as usize).cloned().collect(),
+        Keep::Calendar {
+            daily,
+            weekly,
+            monthly,
+        } => {
+            let mut out: Vec<String> = Vec::new();
+            let mut take = |key: &dyn Fn(&str) -> String, n: u32| {
+                let mut seen: Vec<String> = Vec::new();
+                for id in ids {
+                    let k = key(id);
+                    if seen.len() >= n as usize {
+                        break;
+                    }
+                    if !seen.contains(&k) {
+                        seen.push(k);
+                        if !out.contains(id) {
+                            out.push(id.clone());
+                        }
+                    }
+                }
+            };
+            take(&|id: &str| id[..8].to_string(), *daily);
+            take(&|id: &str| week_of(id), *weekly);
+            take(&|id: &str| id[..6].to_string(), *monthly);
+            out
+        }
+    }
+}
+
+/// `20261229T...` → the Monday of its week, as days since 1970.
+fn week_of(id: &str) -> String {
+    let y: i32 = id[..4].parse().unwrap_or(1970);
+    let m: u32 = id[4..6].parse().unwrap_or(1);
+    let d: u32 = id[6..8].parse().unwrap_or(1);
+    let days = pm3_common::time::days_from_civil(y, m, d);
+    // 1970-01-01 was a Thursday.
+    ((days + 3).div_euclid(7)).to_string()
+}
+
+/// Removes local files beyond `keep-local` (or `keep`).
+fn keep_local(rt: &Runtime, block: &Backup, all: &mut [Record]) -> anyhow::Result<()> {
+    let keep = match block.keep_local {
+        Some(n) => Keep::Count { n },
+        None => block.keep,
+    };
+    let label = block.label();
+    let mut ids: Vec<String> = all
+        .iter()
+        .filter(|r| r.block == label && r.ok && r.local)
+        .map(|r| r.id.clone())
+        .collect();
+    ids.sort_by(|a, b| b.cmp(a));
+    let kept = kept(&ids, &keep);
+    let out = dir(rt);
+    for r in all.iter_mut() {
+        if r.block == label && r.local && (!r.ok || !kept.contains(&r.id)) {
+            for f in &r.files {
+                let _ = std::fs::remove_file(out.join(&f.name));
+            }
+            // A failed run leaves nothing worth keeping; a sent one is still
+            // listed for where it went.
+            r.local = false;
+        }
+    }
+    Ok(())
+}
+
+/// Restores run `id` (or the newest good one) into the running database.
+/// postgres: `pg_restore --clean` / `psql`; sqlite: the file is replaced
+/// (the caller stopped what uses it); valkey: the caller stops the server,
+/// this puts `dump.rdb` in place.
+pub async fn restore(rt: &Runtime, id: Option<&str>) -> anyhow::Result<String> {
+    let all = records(&rt.state);
+    let r = match id {
+        Some(i) if i != "latest" => all.iter().find(|r| r.id == i).ok_or_else(|| {
+            anyhow!(
+                "{} has no backup {i}; see them: pm3 db backups {}",
+                rt.name,
+                rt.name
+            )
+        })?,
+        _ => all
+            .iter()
+            .rev()
+            .find(|r| r.ok && r.local)
+            .ok_or_else(|| anyhow!("{} has no backup on this disk yet", rt.name))?,
+    };
+    if !r.local {
+        bail!(
+            "backup {} is no longer on this disk (it was sent to: {}); restoring from there comes in a later pm3",
+            r.id,
+            r.sent
+                .iter()
+                .map(|s| s.to.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    let out = dir(rt);
+    for f in &r.files {
+        let path = out.join(&f.name);
+        let sum = pm3_common::net::sha256_file(&path)
+            .with_context(|| format!("{} is missing", path.display()))?;
+        if sum != f.sha256 {
+            bail!("{} does not match its sha256; it is not restored", f.name);
+        }
+    }
+    let compress = Compress::parse(&r.compress).unwrap_or(Compress::None);
+    match rt.engine {
+        Engine::Postgres => {
+            for f in &r.files {
+                let path = out.join(&f.name);
+                let db = database_of(&f.name, rt)
+                    .ok_or_else(|| anyhow!("{}: which database?", f.name))?;
+                let plain = unpack(&path, compress, &out).await?;
+                let mut cmd = if r.format == "custom" || r.format == "tar" {
+                    let mut c = rt.tool("pg_restore")?;
+                    c.args(["--clean", "--if-exists", "--no-owner", "--role"])
+                        .arg(super::app_role(&rt.project))
+                        .args(["-d", &db]);
+                    c
+                } else {
+                    let mut c = rt.tool("psql")?;
+                    c.args(["-X", "-q", "-v", "ON_ERROR_STOP=1", "-d", &db]);
+                    c
+                };
+                cmd.arg("-h")
+                    .arg(rt.run_dir())
+                    .args(["-p", &rt.port.unwrap_or(5432).to_string()])
+                    .args(["-U", &rt.owner.name])
+                    .stdin(std::fs::File::open(&plain)?)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::piped());
+                let o = cmd.output().await?;
+                if plain != path {
+                    let _ = std::fs::remove_file(&plain);
+                }
+                if !o.status.success() {
+                    bail!("{}: {}", f.name, String::from_utf8_lossy(&o.stderr).trim());
+                }
+            }
+        }
+        Engine::Sqlite => {
+            let f = &r.files[0];
+            let plain = unpack(&out.join(&f.name), compress, &out).await?;
+            if r.format == "sql" {
+                let tmp = rt.data.with_extension("restoring");
+                let _ = std::fs::remove_file(&tmp);
+                let mut c = rt.tool("sqlite3")?;
+                c.arg(&tmp).stdin(std::fs::File::open(&plain)?);
+                let o = c.output().await?;
+                if !o.status.success() {
+                    bail!("sqlite3: {}", String::from_utf8_lossy(&o.stderr).trim());
+                }
+                std::fs::rename(&tmp, &rt.data)?;
+            } else {
+                std::fs::copy(&plain, rt.data.with_extension("restoring"))?;
+                std::fs::rename(rt.data.with_extension("restoring"), &rt.data)?;
+            }
+            for side in ["-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{side}", rt.data.display()));
+            }
+            let _ = std::fs::remove_file(&plain);
+        }
+        Engine::Valkey => {
+            let f = &r.files[0];
+            let plain = unpack(&out.join(&f.name), compress, &out).await?;
+            let dest = rt.data.join("dump.rdb");
+            std::fs::copy(&plain, &dest)?;
+            #[cfg(unix)]
+            if rt.owner.switch {
+                std::os::unix::fs::chown(&dest, Some(rt.owner.uid), Some(rt.owner.gid))?;
+            }
+            if plain != out.join(&f.name) {
+                let _ = std::fs::remove_file(&plain);
+            }
+        }
+        e => bail!("restoring {e} comes in a later pm3"),
+    }
+    Ok(r.id.clone())
+}
+
+/// `db-backup-20261229T031000Z-shop.dump` → `shop`.
+fn database_of(file: &str, rt: &Runtime) -> Option<String> {
+    let rest = file.split_once('Z')?.1.strip_prefix('-')?;
+    let db = rest.split('.').next()?;
+    app_databases(&rt.settings, &rt.project)
+        .into_iter()
+        .find(|d| d == db)
+}
+
+/// A readable copy of a compressed backup (the file itself when it is not).
+async fn unpack(path: &Path, compress: Compress, dir: &Path) -> anyhow::Result<PathBuf> {
+    if compress == Compress::None
+        || !(path.to_string_lossy().ends_with(".zst") || path.to_string_lossy().ends_with(".gz"))
+    {
+        return Ok(path.to_path_buf());
+    }
+    let src = path.to_path_buf();
+    let dest = dir.join(format!(
+        ".{}.restore",
+        path.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    let d2 = dest.clone();
+    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let input = std::fs::File::open(&src)?;
+        let mut out = private_file(&d2)?;
+        match compress {
+            Compress::Zstd { .. } => {
+                let mut z = zstd::stream::read::Decoder::new(input)?;
+                std::io::copy(&mut z, &mut out)?;
+            }
+            Compress::Gzip { .. } => {
+                let mut z = flate2::read::GzDecoder::new(input);
+                std::io::copy(&mut z, &mut out)?;
+            }
+            Compress::None => {}
+        }
+        out.flush()?;
+        Ok(())
+    })
+    .await??;
+    Ok(dest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keep_by_count_and_calendar() {
+        let ids: Vec<String> = [
+            "20261229T030000Z",
+            "20261228T150000Z",
+            "20261228T030000Z",
+            "20261221T030000Z",
+            "20261130T030000Z",
+            "20261031T030000Z",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(kept(&ids, &Keep::Count { n: 2 }).len(), 2);
+        let k = kept(
+            &ids,
+            &Keep::Calendar {
+                daily: 2,
+                weekly: 2,
+                monthly: 3,
+            },
+        );
+        // Days: 29th, 28th (the later one). Weeks: 28/29 Dec share the week
+        // of the 28th, 21st another. Months: Dec, Nov, Oct.
+        assert!(k.contains(&"20261229T030000Z".to_string()));
+        assert!(k.contains(&"20261228T150000Z".to_string()));
+        assert!(!k.contains(&"20261228T030000Z".to_string()));
+        assert!(k.contains(&"20261221T030000Z".to_string()));
+        assert!(k.contains(&"20261130T030000Z".to_string()));
+        assert!(k.contains(&"20261031T030000Z".to_string()));
+    }
+
+    #[test]
+    fn stamps_are_utc() {
+        assert_eq!(stamp(0), "19700101T000000Z");
+    }
+}

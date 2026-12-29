@@ -21,6 +21,8 @@
 //! - `.../init.log`: what initializing the data printed;
 //! - `<base>/data/<project>/<name>/`: the data, unless `data` says otherwise.
 
+#[cfg(feature = "backups")]
+pub mod backup;
 pub mod commands;
 mod postgres;
 mod valkey;
@@ -67,6 +69,8 @@ pub struct Runtime {
     pub project: String,
     /// Role, databases and extensions are made (this start).
     pub provisioned: AtomicBool,
+    /// This run goes on: its backup timers stop when it ends.
+    pub alive: AtomicBool,
 }
 
 impl Runtime {
@@ -553,6 +557,7 @@ pub async fn prepare(cfg: &ProcessConfig) -> anyhow::Result<Arc<Runtime>> {
         settings: db.clone(),
         project: project.clone(),
         provisioned: AtomicBool::new(false),
+        alive: AtomicBool::new(true),
     };
     // The password applications use.
     let mut secrets = Secrets::read(&state_dir);

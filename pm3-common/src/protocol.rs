@@ -126,6 +126,9 @@ pub enum Command {
         /// `url`: with the password.
         #[serde(default)]
         reveal: bool,
+        /// The backup block or backup id.
+        #[serde(default)]
+        arg: Option<String>,
     },
     /// The engine store: list, remove unused builds, reinstall changed ones.
     Engines {
@@ -150,6 +153,12 @@ pub enum DbAction {
     Shell,
     Rotate,
     Trust,
+    /// A backup now (`arg`: the block).
+    Backup,
+    /// The backups made.
+    Backups,
+    /// `arg`: the backup id, or none for the newest.
+    Restore,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

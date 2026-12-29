@@ -408,11 +408,13 @@ impl TcpCommandHandler {
                 action,
                 target,
                 reveal,
+                arg,
             } => {
                 Self::ask(tx, |reply| RunnerCommand::Db {
                     action,
                     target,
                     reveal,
+                    arg,
                     reply,
                 })
                 .await

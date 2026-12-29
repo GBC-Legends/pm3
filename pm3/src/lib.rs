@@ -250,6 +250,32 @@ pub enum DbCommand {
     Rotate(DbArgs),
     /// Accept the changed files of the database's engine build
     Trust(DbArgs),
+    /// Make a backup now (the first backup block, or --name)
+    Backup(DbBackupArgs),
+    /// The backups: when, how big, where they went
+    Backups(DbArgs),
+    /// Restore a backup (the newest, or ID): stops what uses the database meanwhile
+    Restore(DbRestoreArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct DbBackupArgs {
+    /// The database: name or id
+    pub db: String,
+    /// The backup block: `hourly` for backup "hourly" { … }
+    #[arg(long)]
+    pub name: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct DbRestoreArgs {
+    /// The database: name or id
+    pub db: String,
+    /// The backup id from pm3 db backups, or latest
+    pub id: Option<String>,
+    /// Do not ask first
+    #[arg(long, short)]
+    pub yes: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -708,6 +734,9 @@ fn dispatch(cmd: Commands) -> Result<()> {
         Commands::Db(DbCommand::Shell(a)) => tcp_connector::db::shell(a.db),
         Commands::Db(DbCommand::Rotate(a)) => tcp_connector::db::rotate(a.db),
         Commands::Db(DbCommand::Trust(a)) => tcp_connector::db::trust(a.db),
+        Commands::Db(DbCommand::Backup(a)) => tcp_connector::db::backup(a.db, a.name),
+        Commands::Db(DbCommand::Backups(a)) => tcp_connector::db::backups(a.db),
+        Commands::Db(DbCommand::Restore(a)) => tcp_connector::db::restore(a.db, a.id, a.yes),
         Commands::Delete(a) => batch::run_targets("delete", a.targets, a.yes),
         Commands::Flush(a) => batch::run_targets("flush", a.targets, false),
         Commands::Reset(a) => batch::run_targets("reset", a.targets, false),

@@ -784,6 +784,10 @@ impl PmProcess {
             // The kernel kills a database last when memory runs out.
             let _ = std::fs::write(format!("/proc/{pid}/oom_score_adj"), "-500");
         }
+        #[cfg(feature = "backups")]
+        if let Some(rt) = &db {
+            crate::databases::backup::schedule(Arc::clone(rt));
+        }
         let mut guard = self.inner.lock().await;
         guard.db = db;
         #[cfg(target_os = "linux")]
@@ -1037,6 +1041,9 @@ impl PmProcess {
         let (child, group, grace, stop) = {
             let mut guard = self.inner.lock().await;
             let stop = guard.db.as_ref().map(|d| d.stop_signal);
+            if let Some(db) = &guard.db {
+                db.alive.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
             if guard.process_status == PmProcessStatus::Ready {
                 guard.process_status = PmProcessStatus::Stopped;
                 return Ok(true);

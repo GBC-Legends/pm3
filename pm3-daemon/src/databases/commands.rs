@@ -9,7 +9,12 @@ use serde_json::json;
 use std::sync::Arc;
 
 /// Carries out `action` for database `cfg`: `OK <json>`.
-pub async fn run(action: DbAction, cfg: &ProcessConfig, reveal: bool) -> anyhow::Result<String> {
+pub async fn run(
+    action: DbAction,
+    cfg: &ProcessConfig,
+    reveal: bool,
+    arg: Option<String>,
+) -> anyhow::Result<String> {
     let project = project_of(cfg);
     let name = cfg.proc_name.to_string();
     let out = match action {
@@ -29,6 +34,32 @@ pub async fn run(action: DbAction, cfg: &ProcessConfig, reveal: bool) -> anyhow:
         DbAction::Trust => {
             let rt = runtime(&name)?;
             json!({ "name": name, "note": trust(&rt)? })
+        }
+        #[cfg(feature = "backups")]
+        DbAction::Backup => {
+            let rt = runtime(&name)?;
+            let block = super::backup::block(&rt, arg.as_deref())?.clone();
+            json!({ "name": name, "record": super::backup::run(&rt, &block).await? })
+        }
+        #[cfg(feature = "backups")]
+        DbAction::Backups => {
+            let state = super::state_dir(&project, &name);
+            json!({
+                "name": name,
+                "engine": cfg.database.as_ref().map(|d| d.engine),
+                "records": super::backup::records(&state),
+            })
+        }
+        #[cfg(feature = "backups")]
+        DbAction::Restore => {
+            let rt = runtime(&name)?;
+            let id = super::backup::restore(&rt, arg.as_deref()).await?;
+            json!({ "name": name, "note": format!("restored backup {id}"), "engine": rt.engine })
+        }
+        #[cfg(not(feature = "backups"))]
+        DbAction::Backup | DbAction::Backups | DbAction::Restore => {
+            let _ = arg;
+            bail!("this pm3 was built without backups (cargo feature backups)")
         }
     };
     Ok(out.to_string())

@@ -91,6 +91,7 @@ pub enum RunnerCommand {
         action: pm3_common::protocol::DbAction,
         target: String,
         reveal: bool,
+        arg: Option<String>,
         reply: oneshot::Sender<anyhow::Result<String>>,
     },
 }

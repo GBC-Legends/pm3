@@ -3,13 +3,26 @@
 
 use crate::tcp_connector::{Result, project, send_command};
 use crate::ui;
+use crate::utils::grid::{Cell, Column, Give, Grid};
+use crossterm::style::Color;
 use pm3_common::protocol::{Command, DbAction, ErrorReport};
+use std::io::{BufRead, IsTerminal, Write};
 
 fn ask(action: DbAction, target: &str, reveal: bool) -> Result<serde_json::Value> {
+    ask_with(action, target, reveal, None)
+}
+
+fn ask_with(
+    action: DbAction,
+    target: &str,
+    reveal: bool,
+    arg: Option<String>,
+) -> Result<serde_json::Value> {
     let reply = send_command(Command::Db {
         action,
         target: target.to_string(),
         reveal,
+        arg,
     })?;
     serde_json::from_str(&reply)
         .map_err(|e| ErrorReport::new(format!("the daemon's reply is not JSON: {e}")))
@@ -74,4 +87,199 @@ pub fn trust(target: String) -> Result<()> {
     }
     println!("{} {}", ui::ok_mark(), text(&v, "note"));
     Ok(())
+}
+
+fn size_of(r: &serde_json::Value) -> u64 {
+    r["files"]
+        .as_array()
+        .map(|f| f.iter().filter_map(|x| x["size"].as_u64()).sum())
+        .unwrap_or(0)
+}
+
+fn sent_text(r: &serde_json::Value) -> String {
+    let mut out: Vec<String> = Vec::new();
+    if r["local"].as_bool().unwrap_or(true) && r["ok"].as_bool().unwrap_or(false) {
+        out.push("here".into());
+    }
+    for s in r["sent"].as_array().cloned().unwrap_or_default() {
+        let mark = if s["ok"].as_bool().unwrap_or(false) {
+            ""
+        } else {
+            " (failed)"
+        };
+        out.push(format!("{}{mark}", text(&s, "to")));
+    }
+    out.join(", ")
+}
+
+pub fn backup(target: String, block: Option<String>) -> Result<()> {
+    let v = ask_with(DbAction::Backup, &target, false, block)?;
+    if ui::json() {
+        println!("{v}");
+        return Ok(());
+    }
+    let r = &v["record"];
+    let files = r["files"].as_array().map_or(0, Vec::len);
+    let took = r["ms"].as_u64().unwrap_or(0);
+    if r["ok"].as_bool().unwrap_or(false) {
+        println!(
+            "{} {} {} {}: {} file{}, {}, {:.1} s · {}",
+            ui::ok_mark(),
+            target,
+            text(r, "block"),
+            text(r, "id"),
+            files,
+            if files == 1 { "" } else { "s" },
+            ui::fmt_bytes(size_of(r)),
+            took as f64 / 1000.0,
+            sent_text(r)
+        );
+        Ok(())
+    } else {
+        Err(ErrorReport::new(format!("{target}: the backup failed"))
+            .detail("because", text(r, "error"))
+            .hint(format!("see the backups: pm3 db backups {target}")))
+    }
+}
+
+pub fn backups(target: String) -> Result<()> {
+    let v = ask(DbAction::Backups, &target, false)?;
+    if ui::json() {
+        println!("{v}");
+        return Ok(());
+    }
+    let records = v["records"].as_array().cloned().unwrap_or_default();
+    if records.is_empty() {
+        println!("{target} has no backups yet");
+        println!("hint: make one now: pm3 db backup {target}");
+        return Ok(());
+    }
+    let mut grid = Grid::new(vec![
+        Column::left("ID"),
+        Column::left("BLOCK"),
+        Column::left("FORMAT"),
+        Column::right("SIZE"),
+        Column::right("TOOK"),
+        Column::left("WHERE").give(Give::Wrap),
+    ]);
+    for r in records.iter().rev() {
+        let ok = r["ok"].as_bool().unwrap_or(false);
+        grid.row(vec![
+            Cell::new(text(r, "id")).color(if ok { Color::Green } else { Color::Red }),
+            Cell::new(text(r, "block")),
+            Cell::new(format!("{} {}", text(r, "format"), text(r, "compress"))),
+            Cell::new(ui::fmt_bytes(size_of(r))),
+            Cell::new(format!(
+                "{:.1} s",
+                r["ms"].as_u64().unwrap_or(0) as f64 / 1000.0
+            )),
+            if ok {
+                Cell::new(sent_text(r))
+            } else {
+                Cell::new(format!("failed: {}", text(r, "error"))).color(Color::Red)
+            },
+        ]);
+    }
+    println!("{}", grid.render(ui::width()).trim_end());
+    Ok(())
+}
+
+fn confirm(question: &str) -> Result<()> {
+    if !std::io::stdin().is_terminal() {
+        return Err(ErrorReport::new("pm3 db restore needs confirmation")
+            .detail("would", question)
+            .hint("add --yes to restore without asking"));
+    }
+    eprint!("{} {question} [y/N] ", ui::warn_mark());
+    let _ = std::io::stderr().flush();
+    let mut answer = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut answer);
+    if matches!(answer.trim(), "y" | "Y" | "yes") {
+        Ok(())
+    } else {
+        Err(ErrorReport::new("nothing was restored"))
+    }
+}
+
+/// Waits (up to a minute) until the database answers again.
+fn wait_healthy(name: &str) {
+    for _ in 0..240 {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        if let Ok(list) = super::status::fetch()
+            && list
+                .iter()
+                .any(|p| p.name == name && p.health.as_deref() == Some("healthy"))
+        {
+            return;
+        }
+    }
+}
+
+/// Stops what uses the database, makes a safety backup, restores, starts
+/// them again.
+pub fn restore(target: String, id: Option<String>, yes: bool) -> Result<()> {
+    let v = ask(DbAction::Backups, &target, false)?;
+    let records = v["records"].as_array().cloned().unwrap_or_default();
+    let chosen = match id.as_deref() {
+        Some(i) if i != "latest" => i.to_string(),
+        _ => records
+            .iter()
+            .rev()
+            .find(|r| r["ok"].as_bool().unwrap_or(false) && r["local"].as_bool().unwrap_or(true))
+            .map(|r| text(r, "id"))
+            .ok_or_else(|| {
+                ErrorReport::new(format!("{target} has no backup on this disk"))
+                    .hint(format!("see them: pm3 db backups {target}"))
+            })?,
+    };
+    let users: Vec<String> = serde_json::from_value(v["users"].clone()).unwrap_or_default();
+    let engine = text(&v, "engine");
+    if !yes {
+        let mut q = format!("restore {target} from backup {chosen}, replacing its data now?");
+        if !users.is_empty() {
+            q = format!("{q} ({} stop meanwhile)", users.join(", "));
+        }
+        confirm(&q)?;
+    }
+    if !users.is_empty() {
+        send_command(Command::Stop {
+            targets: users.clone(),
+        })?;
+        println!("{} stopped {}", ui::ok_mark(), users.join(", "));
+    }
+    let result = (|| -> Result<()> {
+        // A safety copy of what is there now.
+        if let Ok(s) = ask(DbAction::Backup, &target, false)
+            && s["record"]["ok"].as_bool().unwrap_or(false)
+        {
+            println!(
+                "{} safety backup {}",
+                ui::ok_mark(),
+                text(&s["record"], "id")
+            );
+        }
+        let valkey = engine == "valkey";
+        if valkey {
+            send_command(Command::Stop {
+                targets: vec![target.clone()],
+            })?;
+        }
+        let r = ask_with(DbAction::Restore, &target, false, Some(chosen.clone()));
+        if valkey {
+            send_command(Command::Restart {
+                targets: vec![target.clone()],
+            })?;
+            wait_healthy(&target);
+        }
+        let r = r?;
+        println!("{} {}: {}", ui::ok_mark(), target, text(&r, "note"));
+        Ok(())
+    })();
+    if !users.is_empty() {
+        send_command(Command::Restart {
+            targets: users.clone(),
+        })?;
+        println!("{} started {}", ui::ok_mark(), users.join(", "));
+    }
+    result
 }
