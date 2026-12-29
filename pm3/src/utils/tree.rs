@@ -42,7 +42,11 @@ impl<'a> Entity<'a> {
             .filter(|c| c.status == ProcessStatus::Running)
     }
     fn cpu(&self) -> f64 {
-        self.running().filter_map(|c| c.cpu).map(f64::from).sum()
+        // From +0.0: an empty `sum` of f64 is -0.0, printed as "-0.0%".
+        self.running()
+            .filter_map(|c| c.cpu)
+            .map(f64::from)
+            .fold(0.0, |a, b| a + b)
     }
     fn mem(&self) -> u64 {
         self.running().filter_map(|c| c.mem).sum()
@@ -75,7 +79,10 @@ impl Project<'_> {
             .count()
     }
     fn cpu(&self) -> f64 {
-        self.entities.iter().map(Entity::cpu).sum()
+        self.entities
+            .iter()
+            .map(Entity::cpu)
+            .fold(0.0, |a, b| a + b)
     }
     fn mem(&self) -> u64 {
         self.entities.iter().map(Entity::mem).sum()
@@ -649,7 +656,7 @@ fn footer(projects: &[Project]) -> Footer {
             None,
         );
     }
-    let cpu: f64 = projects.iter().map(Project::cpu).sum();
+    let cpu: f64 = projects.iter().map(Project::cpu).fold(0.0, |a, b| a + b);
     let mem: u64 = projects.iter().map(Project::mem).sum();
     let right: Vec<Part> = vec![
         ("CPU ".into(), Some(Color::DarkGrey)),

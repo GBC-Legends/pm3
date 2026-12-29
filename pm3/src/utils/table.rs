@@ -193,7 +193,12 @@ fn grid(processes: &[PmProcessStatusInfo], wide: bool) -> Grid {
     let running = processes
         .iter()
         .filter(|p| p.status == ProcessStatus::Running);
-    let cpu: f64 = running.clone().filter_map(|p| p.cpu).map(f64::from).sum();
+    // From +0.0: an empty `sum` of f64 is -0.0, printed as "-0.0%".
+    let cpu: f64 = running
+        .clone()
+        .filter_map(|p| p.cpu)
+        .map(f64::from)
+        .fold(0.0, |a, b| a + b);
     let mem: u64 = running.filter_map(|p| p.mem).sum();
     parts.push(("   CPU ".into(), Some(Color::DarkGrey)));
     parts.push((format!("{cpu:.1}%"), None));
