@@ -177,6 +177,11 @@ fn reply_timeout(cmd: &Command) -> Option<Duration> {
         // Waits for each layer, and each instance, to be ready.
         Command::Apply(_) | Command::Reload { .. } => Some(Duration::from_secs(900)),
         // Downloads and unpacks an engine.
+        // pg_upgrade copies the data.
+        Command::Db {
+            action: pm3_common::protocol::DbAction::Upgrade,
+            ..
+        } => Some(Duration::from_secs(3900)),
         Command::Engines { .. } | Command::Db { .. } => Some(Duration::from_secs(600)),
         // Each channel is given 15 s.
         Command::NotifyTest => Some(Duration::from_secs(60)),

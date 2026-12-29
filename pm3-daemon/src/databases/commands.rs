@@ -86,6 +86,20 @@ pub async fn run(
                 "lines": &lines[from..],
             })
         }
+        DbAction::Upgrade => {
+            let rt = runtime(&name)?;
+            let note = match arg.as_deref() {
+                Some("finish") => super::upgrade::finish(&rt)?,
+                Some(a) => {
+                    let mut parts = a.strip_prefix("to:").unwrap_or(a).split(':');
+                    let to = parts.next().unwrap_or_default();
+                    let yes = parts.next() == Some("yes");
+                    super::upgrade::run(&rt, to, yes).await?
+                }
+                None => anyhow::bail!("--to VERSION or --finish"),
+            };
+            json!({ "name": name, "note": note })
+        }
         DbAction::Update => {
             let rt = runtime(&name)?;
             let note = super::update::run(&rt, arg.as_deref() == Some("now")).await?;

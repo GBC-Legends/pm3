@@ -164,7 +164,7 @@ pub async fn run(rt: &Runtime, install: bool) -> anyhow::Result<String> {
         .await?;
     log(rt, &format!("build {} ready", build.name));
     set_version(rt, &new)?;
-    match restart_and_wait(rt, &new).await {
+    match restart_and_wait(rt, &new, Duration::from_secs(120), false).await {
         Ok(()) => {
             log(rt, &format!("updated: {text}"));
             notices::clear(&key);
@@ -177,7 +177,7 @@ pub async fn run(rt: &Runtime, install: bool) -> anyhow::Result<String> {
                 &format!("{new} did not come up ({e:#}); back to {current}"),
             );
             set_version(rt, &current)?;
-            let back = restart_and_wait(rt, &current).await;
+            let back = restart_and_wait(rt, &current, Duration::from_secs(120), false).await;
             let state = match &back {
                 Ok(()) => format!("back on {current}"),
                 Err(e2) => format!("and {current} did not come back either: {e2:#}"),
@@ -205,8 +205,15 @@ fn set_version(rt: &Runtime, version: &str) -> anyhow::Result<()> {
     s.write(&rt.state)
 }
 
-/// Restarts the database and waits until it runs `version` and is ready.
-async fn restart_and_wait(rt: &Runtime, version: &str) -> anyhow::Result<()> {
+/// Restarts the database and waits until it runs `want` and is ready.
+/// `upgrade`: `want` is a major version, and the start first moves the
+/// data (up to `limit`); a failed move ends the wait at once.
+pub(super) async fn restart_and_wait(
+    rt: &Runtime,
+    want: &str,
+    limit: Duration,
+    upgrade: bool,
+) -> anyhow::Result<()> {
     let name = rt.name.clone();
     crate::process_runner::runner::ask(|reply| {
         crate::command_handler::commands::RunnerCommand::Restart {
@@ -215,16 +222,26 @@ async fn restart_and_wait(rt: &Runtime, version: &str) -> anyhow::Result<()> {
         }
     })
     .await?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    let fits = |v: &str| v == want || (upgrade && major_of(rt.engine, v) == want);
+    let mut deadline = tokio::time::Instant::now() + limit;
+    let mut started = false;
     let mut last = String::from("not started");
     while tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(500)).await;
+        if upgrade && let Some(e) = State::read(&rt.state).upgrade_error {
+            bail!("{e}");
+        }
         let Some(now) = super::runtime(&rt.name) else {
             continue;
         };
-        if now.build.as_ref().map(|b| b.version.as_str()) != Some(version) {
+        if !now.build.as_ref().is_some_and(|b| fits(&b.version)) {
             last = "still on the old build".into();
             continue;
+        }
+        if !started {
+            started = true;
+            // Prepared: from here it is the server's own start.
+            deadline = deadline.min(tokio::time::Instant::now() + Duration::from_secs(300));
         }
         match super::ready(&rt.name).await {
             Ok(()) if now.provisioned.load(Ordering::Relaxed) => return Ok(()),
@@ -232,5 +249,5 @@ async fn restart_and_wait(rt: &Runtime, version: &str) -> anyhow::Result<()> {
             Err(e) => last = e,
         }
     }
-    bail!("not ready in 2 minutes: {last}")
+    bail!("not ready in time: {last}")
 }

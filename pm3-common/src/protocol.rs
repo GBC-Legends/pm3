@@ -173,6 +173,9 @@ pub enum DbAction {
     /// A newer release of the engine's major version: say (`arg` none) or
     /// install it (`arg` "now").
     Update,
+    /// Another major version: `arg` `to:18` (`to:18:yes` without backups),
+    /// or `finish` to drop the data kept from before.
+    Upgrade,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

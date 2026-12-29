@@ -31,6 +31,7 @@ mod postgres;
 #[cfg(feature = "backups")]
 mod seal;
 pub mod update;
+pub mod upgrade;
 mod valkey;
 
 use crate::engines::platform::Platform;
@@ -100,6 +101,11 @@ impl Runtime {
             .build
             .as_ref()
             .ok_or_else(|| anyhow!("{} has no engine build", self.name))?;
+        Ok(self.tool_of(build, name))
+    }
+
+    /// A command of another build (the old one, in an upgrade).
+    pub fn tool_of(&self, build: &Build, name: &str) -> tokio::process::Command {
         let mut cmd = tokio::process::Command::new(build.tool(name));
         cmd.env_clear()
             .envs(&self.env)
@@ -110,7 +116,8 @@ impl Runtime {
         if self.owner.switch {
             cmd.uid(self.owner.uid).gid(self.owner.gid);
         }
-        Ok(cmd)
+        cmd.env("LD_LIBRARY_PATH", build.ld_path());
+        cmd
     }
 }
 
@@ -220,6 +227,15 @@ pub struct State {
     /// The build it runs on: `postgres/18.7+vector-debian13-amd64`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<String>,
+    /// `pm3 db upgrade --to 18`: the next start moves the data to 18.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade_to: Option<String>,
+    /// Why that move failed (the start went on with the old version).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade_error: Option<String>,
+    /// The data as it was before the last upgrade, until `--finish`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_data: Option<PathBuf>,
 }
 
 impl State {
@@ -529,6 +545,9 @@ pub async fn prepare(cfg: &ProcessConfig) -> anyhow::Result<Arc<Runtime>> {
     let platform = Platform::detect();
     let variant = variant_of(&db);
     let store = Store::new(&pm3_common::paths::pm3_home_dir());
+    // Another major version in the file: the data moves only by
+    // `pm3 db upgrade`; until then the database runs what it has.
+    let (req, upgrading) = upgrade::pin(&cfg.proc_name, db.engine, req, &mut state);
     let build = match db.engine {
         Engine::Sqlite => match store
             .ensure(db.engine, &req, state.version.as_deref(), &platform, &[])
@@ -620,6 +639,9 @@ pub async fn prepare(cfg: &ProcessConfig) -> anyhow::Result<Arc<Runtime>> {
             None => secrets.get_or_make(&state_dir, "password")?,
         };
         secrets.set(&state_dir, "password", &password)?;
+    }
+    if let Some(from) = upgrading {
+        upgrade::convert(&mut rt, &from, &mut state, &store, &platform, &variant).await?;
     }
     match db.engine {
         Engine::Postgres => postgres::prepare(&mut rt, &mut secrets).await?,

@@ -246,7 +246,7 @@ fn confirm(question: &str) -> Result<()> {
     if matches!(answer.trim(), "y" | "Y" | "yes") {
         Ok(())
     } else {
-        Err(ErrorReport::new("nothing was restored"))
+        Err(ErrorReport::new("nothing was changed"))
     }
 }
 
@@ -447,6 +447,48 @@ pub fn update(target: String, now: bool) -> Result<()> {
         false,
         now.then(|| "now".to_string()),
     )?;
+    if ui::json() {
+        println!("{v}");
+        return Ok(());
+    }
+    println!("{} {target}: {}", ui::ok_mark(), text(&v, "note"));
+    Ok(())
+}
+
+/// `pm3 db upgrade DB --to 18 | --finish`.
+pub fn upgrade(target: String, to: Option<String>, finish: bool, yes: bool) -> Result<()> {
+    let arg = match (&to, finish) {
+        (_, true) => "finish".to_string(),
+        (Some(to), false) if yes => format!("to:{to}:yes"),
+        (Some(to), false) => format!("to:{to}"),
+        (None, false) => return Err(ErrorReport::new("--to VERSION or --finish")),
+    };
+    if !finish && !ui::json() {
+        println!(
+            "{target}: moving the data to {}; the database stops for it",
+            to.as_deref().unwrap_or_default()
+        );
+    }
+    let v = match ask_with(DbAction::Upgrade, &target, false, Some(arg.clone())) {
+        Ok(v) => v,
+        // No backup block: ask, as restore and import do.
+        Err(e)
+            if !yes
+                && !finish
+                && format!("{e:#}").contains("--yes")
+                && std::io::stdin().is_terminal() =>
+        {
+            eprintln!("{} {e:#}", ui::warn_mark());
+            confirm("go on without a backup?")?;
+            ask_with(
+                DbAction::Upgrade,
+                &target,
+                false,
+                Some(format!("{arg}:yes")),
+            )?
+        }
+        Err(e) => return Err(e),
+    };
     if ui::json() {
         println!("{v}");
         return Ok(());

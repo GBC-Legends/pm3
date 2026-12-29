@@ -263,6 +263,24 @@ pub enum DbCommand {
     Import(DbImportArgs),
     /// A newer release of the engine's major version: show it, or install it --now
     Update(DbUpdateArgs),
+    /// Move the data to another major version (--to 18); --finish drops the copy kept from before
+    Upgrade(DbUpgradeArgs),
+}
+
+#[derive(Args, Debug)]
+#[command(group(clap::ArgGroup::new("what").required(true).args(["to", "finish"])))]
+pub struct DbUpgradeArgs {
+    /// The database: name or id
+    pub db: String,
+    /// The major version: 18 (postgres, valkey), 8.4 (mysql), 11.8 (mariadb)
+    #[arg(long)]
+    pub to: Option<String>,
+    /// Remove the data kept from before the last upgrade
+    #[arg(long)]
+    pub finish: bool,
+    /// Go on without a backup (when the database has no backup block)
+    #[arg(long, short = 'y')]
+    pub yes: bool,
 }
 
 #[derive(Args, Debug)]
@@ -785,6 +803,9 @@ fn dispatch(cmd: Commands) -> Result<()> {
         Commands::Db(DbCommand::Backup(a)) => tcp_connector::db::backup(a.db, a.name),
         Commands::Db(DbCommand::Backups(a)) => tcp_connector::db::backups(a.db),
         Commands::Db(DbCommand::Update(a)) => tcp_connector::db::update(a.db, a.now),
+        Commands::Db(DbCommand::Upgrade(a)) => {
+            tcp_connector::db::upgrade(a.db, a.to, a.finish, a.yes)
+        }
         Commands::Db(DbCommand::Import(a)) => {
             tcp_connector::db::import(a.db, a.from, a.from_file, a.database, a.yes)
         }

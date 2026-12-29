@@ -43,7 +43,7 @@ pub async fn prepare(rt: &mut Runtime, secrets: &mut Secrets) -> anyhow::Result<
     let major = major(rt);
     let version_file = rt.data.join("PG_VERSION");
     if !version_file.exists() {
-        init(rt).await?;
+        init(rt, &rt.data, &[]).await?;
     } else {
         let have = std::fs::read_to_string(&version_file).unwrap_or_default();
         let have = have.trim();
@@ -83,17 +83,22 @@ pub async fn prepare(rt: &mut Runtime, secrets: &mut Secrets) -> anyhow::Result<
     Ok(())
 }
 
-async fn init(rt: &Runtime) -> anyhow::Result<()> {
+/// A new cluster in `data` (empty), by the build of `rt`.
+pub(super) async fn init(
+    rt: &Runtime,
+    data: &std::path::Path,
+    extra: &[&str],
+) -> anyhow::Result<()> {
     // A directory with something else in it is not ours to fill.
-    if std::fs::read_dir(&rt.data)?.next().is_some() {
+    if std::fs::read_dir(data)?.next().is_some() {
         bail!(
             "{} is not empty and holds no postgres data (no PG_VERSION); pm3 does not touch data it did not make",
-            rt.data.display()
+            data.display()
         );
     }
     let mut cmd = rt.tool("initdb")?;
     cmd.arg("-D")
-        .arg(&rt.data)
+        .arg(data)
         .args(["-U", &rt.owner.name])
         .args([
             "--auth-local=peer",
@@ -103,7 +108,8 @@ async fn init(rt: &Runtime) -> anyhow::Result<()> {
             "--builtin-locale=C.UTF-8",
             "--locale=C",
             "--no-instructions",
-        ]);
+        ])
+        .args(extra);
     let out = cmd.output().await.map_err(|e| anyhow!("initdb: {e}"))?;
     let log = format!(
         "{}{}",
@@ -121,6 +127,24 @@ async fn init(rt: &Runtime) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `shared_preload_libraries`.
+pub(super) fn preload(rt: &Runtime) -> Vec<String> {
+    let db = &rt.settings;
+    let mut preload: Vec<String> = Vec::new();
+    for x in &db.extensions {
+        let (_, ext, needs) = crate::engines::sources::extension_package(x, &major(rt));
+        if needs && !preload.contains(&ext) {
+            preload.push(ext);
+        }
+    }
+    for x in &db.custom_extensions {
+        if x.preload && !preload.contains(&x.name) {
+            preload.push(x.name.clone());
+        }
+    }
+    preload
+}
+
 fn write_config(rt: &Runtime) -> anyhow::Result<()> {
     let db = &rt.settings;
     let mut listen = vec!["127.0.0.1".to_string()];
@@ -136,18 +160,7 @@ fn write_config(rt: &Runtime) -> anyhow::Result<()> {
         .memory
         .or(db.engine.default_memory())
         .unwrap_or(128 << 20);
-    let mut preload: Vec<String> = Vec::new();
-    for x in &db.extensions {
-        let (_, ext, needs) = crate::engines::sources::extension_package(x, &major(rt));
-        if needs && !preload.contains(&ext) {
-            preload.push(ext);
-        }
-    }
-    for x in &db.custom_extensions {
-        if x.preload && !preload.contains(&x.name) {
-            preload.push(x.name.clone());
-        }
-    }
+    let preload = preload(rt);
     let mut c =
         String::from("# Written by pm3 before each start; edit the project file instead.\n");
     let mut set = |k: &str, v: String| c.push_str(&format!("{k} = {v}\n"));
