@@ -693,14 +693,32 @@ async fn prepare_sqlite(rt: &mut Runtime) -> anyhow::Result<()> {
 /// Whether the database answers, and its role and databases are made.
 pub async fn ready(name: &str) -> Result<(), String> {
     let rt = runtime(name).ok_or_else(|| "not started by this daemon yet".to_string())?;
-    match rt.engine {
+    let r = match rt.engine {
         Engine::Postgres => postgres::ready(&rt).await,
         Engine::Valkey => valkey::ready(&rt).await,
         Engine::Mysql | Engine::Mariadb => mysql::ready(&rt).await,
         Engine::Sqlite => Ok(()),
         _ => Err("unknown engine".into()),
+    };
+    // It answers, but its role or databases could not be made: that does
+    // not pass by waiting, so `pm3 ls` (and alerts) say it.
+    let key = format!("provision:{name}");
+    match &r {
+        Err(e) if e.starts_with(PROVISIONING) => crate::notices::raise(
+            &key,
+            name,
+            crate::notices::Level::Critical,
+            e,
+            Some(&format!("pm3 logs {name}")),
+        ),
+        Ok(()) => crate::notices::clear(&key),
+        Err(_) => {}
     }
+    r
 }
+
+/// The start of a readiness error that is about the role and databases.
+pub const PROVISIONING: &str = "cannot make its role and databases: ";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ConnectionFile {

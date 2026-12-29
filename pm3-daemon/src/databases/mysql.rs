@@ -284,12 +284,16 @@ pub async fn probe(port: u16) -> Result<(), String> {
     }
 }
 
+use super::PROVISIONING;
+
 pub async fn ready(rt: &Runtime) -> Result<(), String> {
     probe(rt.port.unwrap_or(3306)).await?;
     if rt.provisioned.load(Ordering::Relaxed) {
         return Ok(());
     }
-    provision(rt).await.map_err(|e| format!("{e:#}"))?;
+    provision(rt)
+        .await
+        .map_err(|e| format!("{PROVISIONING}{e:#}"))?;
     rt.provisioned.store(true, Ordering::Relaxed);
     Ok(())
 }
