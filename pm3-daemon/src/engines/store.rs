@@ -1045,6 +1045,7 @@ fn is_elf(path: &Path) -> bool {
 
 /// Directories 0755 and files readable by all: databases run as their own
 /// users and read the build, never write it.
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn open_up(dir: &Path) -> anyhow::Result<()> {
     #[cfg(unix)]
     {

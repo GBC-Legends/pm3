@@ -562,6 +562,7 @@ async fn hook(
 }
 
 /// A directory the database's account may write to, for a `run` command.
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn handoff_dir(rt: &Runtime, out: &Path, id: &str) -> anyhow::Result<PathBuf> {
     let d = out.join(format!(".run-{id}"));
     std::fs::create_dir_all(&d)?;

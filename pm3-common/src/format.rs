@@ -563,6 +563,13 @@ impl Ctx<'_> {
             );
             return Err(self.err(node, msg));
         };
+        // The engines pm3 installs are Linux builds.
+        if cfg!(windows) && kind == Kind::Database {
+            return Err(self.err(
+                node,
+                "databases are not in the Windows build of pm3 yet (planned for 0.8.3); run them on Linux, or as a process of your own",
+            ));
+        }
         let mut name = None;
         let mut id = None;
         for entry in node.entries() {

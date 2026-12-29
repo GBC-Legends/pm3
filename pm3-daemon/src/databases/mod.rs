@@ -321,6 +321,7 @@ pub fn new_password() -> String {
 }
 
 /// `pm3-<project>-<name>`, at most 32 characters, as `useradd` takes it.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub fn os_user_name(project: &str, name: &str) -> String {
     let clean = |s: &str| -> String {
         s.chars()

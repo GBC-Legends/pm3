@@ -391,6 +391,7 @@ pub fn unpack_tree(
             let Some(link) = entry.link_name()?.map(|l| l.into_owned()) else {
                 continue;
             };
+            #[cfg_attr(not(unix), allow(unused_variables))]
             let link = if link.is_absolute() {
                 // `/usr/share/x` from `usr/lib/a/b`: `../../../usr/share/x`.
                 let depth = path.components().count().saturating_sub(1);
