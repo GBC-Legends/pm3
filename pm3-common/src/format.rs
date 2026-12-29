@@ -73,6 +73,7 @@ const COMMON: &[&str] = &[
     "log-dir",
     "depends-on",
     "uses",
+    "alerts",
 ];
 /// Restarts: processes and clusters.
 const RESTARTS: &[&str] = &[
@@ -389,6 +390,14 @@ impl Ctx<'_> {
         }
         match key {
             "uses" => self.uses(child, cfg)?,
+            "alerts" => {
+                let mut problems = Vec::new();
+                let rules = crate::watch::parse_rules(self, child, &mut problems);
+                if let Some(p) = problems.into_iter().next() {
+                    return Err(p);
+                }
+                cfg.alerts = Some(rules);
+            }
             "on" if self.one(child)?.is_null() => job(cfg).on_up = false,
             "on" => match self.string(child)?.as_str() {
                 "up" => job(cfg).on_up = true,
@@ -800,6 +809,7 @@ const DATABASE_COMMON: &[&str] = &[
     "log-timestamps",
     "log-dir",
     "depends-on",
+    "alerts",
 ];
 /// Settings that may be given more than once.
 const REPEATABLE: &[&str] = &["extension", "backup", "uses"];
@@ -1562,6 +1572,7 @@ fn lines_in(cfg: &ProcessConfig, full: bool) -> Vec<(&'static str, String)> {
         out.push(("log-timestamps", bool_lit(cfg.log_timestamps)));
         out.push(("log-dir", opt(&cfg.log_dir, |p| path_str(p))));
         out.push(("depends-on", list_or_null(&cfg.depends_on)));
+        push_alerts(&mut out, cfg);
         out.push(("project", opt(&cfg.project, |p| quote(p))));
         out.push(("infra-file", opt(&cfg.infra_file, |p| path_str(p))));
         return out;
@@ -1598,9 +1609,23 @@ fn lines_in(cfg: &ProcessConfig, full: bool) -> Vec<(&'static str, String)> {
                 .join(" ")
         },
     ));
+    push_alerts(&mut out, cfg);
     out.push(("project", opt(&cfg.project, |p| quote(p))));
     out.push(("infra-file", opt(&cfg.infra_file, |p| path_str(p))));
     out
+}
+
+/// `alerts { memory "900M" for="5m"; restarts 5 in="10m" }`, on one line.
+fn push_alerts(out: &mut Vec<(&'static str, String)>, cfg: &ProcessConfig) {
+    if let Some(r) = &cfg.alerts {
+        let block = r.render("");
+        let inner: Vec<&str> = block
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with("alerts") && *l != "}")
+            .collect();
+        out.push(("alerts", format!("{{ {} }}", inner.join("; "))));
+    }
 }
 
 fn list_or_null(v: &[String]) -> String {

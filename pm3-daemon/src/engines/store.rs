@@ -303,6 +303,15 @@ impl Store {
 
     pub async fn install(&self, r: Resolved, p: &Platform) -> anyhow::Result<Build> {
         let root = self.write_root().to_path_buf();
+        if crate::disk::low() {
+            anyhow::bail!(
+                "the disk is too full to install {} {}: free some space first",
+                r.engine,
+                r.version
+            );
+        }
+        // A build unpacks to a few hundred MB, with its download beside it.
+        crate::disk::ensure_room(&root, 1 << 30, &format!("{} {}", r.engine, r.version))?;
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());

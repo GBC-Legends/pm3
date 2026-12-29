@@ -16,6 +16,7 @@ pub mod protocol;
 pub mod suggest;
 pub mod time;
 pub mod tz;
+pub mod watch;
 pub mod wheel;
 pub mod words;
 

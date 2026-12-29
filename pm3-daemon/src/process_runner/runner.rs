@@ -708,6 +708,12 @@ impl ProcessRunner {
                     out.push_str(&lines.join("\n"));
                     out.push('\n');
                 }
+                // What needs attention, after the processes: CLIs before
+                // 0.8 skip lines without a name.
+                for n in crate::notices::list_lines() {
+                    out.push_str(&n);
+                    out.push('\n');
+                }
 
                 let _ = reply.send(Ok(out));
                 Ok(())
@@ -850,6 +856,11 @@ impl ProcessRunner {
                         p.terminate(None).await?;
                         forget(&subs, p.idx).await;
                         env_file::remove(&p.proc_name);
+                        for what in ["backup", "flood", "growth", "alert"] {
+                            crate::notices::clear_prefix(&format!("{what}:{}:", p.proc_name));
+                        }
+                        crate::notices::clear(&format!("flood:{}", p.proc_name));
+                        crate::notices::clear(&format!("growth:{}", p.proc_name));
                         Ok(None)
                     }
                 });

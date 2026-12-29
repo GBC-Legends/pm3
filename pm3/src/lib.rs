@@ -99,6 +99,9 @@ pub enum Commands {
     /// Database engine builds: list, remove unused, reinstall changed
     #[command(subcommand)]
     Engines(EnginesCommand),
+    /// Alerts: send a test message to every channel of ~/.pm3/pm3.kdl
+    #[command(subcommand)]
+    Notify(NotifyCommand),
     /// Write infra.pm3.kdl from the processes pm3 has now
     Export(ExportArgs),
     /// Check the saved definitions (or an infra.pm3.kdl) without the daemon
@@ -279,6 +282,12 @@ pub struct DbRestoreArgs {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum NotifyCommand {
+    /// Send a test message to every channel now and say how each went
+    Test,
+}
+
+#[derive(Subcommand, Debug)]
 pub enum EnginesCommand {
     /// The builds: size, which databases use them, where they came from
     #[command(alias = "list")]
@@ -374,6 +383,9 @@ pub struct LogsArgs {
     /// One run of a job: `last`, `-2` (the one before last), or its number
     #[arg(long, value_name = "RUN", allow_hyphen_values = true, conflicts_with_all = ["since", "grep"])]
     pub run: Option<String>,
+    /// A database's backup log: of BLOCK, or of its first backup block
+    #[arg(long, value_name = "BLOCK", num_args = 0..=1, default_missing_value = "", conflicts_with_all = ["since", "grep", "run"])]
+    pub backup: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -727,6 +739,7 @@ fn dispatch(cmd: Commands) -> Result<()> {
         Commands::Job(JobCommand::Cancel(a)) => {
             project::job(pm3_common::protocol::JobAction::Cancel, a.job)
         }
+        Commands::Notify(NotifyCommand::Test) => tcp_connector::notify::test(),
         Commands::Engines(EnginesCommand::Ls) => tcp_connector::engines::ls(),
         Commands::Engines(EnginesCommand::Gc) => tcp_connector::engines::gc(),
         Commands::Engines(EnginesCommand::Repair(a)) => tcp_connector::engines::repair(a.build),
@@ -768,6 +781,9 @@ fn dispatch(cmd: Commands) -> Result<()> {
             flat: a.flat,
             projects: a.projects,
         }),
+        Commands::Logs(a) if a.backup.is_some() => {
+            tcp_connector::db::backup_log(a.programs, a.backup.filter(|b| !b.is_empty()), a.lines)
+        }
         Commands::Logs(a) if a.run.is_some() => {
             logs::search::run_of(&a.programs, a.run.as_deref().unwrap_or("last"), a.raw)
         }

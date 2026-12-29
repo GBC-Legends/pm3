@@ -71,9 +71,26 @@ pub struct Settings {
     pub api_port: Option<u16>,
     /// Variables every new process starts with.
     pub env: BTreeMap<String, String>,
+    pub disk: crate::watch::DiskLimits,
+    /// All logs of pm3 together, archives included (bytes).
+    pub logs_max_total: Option<u64>,
+    pub notify: Vec<crate::watch::Channel>,
+    pub metrics: crate::watch::MetricsExport,
+    /// Rules for every entity, unless its project or itself says otherwise.
+    pub alerts: crate::watch::AlertRules,
 }
 
-const KEYS: &[&str] = &["port", "api-ip", "api-port", "env"];
+const KEYS: &[&str] = &[
+    "port",
+    "api-ip",
+    "api-port",
+    "env",
+    "disk",
+    "logs-max-total",
+    "notify",
+    "metrics",
+    "alerts",
+];
 
 impl Settings {
     pub fn parse(text: &str) -> Result<Self, Vec<Problem>> {
@@ -93,11 +110,29 @@ impl Settings {
                 problems.push(ctx.err(node, msg));
                 continue;
             }
-            if !seen.insert(key) {
+            if key != "notify" && !seen.insert(key) {
                 problems.push(ctx.err(node, format!("'{key}' is given twice")));
                 continue;
             }
             let result = match key {
+                "disk" => {
+                    out.disk = crate::watch::parse_disk(&ctx, node, &mut problems);
+                    Ok(())
+                }
+                "logs-max-total" => ctx.string(node).and_then(|t| {
+                    crate::config::parse_size(&t)
+                        .map(|b| out.logs_max_total = Some(b))
+                        .map_err(|e| ctx.err(node, format!("logs-max-total: {e}")))
+                }),
+                "notify" => crate::watch::parse_channel(&ctx, node).map(|c| out.notify.push(c)),
+                "metrics" => {
+                    out.metrics = crate::watch::parse_metrics(&ctx, node, &mut problems);
+                    Ok(())
+                }
+                "alerts" => {
+                    out.alerts = crate::watch::parse_rules(&ctx, node, &mut problems);
+                    Ok(())
+                }
                 "port" | "api-port" => ctx
                     .one(node)
                     .and_then(|v| ctx.number::<u16>(node, v, key))
@@ -179,6 +214,45 @@ impl Settings {
             }
             out.push_str("}\n");
         }
+        if self.disk != crate::watch::DiskLimits::default() {
+            out.push_str(&format!(
+                "disk {{ warn {}; free {}; critical {} }}\n",
+                self.disk.warn, self.disk.free, self.disk.critical
+            ));
+        }
+        if let Some(b) = self.logs_max_total {
+            out.push_str(&format!("logs-max-total \"{}M\"\n", (b >> 20).max(1)));
+        }
+        for c in &self.notify {
+            out.push_str(&format!("notify {}", quote(&c.kind)));
+            for (k, v) in &c.props {
+                out.push_str(&format!(" {k}={}", quote(v)));
+            }
+            out.push('\n');
+        }
+        if !self.metrics.is_empty() {
+            out.push_str("metrics {\n");
+            if let Some(a) = &self.metrics.prometheus {
+                out.push_str(&format!("    prometheus {}\n", quote(a)));
+            }
+            for (k, p) in [
+                ("otlp", &self.metrics.otlp),
+                ("victoria", &self.metrics.victoria),
+            ] {
+                if let Some(p) = p {
+                    out.push_str(&format!("    {k} {}", quote(&p.url)));
+                    if let Some(h) = &p.headers_env {
+                        out.push_str(&format!(" headers-env={}", quote(h)));
+                    }
+                    out.push_str(&format!(
+                        " interval=\"{}\"\n",
+                        crate::watch::short_duration(p.interval_ms)
+                    ));
+                }
+            }
+            out.push_str("}\n");
+        }
+        out.push_str(&self.alerts.render(""));
         out
     }
 }

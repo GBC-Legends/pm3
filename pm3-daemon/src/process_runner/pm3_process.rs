@@ -515,6 +515,19 @@ impl PmProcessInner {
         let footer = jobs::footer(&rec);
         let attempt = rec.trigger.attempt();
         let retry = rec.outcome.retried() && attempt < settings.retries;
+        if !retry && matches!(rec.outcome, Outcome::Failed | Outcome::Timeout) {
+            crate::notices::event(
+                &name,
+                crate::notices::Level::Warn,
+                &format!(
+                    "job run {}{}",
+                    rec.outcome.as_str(),
+                    code.map(|c| format!(" (exit code {c})"))
+                        .unwrap_or_default()
+                ),
+                Some(format!("pm3 logs {name} --run last")),
+            );
+        }
         job.record(&name, rec, settings.keep_runs);
         scheduler::cancel(Key::new(idx, Purpose::Timeout));
         if retry {
@@ -635,6 +648,7 @@ impl PmProcessInner {
         if self.fast_exits > policy.max_restarts {
             self.process_status = PmProcessStatus::Errored(code);
             self.set_restart_at(None);
+            crate::rules::gave_up(name, code, self.fast_exits);
             eprintln!(
                 "[pm3] {name} exited with code {code} {} times in a row within {} ms; not restarting",
                 self.fast_exits, policy.min_uptime_ms
@@ -645,6 +659,11 @@ impl PmProcessInner {
         self.process_status = PmProcessStatus::Restarting;
         self.set_restart_at(Some(Instant::now() + delay));
         self.pending = Some(RestartReason::Exited { code, signal });
+        crate::rules::restarted(
+            name,
+            code,
+            &crate::rules::effective(self.config.alerts.as_ref()),
+        );
         println!("Process {name} exited with code {code}; restarting in {delay:?}");
     }
 }
@@ -2085,6 +2104,7 @@ impl PmProcess {
         if let Some(run) = guard.job.as_mut().and_then(|j| j.current.as_mut()) {
             run.record.peak_mem = run.record.peak_mem.max(stats.mem);
         }
+        let rules = crate::rules::effective(guard.config.alerts.as_ref());
         let over_limit = match guard.config.max_memory {
             Some(limit) if stats.mem > limit => {
                 guard.over_memory += 1;
@@ -2108,6 +2128,7 @@ impl PmProcess {
         if let Err(e) = MetricsService::get_metrics_handle().send(metrics_log).await {
             eprintln!("Failed to send metrics log: {e}");
         }
+        crate::rules::observe(&name, &rules, stats.cpu, stats.mem);
         if let Some(limit) = over_limit {
             self.restart_in_background(RestartReason::Memory {
                 used: stats.mem,

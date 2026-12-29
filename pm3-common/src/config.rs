@@ -117,6 +117,9 @@ pub struct ProcessConfig {
     /// starts after they are healthy.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub uses: Vec<crate::database::Uses>,
+    /// Alert rules of its own (`alerts { … }`), over the project's and pm3.kdl's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alerts: Option<crate::watch::AlertRules>,
     /// Which instance of a cluster this copy runs (k = 0..N-1). Set by the
     /// daemon at run time; never saved or sent.
     #[serde(skip)]
@@ -480,6 +483,7 @@ impl ProcessConfig {
             job: None,
             database: None,
             uses: Vec::new(),
+            alerts: None,
             instance: None,
         }
     }

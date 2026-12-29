@@ -13,6 +13,7 @@ pub mod jobs;
 pub mod logs;
 pub mod metrics;
 pub mod monitor;
+pub mod notify;
 pub mod project;
 pub mod start;
 pub mod status;
@@ -117,6 +118,7 @@ fn command_name(cmd: &Command) -> &'static str {
         Command::Job { .. } => "job",
         Command::Db { .. } => "db",
         Command::Engines { .. } => "engines",
+        Command::NotifyTest => "notify test",
     }
 }
 
@@ -176,6 +178,8 @@ fn reply_timeout(cmd: &Command) -> Option<Duration> {
         Command::Apply(_) | Command::Reload { .. } => Some(Duration::from_secs(900)),
         // Downloads and unpacks an engine.
         Command::Engines { .. } | Command::Db { .. } => Some(Duration::from_secs(600)),
+        // Each channel is given 15 s.
+        Command::NotifyTest => Some(Duration::from_secs(60)),
         _ => Some(Duration::from_secs(10)),
     }
 }

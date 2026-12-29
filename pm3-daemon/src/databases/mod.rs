@@ -72,6 +72,9 @@ pub struct Runtime {
     pub provisioned: AtomicBool,
     /// This run goes on: its backup timers stop when it ends.
     pub alive: AtomicBool,
+    /// When this run was prepared (unix s).
+    #[cfg_attr(not(feature = "backups"), allow(dead_code))]
+    pub started_unix: i64,
 }
 
 impl Runtime {
@@ -118,6 +121,15 @@ pub fn runtime_of_build(name: &str) -> Option<Arc<Runtime>> {
         .values()
         .find(|r| r.build.as_ref().is_some_and(|b| b.name == name))
         .cloned()
+}
+
+/// Every database of this daemon that has run since it started.
+pub fn runtimes() -> Vec<Arc<Runtime>> {
+    RUNTIMES
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|m| m.values().cloned().collect()))
+        .unwrap_or_default()
 }
 
 pub fn runtime(name: &str) -> Option<Arc<Runtime>> {
@@ -571,6 +583,7 @@ pub async fn prepare(cfg: &ProcessConfig) -> anyhow::Result<Arc<Runtime>> {
         project: project.clone(),
         provisioned: AtomicBool::new(false),
         alive: AtomicBool::new(true),
+        started_unix: pm3_common::time::now_unix_ms() / 1000,
     };
     // The password applications use.
     let mut secrets = Secrets::read(&state_dir);

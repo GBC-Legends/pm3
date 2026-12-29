@@ -68,6 +68,33 @@ fn records_file(rt: &Runtime) -> PathBuf {
     dir(rt).join("backups.jsonl")
 }
 
+/// `backups/<block>/backup.log`: what each run of a block did.
+pub fn log_path(state: &Path, block_label: &str) -> PathBuf {
+    let name = block_label.strip_prefix("backup:").unwrap_or("backup");
+    state.join("backups").join(name).join("backup.log")
+}
+
+/// Appends a line to the log of `block`; past 1 MB the log starts anew and
+/// the previous one stays as `backup.1.log`.
+fn log(rt: &Runtime, block: &Backup, text: &str) {
+    let path = log_path(&rt.state, &block.label());
+    if let Some(d) = path.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1 << 20) {
+        let _ = std::fs::rename(&path, path.with_file_name("backup.1.log"));
+    }
+    let now = pm3_common::time::now_unix_ms();
+    let line = format!("{} {text}\n", pm3_common::time::local_iso8601(now));
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
 pub fn records(state: &Path) -> Vec<Record> {
     std::fs::read_to_string(state.join("backups").join("backups.jsonl"))
         .unwrap_or_default()
@@ -143,15 +170,30 @@ pub fn schedule(rt: Arc<Runtime>) {
                     return;
                 }
                 let block = rt.settings.backups[i].clone();
-                match run(&rt, &block).await {
-                    Ok(r) if r.ok => {}
-                    Ok(r) => eprintln!(
-                        "[pm3] {} {}: {}",
-                        rt.name,
-                        block.label(),
-                        r.error.unwrap_or_default()
-                    ),
-                    Err(e) => eprintln!("[pm3] {} {}: {e:#}", rt.name, block.label()),
+                // A failed run is tried again after 1, 5 and 30 minutes,
+                // unless the schedule comes first.
+                for wait in [0u64, 60, 300, 1800] {
+                    if wait > 0 {
+                        let now = pm3_common::time::now_unix_ms() / 1000;
+                        if cron
+                            .next_in(now, &zone, None)
+                            .is_some_and(|n| n - now <= wait as i64)
+                        {
+                            break;
+                        }
+                        log(&rt, &block, &format!("trying again in {}m", wait / 60));
+                        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                        if !rt.alive.load(Ordering::Relaxed) {
+                            return;
+                        }
+                    }
+                    let error = match run(&rt, &block).await {
+                        Ok(r) if r.ok => None,
+                        Ok(r) => Some(r.error.unwrap_or_default()),
+                        Err(e) => Some(format!("{e:#}")),
+                    };
+                    let Some(error) = error else { break };
+                    eprintln!("[pm3] {} {}: {error}", rt.name, block.label());
                 }
             }
         });
@@ -205,23 +247,57 @@ pub async fn run(rt: &Runtime, block: &Backup) -> anyhow::Result<Record> {
             .timeout_ms
             .unwrap_or(pm3_common::database::DEFAULT_BACKUP_TIMEOUT_MS),
     );
-    let made = tokio::time::timeout(timeout, make(rt, block, &format, compress, &id, &out)).await;
-    match made {
-        Ok(Ok(files)) => {
-            record.files = files;
-            record.ok = true;
+    log(rt, block, &format!("--- {id} {format} {}", compress.text()));
+    // About the size of the last good run of this block.
+    let need: u64 = records(&rt.state)
+        .iter()
+        .rev()
+        .find(|r| r.block == record.block && r.ok)
+        .map(|r| r.files.iter().map(|f| f.size).sum())
+        .unwrap_or(0);
+    let critical = crate::disk::critical_at(&out);
+    let refused = match critical {
+        Some(pct) if block.to.is_empty() => Some(format!(
+            "the disk of {} is {pct}% full: no local backup is made without a `to` to send it to",
+            out.display()
+        )),
+        _ => crate::disk::ensure_room(&out, need, "the backup")
+            .err()
+            .map(|e| format!("{e:#}")),
+    };
+    if let Some(why) = refused {
+        record.error = Some(why);
+    } else {
+        let made =
+            tokio::time::timeout(timeout, make(rt, block, &format, compress, &id, &out)).await;
+        match made {
+            Ok(Ok(files)) => {
+                record.files = files;
+                record.ok = true;
+            }
+            Ok(Err(e)) => record.error = Some(format!("{e:#}")),
+            Err(_) => record.error = Some(format!("took longer than {}s", timeout.as_secs())),
         }
-        Ok(Err(e)) => record.error = Some(format!("{e:#}")),
-        Err(_) => record.error = Some(format!("took longer than {}s", timeout.as_secs())),
+    }
+    for f in &record.files {
+        log(
+            rt,
+            block,
+            &format!("made {} ({})", f.name, crate::disk::human(f.size)),
+        );
     }
     if record.ok {
         for t in &block.to {
             let sent = send(rt, block, t, &record, &out).await;
-            if let Err(e) = &sent {
-                record.ok = false;
-                record
-                    .error
-                    .get_or_insert_with(|| format!("{}: {e:#}", t.url));
+            match &sent {
+                Ok(()) => log(rt, block, &format!("sent to {}", t.url)),
+                Err(e) => {
+                    log(rt, block, &format!("not sent to {}: {e:#}", t.url));
+                    record.ok = false;
+                    record
+                        .error
+                        .get_or_insert_with(|| format!("{}: {e:#}", t.url));
+                }
             }
             record.sent.push(Sent {
                 to: t.url.clone(),
@@ -232,10 +308,80 @@ pub async fn run(rt: &Runtime, block: &Backup) -> anyhow::Result<Record> {
     }
     record.ms = started.elapsed().as_millis() as u64;
     let mut all = records(&rt.state);
+    // On a full disk a backup stays only where it was sent.
+    if critical.is_some() && record.ok && !record.sent.is_empty() {
+        for f in &record.files {
+            let _ = std::fs::remove_file(out.join(&f.name));
+        }
+        record.local = false;
+        log(rt, block, "the disk is full: the local copy is removed");
+    }
     all.push(record.clone());
     keep_local(rt, block, &mut all)?;
     write_records(rt, &all)?;
+    let key = format!("backup:{}:{}", rt.name, record.block);
+    match &record.error {
+        None => {
+            log(
+                rt,
+                block,
+                &format!("ok in {:.1}s", record.ms as f64 / 1000.0),
+            );
+            crate::notices::clear(&key);
+        }
+        Some(e) => {
+            log(rt, block, &format!("failed: {e}"));
+            let level = if record.files.is_empty() {
+                crate::notices::Level::Critical
+            } else {
+                crate::notices::Level::Warn
+            };
+            crate::notices::raise(
+                &key,
+                &rt.name,
+                level,
+                &format!("{} failed: {e}", record.block),
+                Some(&format!(
+                    "pm3 logs {} --backup {}",
+                    rt.name,
+                    block.name.as_deref().unwrap_or("backup")
+                )),
+            );
+        }
+    }
     Ok(record)
+}
+
+/// Removes local copies of runs that every `to` has, all but the newest
+/// of each block; what it freed.
+pub fn drop_sent(rt: &Runtime) -> u64 {
+    let mut all = records(&rt.state);
+    let out = dir(rt);
+    let mut newest: std::collections::HashMap<String, String> = Default::default();
+    for r in all.iter().filter(|r| r.ok && r.local) {
+        let e = newest.entry(r.block.clone()).or_default();
+        if r.id > *e {
+            *e = r.id.clone();
+        }
+    }
+    let mut freed = 0;
+    for r in all.iter_mut() {
+        let sent = !r.sent.is_empty() && r.sent.iter().all(|s| s.ok);
+        if r.ok && r.local && sent && newest.get(&r.block) != Some(&r.id) {
+            for f in &r.files {
+                let p = out.join(&f.name);
+                let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                if std::fs::remove_file(&p).is_ok() {
+                    freed += size;
+                }
+            }
+            r.local = false;
+        }
+    }
+    if freed > 0 {
+        let _ = write_records(rt, &all);
+    }
+    freed
 }
 
 fn stamp(at: i64) -> String {

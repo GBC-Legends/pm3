@@ -42,6 +42,44 @@ pub fn url(target: String, reveal: bool) -> Result<()> {
     Ok(())
 }
 
+/// `pm3 logs DB --backup [BLOCK]`.
+pub fn backup_log(targets: Vec<String>, block: Option<String>, lines: Option<u64>) -> Result<()> {
+    let [target] = targets.as_slice() else {
+        return Err(ErrorReport::new("pm3 logs --backup takes one database")
+            .hint("pm3 logs shop-db --backup [block]"));
+    };
+    let v = ask_with(DbAction::BackupLog, target, false, block)?;
+    if ui::json() {
+        println!("{v}");
+        return Ok(());
+    }
+    let all: Vec<String> = serde_json::from_value(v["lines"].clone()).unwrap_or_default();
+    if all.is_empty() {
+        println!(
+            "{}",
+            ui::dim(format!(
+                "{} {} has not run yet ({})",
+                text(&v, "name"),
+                text(&v, "block"),
+                text(&v, "path")
+            ))
+        );
+        return Ok(());
+    }
+    let n = lines.unwrap_or(40) as usize;
+    for l in &all[all.len().saturating_sub(n)..] {
+        let painted = if l.contains(" failed: ") || l.contains(" not sent to ") {
+            ui::paint(l, Color::Red)
+        } else if l.contains(" --- ") {
+            ui::bold(l)
+        } else {
+            l.clone()
+        };
+        println!("{painted}");
+    }
+    Ok(())
+}
+
 pub fn shell(target: String) -> Result<()> {
     let v = ask(DbAction::Shell, &target, false)?;
     let program = text(&v, "program");

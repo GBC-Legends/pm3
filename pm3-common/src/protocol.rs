@@ -130,6 +130,8 @@ pub enum Command {
         #[serde(default)]
         arg: Option<String>,
     },
+    /// A message to every alert channel of `pm3.kdl` now: `OK <json>`.
+    NotifyTest,
     /// The engine store: list, remove unused builds, reinstall changed ones.
     Engines {
         action: EnginesAction,
@@ -159,6 +161,8 @@ pub enum DbAction {
     Backups,
     /// `arg`: the backup id, or none for the newest.
     Restore,
+    /// The end of `backup.log` of a block (`arg`; none: the first block).
+    BackupLog,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

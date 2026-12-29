@@ -184,6 +184,7 @@ impl LoggingService {
         if size > 0 && size.saturating_add(data.len() as u64) > Self::rotate_bytes(idx) {
             Self::rotate_log_file(path, file_slot).await?;
         }
+        crate::disk::wrote(idx, data.len());
         if let Some(log) = file_slot.as_mut() {
             log.file.write_all(data).await?;
             log.file.flush().await?;

@@ -1,13 +1,18 @@
+mod alerts;
 #[cfg(feature = "http-api")]
 mod api;
 mod command_handler;
 mod daemon_config;
 mod databases;
+mod disk;
 mod engines;
+mod http;
 mod logging;
 mod metrics;
 mod models;
+mod notices;
 mod process_runner;
+mod rules;
 mod scheduler;
 mod utils;
 
@@ -76,6 +81,8 @@ pub async fn start_application() -> anyhow::Result<()> {
     let metrics_task = tokio::spawn(MetricsService::dispatch(metrics_rx));
 
     engines::commands::keep_clean();
+    alerts::start();
+    disk::start();
     let restore_result = if std::env::var("PM3_RESTORE").as_deref() == Ok("1") {
         pm3_runner.restore().await
     } else {

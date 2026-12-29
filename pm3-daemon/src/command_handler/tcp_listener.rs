@@ -401,6 +401,22 @@ impl TcpCommandHandler {
                 })
                 .await
             }
+            Command::NotifyTest => {
+                let results = crate::alerts::test().await;
+                let channels: Vec<_> = results
+                    .into_iter()
+                    .map(|(label, r)| {
+                        serde_json::json!({
+                            "channel": label,
+                            "ok": r.is_ok(),
+                            "error": r.err(),
+                        })
+                    })
+                    .collect();
+                Ok(CmdReply::One(
+                    serde_json::json!({ "channels": channels }).to_string(),
+                ))
+            }
             Command::Engines { action, target } => Ok(CmdReply::One(
                 crate::engines::commands::run(action, target).await?,
             )),

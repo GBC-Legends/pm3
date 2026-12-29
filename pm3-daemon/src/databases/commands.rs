@@ -58,8 +58,35 @@ pub async fn run(
             let id = super::backup::restore(&rt, arg.as_deref()).await?;
             json!({ "name": name, "note": format!("restored backup {id}"), "engine": rt.engine })
         }
+        #[cfg(feature = "backups")]
+        DbAction::BackupLog => {
+            let settings = cfg
+                .database
+                .as_ref()
+                .ok_or_else(|| anyhow!("{name} is not a database"))?;
+            let label = match arg.as_deref() {
+                None => settings
+                    .backups
+                    .first()
+                    .map(|b| b.label())
+                    .unwrap_or_else(|| "backup".into()),
+                Some(l) if l == "backup" || l.starts_with("backup:") => l.to_string(),
+                Some(l) => format!("backup:{l}"),
+            };
+            let path = super::backup::log_path(&super::state_dir(&project, &name), &label);
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            // The last 400 lines.
+            let lines: Vec<&str> = text.lines().collect();
+            let from = lines.len().saturating_sub(400);
+            json!({
+                "name": name,
+                "block": label,
+                "path": path,
+                "lines": &lines[from..],
+            })
+        }
         #[cfg(not(feature = "backups"))]
-        DbAction::Backup | DbAction::Backups | DbAction::Restore => {
+        DbAction::Backup | DbAction::Backups | DbAction::Restore | DbAction::BackupLog => {
             let _ = arg;
             bail!("this pm3 was built without backups (cargo feature backups)")
         }
