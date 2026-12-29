@@ -118,7 +118,7 @@ The settings of the 0.4 to 0.6 files are still read, so a block copied from an o
 | `exec "node"` and `args "server.js"` | `run "node server.js"` |
 | `kill-timeout-ms 5000` | `kill-timeout "5s"` |
 | `max-log-size-mb 10` | `max-log-size "10M"` |
-| `restart autorestart=#true max-restarts=15 min-uptime-ms=1000 delay-ms=0` | `restart "always"`, `max-restarts`, `min-uptime`, `restart-delay` |
+| `restart` with `autorestart=#true`, `max-restarts=15`, `min-uptime-ms=1000`, `delay-ms=0` | `restart "always"`, `max-restarts`, `min-uptime`, `restart-delay` |
 
 Give a setting in one spelling only: `kill-timeout` and `kill-timeout-ms` in one block is an error. Files that also have `format=` on their blocks are [files of older releases](/docs/process-management/projects/#files-of-older-releases), read and rewritten by `pm3 up`.
 

@@ -121,7 +121,7 @@ See [Projects and pm3 up](/docs/process-management/projects/), [Jobs](/docs/proc
 | `pm3 engines ls` / `gc` / `repair [BUILD]` | The engine builds: list them, remove unused ones, install changed ones again. |
 | `pm3 logs DB --backup [BLOCK]` | A database's backup log. |
 
-See [Databases](/docs/databases/databases/), [Backups](/docs/databases/backups/) and [Updates and upgrades](/docs/databases/updates/).
+See [Running databases](/docs/databases/databases/), [Backups](/docs/databases/backups/) and [Updates and upgrades](/docs/databases/updates/).
 
 ## Logs and monitoring
 

@@ -212,6 +212,12 @@
 	overflow-x: auto;
 }
 
+/* Code in a table stays on one line: "postgres 18" split after "postgres"
+   reads as two values. A table too wide for the page scrolls instead. */
+.docs-prose :where(td code) {
+	white-space: nowrap;
+}
+
 .docs-prose :where(blockquote) {
 	font-style: normal;
 	font-weight: 400;

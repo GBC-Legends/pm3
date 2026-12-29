@@ -39,7 +39,7 @@ Databases run on Linux; Windows gets them after its own release (0.8.3).
 
 ## Engines
 
-| `engine` | Default version | Where the build comes from |
+| Engine | Default | Where the build comes from |
 | --- | --- | --- |
 | `"postgres 18"` | 18 | PGDG packages (apt.postgresql.org), SHA-256 from the repository's `Release` index |
 | `"mysql 8.4"` | 8.4 | dev.mysql.com, MD5 and SHA-256 of the vendor |
