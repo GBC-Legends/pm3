@@ -13,17 +13,17 @@
 	];
 
 	const storeRealtime = [
-		['Disk writes', '7.7 KB/s', '106.6 KB/s'],
-		['Written per day', '652 MB', '8 996 MB'],
-		['Written per sample', '396 B', '5 459 B'],
-		['CPU', '0.17 ms/s', '0.33 ms/s']
+		['Disk writes', '4.3 KB/s', '106.5 KB/s'],
+		['Written per day', '360 MB', '8 983 MB'],
+		['Written per sample', '218 B', '5 451 B'],
+		['CPU', '0.15 ms/s', '0.38 ms/s']
 	];
 
 	const storeReplay = [
-		['Batch latency p99 (20 samples)', '19 µs', '2 921 µs'],
-		['Read the last hour, p50', '10 µs', '297 µs'],
-		['Size on disk, 24 h', '16.5 MB', '36.6 MB'],
-		['Retention cost, 48 h', '0 (slots are overwritten)', '457 ms of DELETE']
+		['Batch latency p99 (20 samples)', '25 µs', '3 978 µs'],
+		['Read the last hour, p50', '36 µs', '328 µs'],
+		['Size on disk, 24 h', '17.2 MB', '36.6 MB'],
+		['Retention cost, 48 h', '0 (slots are overwritten)', '875 ms of DELETE']
 	];
 
 	const setup = [
@@ -43,7 +43,7 @@
 			<thead>
 				<tr class="border-b border-ink-600">
 					<th scope="col" class="px-4 py-3 font-mono text-xs font-normal tracking-wide text-ink-300 uppercase">20 processes</th>
-					<th scope="col" class="px-4 py-3 text-right font-mono font-semibold text-brand-300">ring file</th>
+					<th scope="col" class="px-4 py-3 text-right font-mono font-semibold text-brand-300">pm3 file</th>
 					<th scope="col" class="px-4 py-3 text-right font-mono font-normal text-ink-200">SQLite</th>
 				</tr>
 			</thead>
@@ -103,7 +103,7 @@
 			<li class="note">
 				<strong class="text-white">Idle CPU.</strong> The PM3 daemon used {BENCH.daemonCpuPercent.pm3.toFixed(2)}% of one core
 				while supervising {BENCH.apps} apps, PM2 used {BENCH.daemonCpuPercent.pm2.toFixed(2)}%. PM3 samples CPU and memory
-				of every process once a second to keep 24 hours of history; PM2 only measures when you ask.
+				of every process once a second to keep a year of history; PM2 only measures when you ask.
 			</li>
 			<li class="note">
 				<strong class="text-white">Starting apps</strong> is not like for like: <code>pm2 start</code> waits for the app to
@@ -132,38 +132,40 @@
 			raw numbers: <a class="link" href="/benchmarks.json">benchmarks.json</a>
 		</p>
 
-		<h2 id="metrics-store" class="mt-14 mb-4 scroll-mt-24 text-2xl font-semibold text-white">Metrics store: ring file vs SQLite</h2>
+		<h2 id="metrics-store" class="mt-14 mb-4 scroll-mt-24 text-2xl font-semibold text-white">Metrics store: tiered file vs SQLite</h2>
 		<p class="mb-4 text-ink-200">
-			PM3 keeps 24 hours of per-second CPU and memory samples for each process. Up to 0.2 they went to SQLite; since 0.3
-			each process has a fixed-size columnar ring file of 864 KiB. A separate benchmark runs the daemon's own ring code
-			and the SQLite store of 0.2 (WAL, <code>synchronous=NORMAL</code>, one transaction per batch, retention by
+			PM3 samples the CPU and memory of each process once a second. Up to 0.2 the samples went to SQLite; since 0.8.1
+			each process has a fixed-size file of 2.3 MB with seconds for 24 hours, minutes for 30 days and 15 minutes for 400
+			days. A separate benchmark runs the daemon's own code with those tiers and the SQLite store of 0.2 (WAL, <code>synchronous=NORMAL</code>, one transaction per batch, retention by
 			<code>DELETE</code> every 30 minutes) on the same workload, each in its own process, and reads CPU, memory and bytes
-			written from <code>/proc/self</code>. It ran on WSL2 (Debian, ext4) with 20 processes.
+			written from <code>/proc/self</code>. It ran on WSL2 (Debian, ext4) with 20 processes, while other builds ran, so the
+			replay timings are noisy.
 		</p>
 
 		<h3 class="mt-8 mb-3 text-lg font-medium text-white">Paced like the daemon: one batch a second for 600 s</h3>
 		<p class="mb-4 text-sm text-ink-300">
-			This is the figure that matters for disks and SSD wear. The ring file rewrites the same pages again and again;
+			This is the figure that matters for disks and SSD wear. The file rewrites the same pages again and again;
 			SQLite writes WAL frames, checkpoints and index pages.
 		</p>
 		{@render storeTable(storeRealtime)}
-		<p class="mt-3 text-ink-100"><strong class="text-white">14× less</strong> written to disk.</p>
+		<p class="mt-3 text-ink-100"><strong class="text-white">25× less</strong> written to disk, with a year of history instead of a day.</p>
 
 		<h3 class="mt-8 mb-3 text-lg font-medium text-white">Replay: a day of samples as fast as possible</h3>
 		{@render storeTable(storeReplay)}
 
 		<ul class="mt-6 space-y-3 text-ink-100">
 			<li class="note">
-				<strong class="text-white">Why the ring wins.</strong> A sample's slot is its timestamp modulo one day, so a write
-				or read is one <code>pwrite</code>/<code>pread</code> per column at a known offset: no index, no journal, no
-				retention. A torn write loses at most one sample, detected by its timestamp.
+				<strong class="text-white">Why the file wins.</strong> A point's slot in its tier follows from its timestamp, so a
+				write or read is one <code>pwrite</code>/<code>pread</code> at a known offset: no index, no journal, no
+				retention. Minutes and quarters are summed in memory and written once when they end. A torn write loses at most
+				one point, detected by its timestamp.
 			</li>
 			<li class="note">
-				<strong class="text-white">What it gives up.</strong> No ad-hoc queries, a fixed 24-hour window and one-second
-				resolution (changing them means a new file version), and 864 KiB allocated per process from the first sample.
+				<strong class="text-white">What it gives up.</strong> No ad-hoc queries, and tiers fixed for a file: a change of
+				tiers rewrites it. The file is sparse, so it takes disk space as it fills.
 			</li>
 			<li class="note">
-				<strong class="text-white">Replay flatters the ring.</strong> Replayed that fast, each page is dirtied once before
+				<strong class="text-white">Replay flatters the file.</strong> Replayed that fast, each page is dirtied once before
 				writeback, so the replay's bytes written are not a fair disk figure; the paced run is.
 			</li>
 		</ul>

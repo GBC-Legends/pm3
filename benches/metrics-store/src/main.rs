@@ -1,6 +1,7 @@
-//! pm3's metrics store (one columnar ring file per process, see
+//! pm3's metrics store (one fixed-size file of tiers per process, see
 //! `pm3-daemon/src/metrics/ring.rs`) against the SQLite store it replaced in
 //! 0.3.0 (same schema, pragmas, batching and retention as pm3 0.2/stage 5).
+//! The ring keeps the default tiers of 0.8.1: 1s/24h, 1m/30d, 15m/400d.
 //!
 //! The daemon writes one batch per second: one sample per process. This
 //! replays `--hours` of that (24 h by default: a full history) as fast as
@@ -20,12 +21,27 @@
 #[allow(dead_code)]
 mod ring;
 
-use ring::{FILE_NAME, MetricsPoint, RingFile};
+use ring::{FILE_NAME, MetricsPoint, Tier, TieredFile};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const DAY: i64 = 86_400;
+/// The daemon's default tiers.
+const TIERS: [Tier; 3] = [
+    Tier {
+        step: 1,
+        slots: 86_400,
+    },
+    Tier {
+        step: 60,
+        slots: 43_200,
+    },
+    Tier {
+        step: 900,
+        slots: 38_400,
+    },
+];
 /// Start of the replayed period (a fixed, slot-aligned unix time).
 const T0: i64 = 1_800_000_000 - 1_800_000_000 % DAY;
 
@@ -81,7 +97,7 @@ trait Store {
 
 struct Ring {
     dir: PathBuf,
-    files: Vec<RingFile>,
+    files: Vec<TieredFile>,
 }
 
 impl Ring {
@@ -90,7 +106,7 @@ impl Ring {
     }
     fn new(dir: &Path, procs: u64) -> Self {
         let files = (0..procs)
-            .map(|id| RingFile::open_or_create(&Self::path(dir, id)).unwrap())
+            .map(|id| TieredFile::open(&Self::path(dir, id), &TIERS, T0).unwrap())
             .collect();
         Self {
             dir: dir.to_path_buf(),
@@ -102,15 +118,15 @@ impl Ring {
 impl Store for Ring {
     fn write_batch(&mut self, ts: i64, procs: u64) {
         for id in 0..procs {
-            self.files[id as usize].write(&sample(id, ts)).unwrap();
+            self.files[id as usize].push(&sample(id, ts)).unwrap();
         }
     }
     fn read(&mut self, id: u64, since: i64, now: i64) -> usize {
         // As the daemon serves a request: open, read, close.
-        let ring = RingFile::open_existing(&Self::path(&self.dir, id))
+        let ring = TieredFile::open_existing(&Self::path(&self.dir, id), &TIERS)
             .unwrap()
             .unwrap();
-        ring.read(since, now).unwrap().len()
+        ring.query(since, now, 1, now).unwrap().1.len()
     }
 }
 
