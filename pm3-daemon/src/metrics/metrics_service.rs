@@ -256,8 +256,9 @@ struct Store {
     path: PathBuf,
     tiers: Vec<Tier>,
     file: Option<TieredFile>,
-    /// Its file could not be rebuilt for the new tiers: not written.
-    blocked: bool,
+    /// Its file could not be rebuilt for the new tiers (no room, most
+    /// often): nothing is written until a try, once a minute, succeeds.
+    blocked: Option<i64>,
 }
 
 impl Store {
@@ -272,7 +273,7 @@ impl Store {
             path,
             tiers: t.tiers,
             file: None,
-            blocked: false,
+            blocked: None,
         }
     }
 
@@ -328,13 +329,21 @@ impl Store {
         }
     }
 
+    /// Marks the store blocked while its file cannot be rebuilt.
+    fn try_migrate(&mut self, now: i64) -> bool {
+        let ok = self.migrate(now);
+        self.blocked = (!ok).then_some(now);
+        ok
+    }
+
     fn push(&mut self, p: &MetricsPoint) {
-        if self.blocked {
+        if let Some(since) = self.blocked
+            && (p.ts < since.saturating_add(60) || !self.try_migrate(p.ts))
+        {
             return;
         }
         if self.file.is_none() {
-            if !self.migrate(p.ts) {
-                self.blocked = true;
+            if !self.try_migrate(p.ts) {
                 return;
             }
             match TieredFile::open(&self.path, &self.tiers, p.ts) {
@@ -384,7 +393,7 @@ fn spawn_store(home: PathBuf, initial: Vec<Tracked>) -> mpsc::Sender<StoreMsg> {
             // first read.
             let now = now_unix_secs();
             for s in stores.values_mut() {
-                s.blocked = !s.migrate(now);
+                s.try_migrate(now);
             }
 
             while let Some(msg) = rx.blocking_recv() {
@@ -421,7 +430,7 @@ fn spawn_store(home: PathBuf, initial: Vec<Tracked>) -> mpsc::Sender<StoreMsg> {
                                 old.flush();
                             }
                             let mut s = Store::new(&home, t);
-                            s.blocked = !s.migrate(now);
+                            s.try_migrate(now);
                             stores.insert(id, s);
                         }
                     }

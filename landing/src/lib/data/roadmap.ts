@@ -17,7 +17,6 @@ export const ROADMAP_STATUS: Record<RoadmapStatus, { label: string; note: string
 
 /** What each planned release is about. */
 export const RELEASES: { version: string; theme: string }[] = [
-	{ version: '0.8.1', theme: 'A year of metrics' },
 	{ version: '0.8.2', theme: 'MongoDB' },
 	{ version: '0.8.3', theme: 'Windows' },
 	{ version: '0.8.x', theme: 'Databases, further' },
@@ -374,12 +373,19 @@ export const ROADMAP: RoadmapItem[] = [
 		body: 'Every setting with its values, default and version, offline; pm3 check --json gives each problem with its line and fix, for editors and AI tools.',
 		tags: ['cli', 'automation', '0.8.0']
 	},
+
+	// 0.8.1
 	{
-		status: 'planned',
-		release: '0.8.1',
+		status: 'shipped',
 		title: 'A year of metrics, in three tiers',
-		body: 'Seconds for a day, minutes for a month, 15 minutes for a year, each point with its average and maximum. Step and retention of each tier are yours to set, like log rotation, down to a year of seconds. Server CPU, memory and disk in monit.',
-		tags: ['metrics']
+		body: 'Seconds for a day, minutes for a month, 15 minutes for a year, each point with its average and maximum. Step and retention of each tier are settings, down to a year of seconds; files of 0.8.0 are carried over to the second.',
+		tags: ['metrics', '0.8.1']
+	},
+	{
+		status: 'shipped',
+		title: 'The server in pm3 monit',
+		body: 'CPU, memory, load and disks of the machine as the first row of monit, with their own year of history, charts over 1 hour to 1 year, and pm3 metrics --server.',
+		tags: ['metrics', 'monit', '0.8.1']
 	},
 	{
 		status: 'planned',

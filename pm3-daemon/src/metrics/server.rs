@@ -24,20 +24,8 @@ pub fn snapshot() -> Option<ServerSnapshot> {
 
 /// File systems that are not disks of this machine.
 const NOT_DISKS: &[&str] = &[
-    "tmpfs",
-    "devtmpfs",
-    "ramfs",
-    "overlay",
-    "squashfs",
-    "9p",
-    "drvfs",
-    "nsfs",
-    "autofs",
-    "proc",
-    "sysfs",
-    "cgroup",
-    "cgroup2",
-    "efivarfs",
+    "tmpfs", "devtmpfs", "ramfs", "overlay", "squashfs", "9p", "drvfs", "nsfs", "autofs", "proc",
+    "sysfs", "cgroup", "cgroup2", "efivarfs",
 ];
 
 fn is_disk(fs: &str) -> bool {

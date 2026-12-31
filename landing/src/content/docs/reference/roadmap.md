@@ -12,12 +12,22 @@ The full list of shipped work is on the [roadmap page](/roadmap/). Follow the [G
 
 In release order, without dates.
 
-- **0.8.1, a year of metrics**: seconds for a day, minutes for a month, 15 minutes for a year, each point with its average and maximum. The step and retention of each tier are settings, like log rotation, down to a year of seconds for those who want it. Server CPU, memory and disk in `pm3 monit`.
 - **0.8.2, MongoDB** as a database engine.
 - **0.8.3, Windows 11**: a release zip with `install.ps1` and a Windows service, then databases and backups there.
 - **0.8.x**: backups restored aside on a schedule to verify them (`verify`), and engines built from source where the vendor has no build.
 - **Platforms**: `pm3 run` in containers, macOS (launchd), OpenRC.
 - **Later**: `pm3-web`, a panel for many servers.
+
+## 0.8.1
+
+A year of metrics. See [Metrics history](/docs/monitoring/metrics-history/).
+
+- **Tiers**: seconds for 24 hours, minutes for 30 days, 15 minutes for 400 days, each point with its average, maximum and number of samples, about 2.3 MB a process. `tier "1s" keep="365d"` in `pm3.kdl` or in an entity's `metrics` block sets the step and retention of each tier, up to four of them.
+- **Files of 0.8.0** are rebuilt into the new layout when the daemon starts, without losing a second; so is a file whose tiers change. A change of tiers restarts nothing.
+- **The server**: its CPU, memory, swap, load and disks are sampled each second into `~/.pm3/server/metrics.pm3m`, and exported as `pm3_server_*`.
+- **`pm3 monit`**: the server as the first row, with its disks in the details; charts over live, 1 hour, 24 hours, 30 days and a year (`t`, or `1` to `5`), the average as a line and the peak above it.
+- **`pm3 metrics`**: `--since 30d`, `--step 1h` and `--server`; tables of coarse points show the peak beside the average.
+- The CLI and the daemon speak protocol 6: a 0.8.1 CLI needs a 0.8.1 daemon, as `pm3 update` installs them.
 
 ## 0.8.0
 

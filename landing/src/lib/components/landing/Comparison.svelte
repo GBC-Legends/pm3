@@ -33,7 +33,7 @@
 		{ feature: 'Crash alerts', pm3: yes('Telegram, Slack, webhook, free'), pm2: text('Paid (PM2 Plus)') },
 		{ feature: 'Prometheus and OpenTelemetry', pm3: yes('Endpoint or push, free'), pm2: text('Paid (PM2 Plus)') },
 		{ feature: 'Databases with backups', pm3: yes('Postgres, MySQL, MariaDB, Valkey, SQLite'), pm2: no() },
-		{ feature: 'A year of metrics history', pm3: soon('Planned for 0.8.1, free'), pm2: text('Paid (PM2 Plus)') }
+		{ feature: 'A year of metrics history', pm3: yes('Average and peak, free'), pm2: text('Paid (PM2 Plus)') }
 	];
 </script>
 

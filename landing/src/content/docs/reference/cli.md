@@ -130,7 +130,7 @@ See [Running databases](/docs/databases/databases/), [Backups](/docs/databases/b
 | `pm3 logs [TARGET...]` | | Print recent lines and follow new output, or search the files and archives with `--since` and `--grep`. See [Logs](/docs/monitoring/logs/). |
 | `pm3 flush [TARGET...]` | `clear` | Empty log files. All processes when no target is given. |
 | `pm3 monit` | `monitor` | Open the [terminal monitor](/docs/monitoring/monit/). |
-| `pm3 metrics TARGET [--since SECS]` | | Print recent CPU and memory samples for one process. See also [Metrics export](/docs/monitoring/metrics-export/). |
+| `pm3 metrics TARGET [--since D] [--step D]` | | Print the CPU and memory history of one process; `--server` instead of a target for the server. See [Metrics history](/docs/monitoring/metrics-history/). |
 | `pm3 notify test` | | Send a test message to every channel of `~/.pm3/pm3.kdl`. See [Alerts](/docs/monitoring/alerts/). |
 
 ### pm3 logs options
@@ -159,9 +159,11 @@ pm3 logs api --since 2h --grep error
 ```sh
 pm3 metrics api
 pm3 metrics 2 --since 300
+pm3 metrics api --since 30d --step 1h
+pm3 metrics --server --since 24h
 ```
 
-`pm3 metrics` takes one process name or ID and prints the samples from the last `--since` seconds (default 60), oldest first, for the whole process tree, as a table with the average and peak in its last rows. CPU and memory turn yellow and red at the same levels as in [`pm3 list`](/docs/process-management/list/):
+`pm3 metrics` takes one process name or ID, or `--server` for the machine itself, and prints its history over the last `--since` (seconds, or a duration such as `15m`, `24h`, `30d`, `1y`; default 60 seconds), oldest first, for the whole process tree, as a table with the average and peak in its last rows. `--step` sets the length of one point; without it the span is cut into about 60 points. A point longer than a second adds `CPU MAX` and `MEM MAX` columns, and the time shows the date once the span is over a day. CPU and memory turn yellow and red at the same levels as in [`pm3 list`](/docs/process-management/list/):
 
 ```text
 ┌────────────┬──────┬─────────┐
@@ -177,7 +179,7 @@ pm3 metrics 2 --since 300
 └─────────────────────────────┘
 ```
 
-The daemon records one sample per second and keeps 24 hours of history in `~/.pm3/processes/NAME/metrics.pm3m`, a fixed-size (864 KiB) columnar ring file with one column each for timestamps, CPU and memory. A new sample overwrites the one from the same second a day earlier, so the file never grows and needs no cleanup. `pm3 delete` removes it. How this file compares with the SQLite store of 0.2 is on the [benchmarks page](/benchmarks/#metrics-store).
+The daemon records one sample per second and keeps seconds for 24 hours, minutes for 30 days and 15 minutes for 400 days in `~/.pm3/processes/NAME/metrics.pm3m`, a fixed-size file of about 2.3 MB that never grows. The tiers are settings; see [Metrics history](/docs/monitoring/metrics-history/). `pm3 delete` removes the file. How this store compares with the SQLite store of 0.2 is on the [benchmarks page](/benchmarks/#metrics-store).
 
 > Metrics in the SQLite database of 0.2 (`~/.pm3/metrics.db`) are not carried over; the daemon deletes that file.
 

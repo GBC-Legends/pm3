@@ -1,7 +1,7 @@
 ---
 title: Alerts
 description: Telegram, Slack and webhook messages when a process crashes or gives up, a job fails, a backup fails, the disk fills up or a rule of yours is crossed; the same notices under pm3 ls.
-order: 3
+order: 4
 ---
 
 # Alerts

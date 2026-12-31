@@ -801,6 +801,27 @@ impl ProcessRunner {
         entry.id = Some(p.id);
         entry.settings = setting_changes(&current, &config);
         entry.env = env_change(&env_file::read_or_empty(&config.proc_name), &env);
+        if entry.settings.iter().any(|c| c.setting == "metrics") {
+            let size = |own: Option<&[pm3_common::watch::Tier]>| {
+                pm3_common::watch::metrics_file_bytes(
+                    own.unwrap_or(crate::daemon_config::settings().metrics.tiers()),
+                )
+            };
+            let (from, to) = (
+                size(current.metrics.as_deref()),
+                size(config.metrics.as_deref()),
+            );
+            let large = if to > pm3_common::watch::LARGE_METRICS_FILE {
+                "; a large file"
+            } else {
+                ""
+            };
+            entry.note = Some(format!(
+                "metrics file {} -> {} a copy{large}",
+                crate::disk::human(from),
+                crate::disk::human(to)
+            ));
+        }
         // Being taken over, or a number of instances, changes nothing for
         // the copies that run.
         let differs = entry.settings.iter().any(|c| {

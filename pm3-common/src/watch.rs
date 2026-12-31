@@ -147,7 +147,7 @@ impl Tier {
         format!(
             "tier \"{}\" keep=\"{}\"",
             short_duration(self.step_s as u64 * 1000),
-            short_duration(self.keep_s * 1000)
+            keep_text(self.keep_s)
         )
     }
 
@@ -156,8 +156,17 @@ impl Tier {
         format!(
             "{}/{}",
             short_duration(self.step_s as u64 * 1000),
-            short_duration(self.keep_s * 1000)
+            keep_text(self.keep_s)
         )
+    }
+}
+
+/// `24h` rather than `1d`; `30d` from two days up.
+fn keep_text(secs: u64) -> String {
+    if secs <= 86_400 && secs.is_multiple_of(3600) {
+        format!("{}h", secs / 3600)
+    } else {
+        short_duration(secs * 1000)
     }
 }
 
@@ -224,7 +233,7 @@ pub fn validate_tiers(tiers: &[Tier]) -> Result<(), String> {
             if t.keep_s <= prev.keep_s {
                 return Err(format!(
                     "tier {name}: each tier must keep longer than the one before ({})",
-                    short_duration(prev.keep_s * 1000)
+                    keep_text(prev.keep_s)
                 ));
             }
             if prev.keep_s < t.step_s as u64 {
@@ -766,6 +775,10 @@ alerts {
             ("alerts { restarts 5 }", "needs in="),
             ("metrics { otlp \"otel:4318\" }", "http(s)://"),
             ("metrics { tier \"1m\" }", "needs keep="),
+            (
+                "metrics { tier \"1s\" keep=\"1d\"; tier \"1m\" keep=\"1d\" }",
+                "1m/24h",
+            ),
             (
                 "metrics { tier \"1m\" keep=\"90s\" }",
                 "whole number of steps",

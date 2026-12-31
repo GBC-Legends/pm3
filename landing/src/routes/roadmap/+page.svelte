@@ -36,7 +36,7 @@
 			Where PM3 is, and where it is going.
 		</h1>
 		<p class="mt-4 max-w-2xl text-lg text-ink-200">
-			No dates, just order. 0.8.0 is out: databases in the project file with their backups and updates, alerts, and metrics for Prometheus and OpenTelemetry. Next is 0.8.1, a year of metrics.
+			No dates, just order. 0.8.1 is out: a year of metrics for every process and for the server, after 0.8.0 brought databases with their backups, alerts and metrics export. Next is 0.8.2, MongoDB.
 		</p>
 		<div class="mt-8 max-w-2xl">
 			<div class="flex h-2 overflow-hidden rounded-full bg-ink-700">
