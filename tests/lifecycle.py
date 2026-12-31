@@ -28,6 +28,8 @@ parser.add_argument('--daemon', required=True)
 parser.add_argument('tests', nargs='*', help='e.g. Lifecycle.test_apply_dry_run_changes_nothing')
 options = parser.parse_args()
 CLI, DAEMON = str(Path(options.cli).resolve()), str(Path(options.daemon).resolve())
+# metrics.pm3m with the default tiers: header, 1s/24h (10 B a point), 1m/30d and 15m/400d (18 B).
+DEFAULT_METRICS_FILE = 64 + 86400 * 10 + 43200 * 18 + 38400 * 18
 
 APP = r'''
 import json, os, pathlib, signal, subprocess, sys, time
@@ -493,9 +495,9 @@ class Lifecycle(unittest.TestCase):
         self.start_app()
         metrics = self.home/'.pm3/processes/probe/metrics.pm3m'
         self.wait_for(lambda: metrics.exists())
-        # A fixed-size columnar ring: 16-byte header + 24 h of (u32, u16, u32).
-        self.assertEqual(metrics.stat().st_size, 16 + 86400 * 10)
-        self.assertEqual(metrics.read_bytes()[:5], b'PM3M\x01')
+        # A fixed-size file of three tiers (version 2).
+        self.assertEqual(metrics.stat().st_size, DEFAULT_METRICS_FILE)
+        self.assertEqual(metrics.read_bytes()[:6], b'PM3M\x02\x03')
         self.wait_for(lambda: re.search(r'│ \d\d:\d\d:\d\d +│', self.cli('metrics', 'probe')), timeout=10)
         with (self.home/'logs.out').open('w') as sink:
             logs = subprocess.Popen([CLI, 'logs', 'probe'], env=self.env, cwd=self.home,
@@ -677,6 +679,99 @@ else:
         self.assertIn('kill-timeout "3s"', (self.home/'.pm3/configs/web.kdl').read_text())
         env = (self.home/'.pm3/processes/web/.env').read_text()
         self.assertNotIn('PM2_HOME', env)
+
+    # --- metrics history ---
+
+    def v1_metrics(self, points):
+        """A metrics file as pm3 0.3 to 0.8.0 wrote it: a day of seconds in three columns."""
+        import struct
+        ts, cpu, mem = bytearray(86400 * 4), bytearray(86400 * 2), bytearray(86400 * 4)
+        for t, c, m in points:
+            slot = t % 86400
+            struct.pack_into('<I', ts, slot * 4, t)
+            struct.pack_into('<H', cpu, slot * 2, c)
+            struct.pack_into('<I', mem, slot * 4, m)
+        return b'PM3M\x01\x00\x00\x00' + struct.pack('<II', 86400, 1) + bytes(ts) + bytes(cpu) + bytes(mem)
+
+    def metrics_json(self, *args):
+        return json.loads(self.cli('--json', 'metrics', *args))
+
+    def test_metrics_of_0_8_0_and_of_other_tiers_are_rebuilt_without_loss(self):
+        self.start_app()
+        metrics = self.home/'.pm3/processes/probe/metrics.pm3m'
+        self.wait_for(lambda: metrics.exists())
+        self.cli('save')
+        self.stop_daemon()
+        # Two hours of 25.0% and 300 MiB, as 0.8.0 kept them, up to a minute before `now`.
+        now = int(time.time()) // 900 * 900
+        metrics.write_bytes(self.v1_metrics((t, 250, 300 << 10) for t in range(now - 7200, now - 60)))
+        self.start_daemon()
+        self.wait_for(lambda: metrics.read_bytes()[:6] == b'PM3M\x02\x03')
+        self.assertEqual(metrics.stat().st_size, DEFAULT_METRICS_FILE)
+        self.assertIn('metrics of probe: the 0.8.0 layout (1s/24h) -> 1s/24h, 1m/30d, 15m/400d',
+                      self.daemon_log())
+        planted = lambda p, step: now - 7200 <= p['ts'] < now - step  # noqa: E731
+        minutes = [p for p in self.metrics_json('probe', '--since', '3h', '--step', '1m') if planted(p, 60)]
+        self.assertEqual(len(minutes), 119)
+        self.assertTrue(all(p['step'] == 60 and p['samples'] == 60 and p['cpu_percent'] == 25.0
+                            and p['cpu_max_percent'] == 25.0 and p['mem_bytes'] == 300 << 20
+                            for p in minutes), minutes[:3])
+        seconds = self.metrics_json('probe', '--since', '3h', '--step', '1s')
+        self.assertEqual(len([p for p in seconds if planted(p, 0)]), 7140)
+        # Seconds for an hour and 5-minute points: rebuilt from what the file has.
+        (self.home/'.pm3/pm3.kdl').write_text('metrics {\n    tier "1s" keep="1h"\n    tier "5m" keep="2d"\n}\n')
+        self.stop_daemon()
+        self.start_daemon()
+        self.wait_for(lambda: metrics.stat().st_size == 64 + 3600 * 10 + 576 * 18)
+        fives = [p for p in self.metrics_json('probe', '--since', '3h', '--step', '5m') if planted(p, 300)]
+        self.assertEqual(len(fives), 23)
+        self.assertTrue(all(p['step'] == 300 and p['samples'] == 300 and p['cpu_max_percent'] == 25.0
+                            for p in fives), fives[:3])
+        # A table over 30 days: points of 12 hours, with dates.
+        table = self.cli('metrics', 'probe', '--since', '30d')
+        self.assertIn('CPU MAX', table)
+        self.assertRegex(table, r'│ \d\d-\d\d \d\d:\d\d +│')
+        self.assertIn('points of 12h', table)
+
+    def test_the_server_has_its_own_history(self):
+        server = self.home/'.pm3/server/metrics.pm3m'
+        self.wait_for(lambda: server.exists(), timeout=10)
+        self.wait_for(lambda: len(self.metrics_json('--server', '--since', '30')) >= 2, timeout=10)
+        last = self.metrics_json('--server', '--since', '30')[-1]
+        self.assertGreater(last['mem_bytes'], 0)
+        self.assertLessEqual(last['cpu_percent'], 100.0)
+        self.assertIn('server, CPU of all cores', self.cli('metrics', '--server', '--since', '1h'))
+        self.start_app()
+        both = self.run_cli('metrics', 'probe', '--server')
+        self.assertNotEqual(both.returncode, 0)
+        bad = self.run_cli('metrics', 'probe', '--since', 'soon')
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn('--since', bad.stderr + bad.stdout)
+
+    def test_an_entity_keeps_its_own_tiers_and_a_change_does_not_restart_it(self):
+        project = self.project()
+        self.write_infra(project, 'project "shop"\n', self.block('api', metrics='{ tier "1s" keep="2h" }'))
+        first = self.apply(project)
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        metrics = self.home/'.pm3/processes/api/metrics.pm3m'
+        self.wait_for(lambda: metrics.exists() and metrics.stat().st_size == 64 + 7200 * 10)
+        self.wait_for(lambda: self.proc('api')['pid'])
+        pid = self.proc('api')['pid']
+        self.write_infra(project, 'project "shop"\n',
+                         self.block('api', metrics='{ tier "1s" keep="3h"; tier "1h" keep="30d" }'))
+        plan = self.apply(project)
+        self.assertEqual(plan.returncode, 0, plan.stdout + plan.stderr)
+        self.assertIn('not restarted', plan.stdout)
+        self.assertIn('metrics file', plan.stdout)
+        self.wait_for(lambda: metrics.stat().st_size == 64 + 10800 * 10 + 720 * 18)
+        self.assertEqual(self.proc('api')['pid'], pid)
+        self.assertIn('metrics { tier "1s" keep="3h"; tier "1h" keep="30d" }',
+                      (self.home/'.pm3/configs/api.kdl').read_text())
+        # The rules are checked like any other setting.
+        self.write_infra(project, 'project "shop"\n', self.block('api', metrics='{ tier "1m" keep="90s" }'))
+        bad = self.run_cli('check', str(project/'infra.pm3.kdl'))
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn('whole number of steps', bad.stdout + bad.stderr)
 
     # --- infra.pm3.kdl ---
 
@@ -1691,6 +1786,7 @@ else:
                 return ''
         self.wait_for(lambda: 'name="probe"' in scrape(), timeout=20)
         self.assertRegex(scrape(), r'pm3_up\{[^}]*name="probe"[^}]*\} 1')
+        self.assertRegex(scrape(), r'pm3_server_memory_bytes\{kind="total"\} [1-9]')
 
     def test_schema_explain_and_check_problems_for_tools(self):
         schema = json.loads(self.cli('--json', 'schema'))

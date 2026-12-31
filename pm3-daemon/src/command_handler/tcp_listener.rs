@@ -42,6 +42,8 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Log replies queued for one reader, at most 8 KiB each.
 const STREAM_QUEUE_LEN: usize = 16;
 const WARN_EVERY: Duration = Duration::from_secs(60);
+/// Points one `metrics` reply holds at most.
+const MAX_METRIC_POINTS: u64 = 100_000;
 
 pub(crate) struct TcpCommandHandler {
     listener: TcpListener,
@@ -453,16 +455,39 @@ impl TcpCommandHandler {
                 .map_err(|_| anyhow::anyhow!("daemon is shutting down"))?;
                 Ok(CmdReply::Stream(reply_rx))
             }
-            // "<n>\n<ts> <cpu_x10> <mem_kib>\n..."
-            Command::Metrics { id, since } => {
-                let points = MetricsService::history(id, since).await?;
-                let mut out = String::with_capacity(16 + points.len() * 24);
-                out.push_str(&points.len().to_string());
-                for p in points {
-                    out.push_str(&format!("\n{} {} {}", p.ts, p.cpu_x10, p.mem_kib));
-                }
-                Ok(CmdReply::One(out))
+            Command::Metrics {
+                id,
+                since,
+                until,
+                step,
+            } => {
+                let now = pm3_common::protocol::now_unix_secs() as i64;
+                let until = until.unwrap_or(now).min(now);
+                // At most MAX_METRIC_POINTS points: a longer range gets a longer step.
+                let span = (until - since).max(0) as u64;
+                let step = (step.max(1) as u64)
+                    .max(span.div_ceil(MAX_METRIC_POINTS))
+                    .min(u32::MAX as u64) as u32;
+                let id = id.unwrap_or(crate::metrics::metrics_service::SERVER_ID);
+                let (step, points) = MetricsService::query(id, since, until, step).await?;
+                Ok(CmdReply::One(pm3_common::protocol::render_metrics(
+                    step,
+                    points.into_iter().map(|b| {
+                        [
+                            b.ts,
+                            b.cpu_avg as i64,
+                            b.mem_avg as i64,
+                            b.cpu_max as i64,
+                            b.mem_max as i64,
+                            b.n as i64,
+                        ]
+                    }),
+                )))
             }
+            Command::Server => match crate::metrics::server::snapshot() {
+                Some(snap) => Ok(CmdReply::One(serde_json::to_string(&snap)?)),
+                None => anyhow::bail!("the server has not been sampled yet; try again in a second"),
+            },
         }
     }
 }

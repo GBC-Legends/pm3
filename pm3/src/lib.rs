@@ -67,7 +67,7 @@ pub enum Commands {
     List(ListArgs),
     /// Show past and live output
     Logs(LogsArgs),
-    /// Show recent CPU/RAM samples for one process
+    /// Show the CPU/RAM history of one process or of the server
     Metrics(MetricsArgs),
     /// Show status, definition, environment names and log files of one process
     #[command(alias = "show")]
@@ -399,11 +399,18 @@ pub struct DescribeArgs {
 
 #[derive(Args, Debug)]
 pub struct MetricsArgs {
-    /// Process id or name
-    pub program: String,
-    /// How far back to read, in seconds (history is kept for 24h)
-    #[arg(long, default_value_t = 60)]
-    pub since: u64,
+    /// Process id or name (none with --server)
+    #[arg(required_unless_present = "server", conflicts_with = "server")]
+    pub program: Option<String>,
+    /// How far back: seconds, or 15m, 1h, 30d, 1y (kept by default: seconds for 24h, minutes for 30d, 15 minutes for 400d)
+    #[arg(long, default_value = "60")]
+    pub since: String,
+    /// One point every: 1s, 1m, 1h (default: about 60 points)
+    #[arg(long)]
+    pub step: Option<String>,
+    /// The server itself: CPU of all cores together, memory in use
+    #[arg(long)]
+    pub server: bool,
 }
 
 #[derive(Args, Debug)]
@@ -885,7 +892,7 @@ fn dispatch(cmd: Commands) -> Result<()> {
             follow: !a.nostream,
             raw: a.raw,
         }),
-        Commands::Metrics(a) => metrics::request_metrics(a.program, a.since),
+        Commands::Metrics(a) => metrics::request_metrics(a.program, a.since, a.step, a.server),
         Commands::Describe(a) => describe::describe_program(a.program),
         Commands::Up(a) => apply::run(apply::ApplyOptions {
             file: a.file,

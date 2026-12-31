@@ -34,7 +34,7 @@ static SNAPSHOT: Mutex<Vec<Sample>> = Mutex::new(Vec::new());
 
 /// Whether anything is exported: the runner takes snapshots only then.
 pub fn wanted() -> bool {
-    !crate::daemon_config::settings().metrics.is_empty()
+    crate::daemon_config::settings().metrics.exports()
 }
 
 pub fn set_snapshot(all: Vec<Sample>) {
@@ -169,6 +169,43 @@ pub fn prometheus_text() -> String {
             .map(|(n, at)| (format!("name=\"{}\"", esc(&n)), at.to_string()))
             .collect(),
     );
+    if let Some(server) = crate::metrics::server::snapshot() {
+        family(
+            "pm3_server_cpu_percent",
+            "gauge",
+            "CPU of the whole server: all cores make 100.",
+            vec![(String::new(), format!("{:.2}", server.cpu_percent))],
+        );
+        family(
+            "pm3_server_memory_bytes",
+            "gauge",
+            "Memory of the server in use (total less available), and its total.",
+            vec![
+                ("kind=\"used\"".into(), server.mem_used.to_string()),
+                ("kind=\"total\"".into(), server.mem_total.to_string()),
+            ],
+        );
+        family(
+            "pm3_server_disk_used_bytes",
+            "gauge",
+            "Used space of each disk of the server.",
+            server
+                .disks
+                .iter()
+                .map(|d| (format!("mount=\"{}\"", esc(&d.mount)), d.used.to_string()))
+                .collect(),
+        );
+        family(
+            "pm3_server_disk_size_bytes",
+            "gauge",
+            "Size of each disk of the server.",
+            server
+                .disks
+                .iter()
+                .map(|d| (format!("mount=\"{}\"", esc(&d.mount)), d.total.to_string()))
+                .collect(),
+        );
+    }
     let notices = crate::notices::active();
     family(
         "pm3_notices",
@@ -232,7 +269,7 @@ fn otlp_json() -> String {
             })
         })
         .collect();
-    let metrics = vec![
+    let mut metrics = vec![
         gauge("pm3.up", "1", &|s| Some((s.up as u8).into())),
         gauge("pm3.cpu", "%", &|s| s.up.then(|| s.cpu.into())),
         gauge("pm3.memory", "By", &|s| s.up.then(|| s.mem.into())),
@@ -243,6 +280,42 @@ fn otlp_json() -> String {
             "sum": { "aggregationTemporality": 2, "isMonotonic": true, "dataPoints": restarts }
         }),
     ];
+    if let Some(server) = crate::metrics::server::snapshot() {
+        let one = |name: &str, unit: &str, v: serde_json::Value| {
+            let mut p = serde_json::json!({ "timeUnixNano": now });
+            if v.is_f64() {
+                p["asDouble"] = v;
+            } else {
+                p["asInt"] = serde_json::Value::String(v.to_string());
+            }
+            serde_json::json!({ "name": name, "unit": unit, "gauge": { "dataPoints": [p] } })
+        };
+        metrics.push(one(
+            "pm3.server.cpu",
+            "%",
+            (server.cpu_percent as f64).into(),
+        ));
+        metrics.push(one("pm3.server.memory.used", "By", server.mem_used.into()));
+        metrics.push(one(
+            "pm3.server.memory.total",
+            "By",
+            server.mem_total.into(),
+        ));
+        let disks: Vec<_> = server
+            .disks
+            .iter()
+            .map(|d| {
+                serde_json::json!({
+                    "attributes": [{"key": "pm3.mount", "value": {"stringValue": d.mount}}],
+                    "timeUnixNano": now,
+                    "asInt": d.used.to_string(),
+                })
+            })
+            .collect();
+        metrics.push(serde_json::json!({
+            "name": "pm3.server.disk.used", "unit": "By", "gauge": { "dataPoints": disks }
+        }));
+    }
     serde_json::json!({
         "resourceMetrics": [{
             "resource": { "attributes": [

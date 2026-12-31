@@ -8,7 +8,7 @@ PM3 is a process manager consisting of a command-line interface (CLI), a daemon 
 
 - `pm3-common/` - Shared Rust crate: wire encryption and PM3 state paths used by the CLI and daemon.
 - `pm3/` - Main CLI application built with Rust. Provides a terminal user interface for managing processes.
-- `pm3-daemon/` - Background daemon service built with Rust. Runs as a server to monitor and control processes, keeping 24h of per-second metrics in a fixed-size columnar file per process. An optional loopback HTTP API is compiled out by default (`--features http-api`).
+- `pm3-daemon/` - Background daemon service built with Rust. Runs as a server to monitor and control processes, keeping a year of metrics in a fixed-size file of tiers per process and for the server. An optional loopback HTTP API is compiled out by default (`--features http-api`).
 - `.github/workflows/` - CI/CD pipelines for building and releasing the project.
 - `install.sh` - Installation script for deploying PM3 on Linux systems.
 
@@ -121,7 +121,7 @@ pm3 stop|restart|delete NAME|ID... | all
 pm3 logs [NAME...]                      # past lines, then follow
 pm3 logs NAME --since 2h --grep error   # search the files and archives
 pm3 describe NAME                       # show
-pm3 metrics NAME --since 300
+pm3 metrics NAME --since 30d             # --step 1h, --server
 pm3 monit                               # full-screen monitor
 pm3 reset NAME|ID... | all              # zero the restart counters
 pm3 save | revive | check               # persistence
@@ -492,24 +492,29 @@ their values), its `.env` and log files.
 ### Metrics
 
 CPU and memory of the whole process tree are sampled every second (one pass
-over `/proc` for all processes) and kept for 24 hours in
-`~/.pm3/processes/NAME/metrics.pm3m`: a fixed-size (864 KiB) columnar ring with
-one column each for timestamps, CPU and memory. A sample overwrites the one from
-the same second a day earlier, so the file never grows and needs no cleanup.
-`pm3 metrics NAME --since 300` prints the last 5 minutes as a table with small
-CPU and memory bars and an average/peak footer; `pm3 monit` draws them.
+over `/proc` for all processes) and kept in tiers in
+`~/.pm3/processes/NAME/metrics.pm3m`: seconds for 24 hours, minutes for 30 days
+and 15 minutes for 400 days, each coarse point with its average, maximum and
+number of samples, in a fixed-size file of 2.3 MB. A point overwrites the one a
+full period earlier, so the file never grows and needs no cleanup. The tiers
+are settings (`metrics { tier "1s" keep="365d" }` in `~/.pm3/pm3.kdl` or in an
+entity), and files of 0.8.0 or of other tiers are rebuilt without losing what
+the new tiers hold. The server's own CPU, memory and disks go to
+`~/.pm3/server/metrics.pm3m` the same way. `pm3 metrics NAME --since 30d`
+prints a table with the peak beside the average; `--server` for the server;
+`pm3 monit` draws them over live, 1 hour, 24 hours, 30 days and a year.
 `pm3 delete` removes the file. Metrics in the SQLite database of 0.2
 (`~/.pm3/metrics.db`) are not carried over; the daemon deletes that file.
 
 #### Metrics store
 
-[`benches/metrics-store`](benches/metrics-store/README.md) measures the ring
+[`benches/metrics-store`](benches/metrics-store/README.md) measures the tiered
 file against the SQLite store of 0.2 on the same workload (WSL2, Debian, ext4).
-Paced like the daemon with 20 processes, the ring file writes 7.7 KB/s to disk
-against 106.6 KB/s for SQLite (652 MB vs 8 996 MB a day, 14× less); replaying a
-day, its batch p99 is 19 µs vs 2 921 µs, and reading the last hour takes 10 µs
-vs 297 µs. It gives up ad-hoc queries, and the 24 h window and 1 s resolution
-are fixed.
+Paced like the daemon with 20 processes, the file writes 4.3 KB/s to disk
+against 106.5 KB/s for SQLite (360 MB vs 8 983 MB a day, 25× less) while it
+keeps a year instead of a day; replaying a day, its batch p99 is 25 µs vs
+3 978 µs, and reading the last hour takes 36 µs vs 328 µs. It gives up ad-hoc
+queries; the tiers are fixed for a file, and a change of tiers rewrites it.
 
 ### Logs
 

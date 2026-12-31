@@ -20,7 +20,7 @@ PM3 has two parts:
 - Restart a process when its whole process tree uses too much memory, or on a cron schedule, and decide how crashes are retried — see [Starting processes](/docs/process-management/start/#automatic-restarts).
 - Give each process its own, isolated set of environment variables — see [Environment variables](/docs/configuration/environment/).
 - Stream logs live, search them and their archives by time and text, and clear them; they are rotated into gzip archives by size — see [Logs](/docs/monitoring/logs/).
-- Watch CPU, memory and logs in a terminal dashboard with [`pm3 monit`](/docs/monitoring/monit/), and read 24 hours of per-second CPU and memory history with [`pm3 metrics`](/docs/reference/cli/#metrics).
+- Watch CPU, memory and logs in a terminal dashboard with [`pm3 monit`](/docs/monitoring/monit/), and read a year of CPU and memory history, of each process and of the server, with [`pm3 metrics`](/docs/reference/cli/#metrics).
 - Save your process list as one KDL file per process, check the files with `pm3 check`, and have them restored at boot — see [Save and revive](/docs/process-management/save-and-revive/).
 - Describe everything a project runs in one short `infra.pm3.kdl`, written for you by `pm3 init`, brought up with `pm3 up` and stopped with `pm3 down`, with a plan of every change first — see [Projects and pm3 up](/docs/process-management/projects/).
 - Run several instances of one program, each on its own port, scale them and reload them one at a time — see [Clusters](/docs/process-management/clusters/).

@@ -87,6 +87,8 @@ type Proc = Conf & {
 	/** CPU and memory (MiB) of the whole process tree. */
 	cpu: number;
 	mem: number;
+	/** Since when (ms) its metrics file has samples; startedAt when absent. */
+	historyFrom?: number;
 	/** Processes in the tree, and the part of the first one. */
 	tree: number;
 	rootShare: number;
@@ -364,6 +366,7 @@ const SCHEMA: { infra: SchemaNode[]; daemon: SchemaNode[] } = {
 		}
 	]
 };
+
 /** The width the demo lays tables out for, like an 80-column terminal. */
 const COLUMNS = 80;
 const MAX_INSTANCES = 1024;
@@ -448,6 +451,76 @@ function parseDuration(v: string): number | undefined {
 	if (!m) return undefined;
 	const n = Number(m[1]);
 	return n * { ms: 1, s: 1000, m: 60000, h: 3600000, d: 86400000 }[(m[2] ?? 's') as 'ms' | 's' | 'm' | 'h' | 'd'];
+}
+
+/** metrics.rs `parse_span`: `90` (seconds), `15m`, `1h30m`, `30d` or `1y` (365 days), in seconds. */
+function parseSpan(text: string): number | string {
+	const v = text.trim();
+	if (/^\d+$/.test(v)) return Number(v);
+	const y = /^(\d+)y$/.exec(v);
+	if (y) return Number(y[1]) * 365 * 86400;
+	// config.rs `parse_duration_ms`
+	const bad = `'${text}' is not a duration; write it like 500ms, 5s, 2m, 1h or 1h30m`;
+	if (/^[\d.]+$/.test(v)) return `'${text}' has no unit; write it like 5s or 500ms`;
+	const parts = v.match(/[\d.]+[^\d.]*/g) ?? [];
+	if (!v || parts.join('') !== v) return bad;
+	let ms = 0;
+	for (const part of parts) {
+		const m = /^(\d+(?:\.\d+)?)(ms|s|m|h|d)$/.exec(part);
+		if (!m) return bad;
+		ms += Number(m[1]) * { ms: 1, s: 1000, m: 60000, h: 3600000, d: 86400000 }[m[2] as 'ms' | 's' | 'm' | 'h' | 'd'];
+	}
+	if (ms < 1000) return `'${text}' is less than a second`;
+	return Math.floor(ms / 1000);
+}
+
+/** ui.rs `fmt_duration`: `45s`, `5m 0s`, `3h 20m`, `30d 0h`. */
+function fmtSpan(s: number) {
+	if (s < 60) return `${s}s`;
+	if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
+	if (s < 86400) return `${Math.floor(s / 3600)}h ${Math.floor(s / 60) % 60}m`;
+	return `${Math.floor(s / 86400)}d ${Math.floor(s / 3600) % 24}h`;
+}
+
+/** watch.rs `short_duration`, in seconds: `1s`, `1m`, `12h`, `146h`. */
+function shortSpan(s: number) {
+	for (const [unit, size] of [['d', 86400], ['h', 3600], ['m', 60]] as const) if (s >= size && s % size === 0) return `${s / size}${unit}`;
+	return `${s}s`;
+}
+
+/** The daemon's metrics tiers by default: 1 s points for 24 h, 1 min for 30 days, 15 min for 400 days. */
+const TIERS = [
+	{ step: 1, keep: 86400 },
+	{ step: 60, keep: 30 * 86400 },
+	{ step: 900, keep: 400 * 86400 }
+];
+
+/**
+ * ring.rs `pick_tier` and `query`: the step a read of the last `span` seconds
+ * gets for `asked` seconds a point. The coarsest tier no coarser than that
+ * which reaches back far enough, else the finest that does, else the one
+ * that keeps longest; then a multiple of that tier's step.
+ */
+function metricsStep(span: number, asked: number) {
+	const reach = TIERS.filter((t) => span < t.keep);
+	const fit = reach.filter((t) => t.step <= Math.max(1, asked)).pop();
+	const base = (fit ?? reach[0] ?? TIERS[TIERS.length - 1]).step;
+	return Math.ceil(Math.max(asked, base) / base) * base;
+}
+
+/** A fixed fraction in [0, 1) for a seed and a second: history reads the same each time. */
+function jitter(seed: number, ts: number) {
+	let h = Math.imul(seed ^ 0x9e3779b9, 0x85ebca6b) ^ Math.imul(ts | 0, 0xc2b2ae35);
+	h = Math.imul(h ^ (h >>> 15), 0x2c1b3c6d);
+	h = Math.imul(h ^ (h >>> 12), 0x297a2d39);
+	return ((h ^ (h >>> 15)) >>> 0) / 4294967296;
+}
+
+/** How busy the day is at `ts` (UTC), from 0.6 at night to 1.4 at 15:00; 1 over whole days. */
+function busy(ts: number, step: number) {
+	if (step >= 86400) return 1;
+	const mid = ts + step / 2;
+	return 1 + 0.4 * Math.cos((2 * Math.PI * ((mid % 86400) - 54000)) / 86400);
 }
 
 /** config.rs `format_duration_ms`: `5s`, `1m30s`, `0s`. */
@@ -830,6 +903,8 @@ export class Pm3Sim {
 		const worker = this.spawn({ kind: 'process', name: 'worker', exec: `${this.cwd}/bin/worker`, args: ['--queue', 'emails'] })[0];
 		for (const p of this.procs) {
 			p.startedAt -= ago + p.id * 60000;
+			// Their metrics go back past the 400 days pm3 keeps.
+			p.historyFrom = Date.now() - 500 * 86400000;
 			p.logs.forEach((l, i) => (l.at = p.startedAt + i * 41000));
 		}
 		// One instance of web and the worker crashed once and were started again.
@@ -1197,7 +1272,7 @@ export class Pm3Sim {
 		}
 		const rest = all.slice(i);
 
-		if (rest[0] === '--version' || rest[0] === '-V') return [line('pm3 0.8.0')];
+		if (rest[0] === '--version' || rest[0] === '-V') return [line('pm3 0.8.1')];
 		if (rest.length === 0 || rest[0] === '--help' || rest[0] === '-h' || rest[0] === 'help') {
 			const sub = rest[0] === 'help' ? rest[1] : undefined;
 			const spec = sub ? findCommand(sub) : undefined;
@@ -1329,7 +1404,8 @@ export class Pm3Sim {
 				}
 				return this.logs(args, opts);
 			case 'metrics':
-				if (args.length !== 1) return args.length ? this.unexpected(spec, args[1]) : this.missingArgs(spec, ['PROGRAM']);
+				if (opts['--server'] && args.length) return this.conflict('--server', '[PROGRAM]');
+				if (!opts['--server'] && args.length !== 1) return args.length ? this.unexpected(spec, args[1]) : this.missingArgs(spec, ['PROGRAM']);
 				return this.metrics(args[0], opts);
 			case 'save':
 				return this.save();
@@ -1364,7 +1440,9 @@ export class Pm3Sim {
 				return this.explainPath(args[0]);
 			case 'monit':
 				return [
-					line(t('pm3 monit opens a full-screen view: the project tree, CPU and memory charts, logs.', 'dim')),
+					line(t('pm3 monit opens a full-screen view: a server row (CPU, memory and disks of the machine),', 'dim')),
+					line(t('the project tree, CPU and memory charts with average and peak, logs.', 'dim')),
+					line(t('t (or 1–5) switches the charts: live, 1h, 24h, 30d, 1y.', 'dim')),
 					line(t('It needs a real terminal — see ', 'dim'), t('/docs/monitoring/monit/', 'brand'))
 				];
 		}
@@ -2784,49 +2862,106 @@ export class Pm3Sim {
 		return out;
 	}
 
-	private metrics(target: string, opts: Record<string, string | true>): Line[] {
-		const p = this.find(target)[0];
-		if (!p) return this.error(this.notFound(target));
-		const since = Math.max(1, Number(opts['--since'] ?? 60) || 60);
-		if (!p.running) return [line(t(`no samples in the last ${since} s (is it running?)`, 'dim'))];
-		const count = Math.min(since, Math.floor((Date.now() - p.startedAt) / 1000));
-		if (count < 1) return [line(t(`no samples in the last ${since} s (it started less than a second ago)`, 'dim'))];
+	/**
+	 * metrics.rs: `pm3 metrics <name|id> | --server [--since D] [--step D]`.
+	 * The history is made up from the live figures, a daily curve and a fixed
+	 * jitter per second, so the same command shows the same past.
+	 */
+	private metrics(target: string | undefined, opts: Record<string, string | true>): Line[] {
+		const server = opts['--server'] === true;
+		const hint = 'write it like 90, 15m, 1h, 30d or 1y';
+		const span = parseSpan(String(opts['--since'] ?? '60'));
+		if (typeof span === 'string') return this.error(report(`--since: ${span}`, [], [hint]));
+		const asked = opts['--step'] === undefined ? Math.max(1, Math.ceil(span / 60)) : parseSpan(String(opts['--step']));
+		if (typeof asked === 'string') return this.error(report(`--step: ${asked}`, [], [hint]));
+		const p = server ? undefined : this.find(target ?? '')[0];
+		if (!server && !p) return this.error(this.notFound(target ?? ''));
 		const now = Math.floor(Date.now() / 1000);
-		const samples = Array.from({ length: count }, (_, i) => ({
-			ts: now - count + 1 + i,
-			cpu: Math.max(0, p.cpu + (Math.random() - 0.5) * 1.5),
-			mem: p.mem + (Math.random() - 0.5) * 0.4
-		}));
-		if (this.json) {
-			return [
-				line(
-					JSON.stringify(samples.slice(-5).map((s) => ({ ts: s.ts, cpu_percent: +s.cpu.toFixed(1), mem_bytes: Math.round(s.mem * MIB) }))) +
-						' …'
-				)
-			];
+		const empty = [line(t(`no samples in the last ${fmtSpan(span)} (is ${server ? 'the server' : 'it'} running?)`, 'dim'))];
+		if (p && !p.running) return empty;
+		const step = metricsStep(span, asked);
+		const fine = step <= 1;
+		const up = this.procs.filter((q) => q.running);
+		// The server: 4 cores and 16 GB, the processes here and the system's own share.
+		const base = p
+			? { seed: p.id * 7919 + (p.instance ?? 0) + 1, cpu: p.cpu, mem: p.mem, from: Math.floor((p.historyFrom ?? p.startedAt) / 1000) }
+			: { seed: 0, cpu: 6 + up.reduce((a, q) => a + q.cpu, 0) / 4, mem: 3300 + up.reduce((a, q) => a + q.mem, 0), from: now - 500 * 86400 };
+		// Longer points hold higher peaks.
+		const spread = Math.min(1, Math.log10(step) / 3);
+		const today = busy(now, 1);
+		const rows: { ts: number; cpu: number; cpuMax: number; mem: number; memMax: number; n: number }[] = [];
+		const hi = Math.floor(now / step) * step;
+		for (let ts = Math.max(Math.floor((now - span) / step), Math.floor(base.from / step)) * step; ts <= hi; ts += step) {
+			const n = Math.min(ts + step - 1, now) - Math.max(ts, base.from) + 1;
+			if (n < 1) continue;
+			const j = (k: number) => jitter(base.seed + k * 1000003, ts + step * 7);
+			const shape = busy(ts, step) / today;
+			let cpu: number, cpuMax: number, mem: number, memMax: number;
+			if (p) {
+				cpu = Math.max(0, base.cpu * shape + (j(0) - 0.5) * (fine ? 1.5 : 0.6));
+				cpuMax = cpu + (base.cpu + 1.5) * (0.5 + 2.5 * j(2)) * spread + (step >= 3600 && j(3) > 0.9 ? 15 + 25 * j(4) : 0);
+				mem = base.mem * (0.95 + 0.05 * shape) + (j(1) - 0.5) * (fine ? 0.4 : base.mem * 0.02);
+				memMax = mem * (1 + (0.02 + 0.1 * j(5)) * spread);
+			} else {
+				cpu = Math.min(100, Math.max(0.5, base.cpu * shape + (j(0) - 0.5) * (fine ? 4 : 1.5)));
+				cpuMax = Math.min(100, cpu + (8 + 30 * j(2)) * spread + (step >= 3600 && j(3) > 0.9 ? 20 + 30 * j(4) : 0));
+				mem = base.mem * (0.85 + 0.15 * shape) + (j(1) - 0.5) * (fine ? 20 : 80);
+				memMax = mem + (150 + 900 * j(5)) * spread;
+			}
+			rows.push({ ts, cpu, cpuMax: fine ? cpu : cpuMax, mem, memMax: fine ? mem : memMax, n });
 		}
-		const maxMem = Math.max(...samples.map((s) => s.mem));
-		const clock = (ts: number) => {
-			const d = ts % 86400;
-			return [Math.floor(d / 3600), Math.floor(d / 60) % 60, d % 60].map((x) => String(x).padStart(2, '0')).join(':');
+		if (!rows.length) return empty;
+		if (this.json) {
+			const json = rows.slice(-5).map((r) => ({
+				ts: r.ts,
+				step,
+				cpu_percent: +r.cpu.toFixed(1),
+				cpu_max_percent: +r.cpuMax.toFixed(1),
+				mem_bytes: Math.round(r.mem * MIB),
+				mem_max_bytes: Math.round(r.memMax * MIB),
+				samples: r.n
+			}));
+			return [line(JSON.stringify(json) + (rows.length > 5 ? ' …' : ''))];
+		}
+		const two = (x: number) => String(x).padStart(2, '0');
+		// HH:MM:SS within a day, MM-DD HH:MM beyond.
+		const at = (ts: number) => {
+			const d = new Date(ts * 1000);
+			const time = `${two(d.getUTCHours())}:${two(d.getUTCMinutes())}`;
+			return span <= 86400 ? `${time}:${two(d.getUTCSeconds())}` : `${two(d.getUTCMonth() + 1)}-${two(d.getUTCDate())} ${time}`;
 		};
+		const [warn, bad] = server ? [70, 90] : [50, 85];
+		const cpuCell = (v: number): GridCell => ({ text: `${v.toFixed(1)}%`, tone: load(v, warn, bad) });
+		const memCell = (v: number): GridCell => ({ text: bytes(v), tone: load(v, 512, 2048) });
+		const columns: GridColumn[] = [{ head: 'TIME (UTC)' }, { head: 'CPU', right: true }];
+		if (!fine) columns.push({ head: 'CPU MAX', right: true });
+		columns.push({ head: 'MEM', right: true });
+		if (!fine) columns.push({ head: 'MEM MAX', right: true });
+		const samples = Math.max(1, rows.reduce((a, r) => a + r.n, 0));
+		const avg = rows.reduce((a, r) => a + r.cpu * r.n, 0) / samples;
+		const peak = Math.max(...rows.map((r) => r.cpuMax));
+		const memAvg = rows.reduce((a, r) => a + r.mem * r.n, 0) / samples;
+		const memPeak = Math.max(...rows.map((r) => r.memMax));
 		const out: Line[] = [];
-		const shown = samples.slice(-10);
-		if (samples.length > shown.length) out.push(line(t(`… ${samples.length - shown.length} earlier rows (the demo shows the last 10)`, 'dim')));
-		const avg = samples.reduce((a, s) => a + s.cpu, 0) / samples.length;
-		const peak = Math.max(...samples.map((s) => s.cpu));
+		const shown = rows.slice(-10);
+		if (rows.length > shown.length) out.push(line(t(`… ${rows.length - shown.length} earlier rows (the demo shows the last 10)`, 'dim')));
 		out.push(
 			...grid(
-				[{ head: 'TIME (UTC)' }, { head: 'CPU', right: true }, { head: 'MEM', right: true }],
-				shown.map((s) => [
-					{ text: clock(s.ts) },
-					{ text: `${s.cpu.toFixed(1)}%`, tone: load(s.cpu, 50, 85) },
-					{ text: bytes(s.mem), tone: load(s.mem, 512, 2048) }
+				columns,
+				shown.map((r) => [
+					{ text: at(r.ts) },
+					cpuCell(r.cpu),
+					...(fine ? [] : [cpuCell(r.cpuMax)]),
+					memCell(r.mem),
+					...(fine ? [] : [memCell(r.memMax)])
 				]),
 				[
-					[t(`${samples.length} samples`, 'dim')],
+					[
+						t(fine ? `${rows.length} samples` : `${rows.length} points of ${shortSpan(step)}`, 'dim'),
+						...(server ? [t(' · server, CPU of all cores', 'dim')] : [])
+					],
 					[t('CPU avg ', 'dim'), t(`${avg.toFixed(1)}%`), t(' peak ', 'dim'), t(`${peak.toFixed(1)}%`)],
-					[t('MEM peak ', 'dim'), t(bytes(maxMem))]
+					[t('MEM avg ', 'dim'), t(bytes(memAvg)), t(' peak ', 'dim'), t(bytes(memPeak))]
 				]
 			)
 		);
@@ -3494,18 +3629,18 @@ export class Pm3Sim {
 			const [major, minor, patch] = m ? [+m[1], +m[2], +(m[3] ?? 0)] : [-1, -1, -1];
 			if (major === 0 && minor < 7) {
 				return this.error(
-					report(`pm3 ${major}.${minor}.${patch} cannot read the files pm3 0.8.0 wrote`, [], [
+					report(`pm3 ${major}.${minor}.${patch} cannot read the files pm3 0.8.1 wrote`, [], [
 						'go back to 0.6 only from a backup of ~/.pm3 taken before the update'
 					])
 				);
 			}
-			if (!((major === 0 && minor === 7 && patch <= 2) || (major === 0 && minor === 8 && patch === 0))) {
+			if (!((major === 0 && minor === 7 && patch <= 2) || (major === 0 && minor === 8 && patch <= 1))) {
 				return this.error(report(`there is no release ${tag}`, [], ['the releases: https://github.com/StegailoDev/pm3/releases']));
 			}
 		}
-		const url = 'https://github.com/StegailoDev/pm3/releases/tag/v0.8.0';
+		const url = 'https://github.com/StegailoDev/pm3/releases/tag/v0.8.1';
 		if (this.json) {
-			return [line(JSON.stringify({ current: '0.8.0', latest: '0.8.0', newer: false, tag: 'v0.8.0', url }))];
+			return [line(JSON.stringify({ current: '0.8.1', latest: '0.8.1', newer: false, tag: 'v0.8.1', url }))];
 		}
 		if (tag !== undefined && !opts['--check']) {
 			return [
@@ -3513,7 +3648,7 @@ export class Pm3Sim {
 				line(t('the demo has no server to install on. See ', 'dim'), t('/docs/getting-started/updating/', 'brand'))
 			];
 		}
-		return [line(t('√', 'ok'), ' pm3 0.8.0 is up to date (the latest release is v0.8.0)')];
+		return [line(t('√', 'ok'), ' pm3 0.8.1 is up to date (the latest release is v0.8.1)')];
 	}
 
 	private completions(args: string[]): Line[] {

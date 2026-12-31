@@ -445,28 +445,28 @@ export const COMMANDS: CommandSpec[] = [
 		name: 'metrics',
 		aliases: [],
 		group: 'Logs and monitoring',
-		summary: 'Print recent CPU and memory samples for one process.',
+		summary: 'Show the CPU/RAM history of one process or of the server.',
 		details:
-			'The daemon records one sample per second for the whole process tree and keeps 24 hours of history in a fixed-size file per process, ~/.pm3/processes/NAME/metrics.pm3m. Prints a table: one row per sample with the time (UTC), CPU and memory, and the average and peak in its last rows.',
+			'The daemon samples the whole process tree once a second and keeps seconds for 24 hours, minutes for 30 days and 15 minutes for 400 days, each point with its average and peak, in ~/.pm3/processes/NAME/metrics.pm3m. Prints a table with the time (UTC), CPU and memory, the peaks for points longer than a second, and the average and peak in its last rows.',
 		args: [
 			{
-				name: 'TARGET',
+				name: 'PROGRAM',
 				kind: 'target',
-				required: true,
+				required: false,
 				placeholder: 'api',
-				help: 'One process name or ID.'
+				help: 'One process name or ID; leave it out with --server.'
 			}
 		],
 		options: [
-			{
-				flag: '--since',
-				value: 'SECS',
-				kind: 'number',
-				placeholder: '300',
-				help: 'How many seconds of history to print. Default 60.'
-			}
+			{ flag: '--since', value: 'SINCE', kind: 'text', placeholder: '1h', help: 'How far back: seconds, or 15m, 1h, 30d, 1y. Default 60.' },
+			{ flag: '--step', value: 'STEP', kind: 'text', placeholder: '1m', help: 'One point every: 1s, 1m, 1h. Default: about 60 points.' },
+			{ flag: '--server', kind: 'flag', help: 'The server itself: CPU of all cores together, memory in use.' }
 		],
-		examples: [{ command: 'pm3 metrics api --since 300', note: 'The last 5 minutes' }],
+		examples: [
+			{ command: 'pm3 metrics api --since 300', note: 'The last 5 minutes, second by second' },
+			{ command: 'pm3 metrics api --since 30d --step 1h', note: 'A month, a point an hour' },
+			{ command: 'pm3 metrics --server --since 30d', note: 'The server over a month' }
+		],
 		docs: '/docs/reference/cli/#metrics'
 	},
 	{

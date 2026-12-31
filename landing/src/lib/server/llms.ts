@@ -23,7 +23,7 @@ Key facts:
 - --json prints machine-readable output for list, describe, metrics, check, import --dry-run and the batch commands; errors become {"ok":false,"error":{"message","details","hints"}}. --timeout sets how long to wait for the daemon, --no-color turns colours off.
 - Batch commands (start, stop, restart, delete, flush, revive) print one line per process and exit with status 1 if any target failed. Errors name what happened, show details and end with hint: lines.
 - Logs are plain files in ~/.pm3/processes/NAME/{stdout,stderr}.log, rotated at 10 MiB (or --max-size MB) into gzip archives stdout.1.log.gz to stdout.5.log.gz.
-- CPU and memory are sampled every second and kept for 24 hours in ~/.pm3/processes/NAME/metrics.pm3m, a fixed-size (864 KiB) columnar file. pm3 metrics NAME --since SECS prints them.
+- CPU and memory are sampled every second and kept in tiers in ~/.pm3/processes/NAME/metrics.pm3m: seconds for 24 hours, minutes for 30 days, 15 minutes for 400 days, each point with its average and peak, in a fixed-size file of 2.3 MB. The tiers are settings (metrics { tier "1s" keep="24h" } in ~/.pm3/pm3.kdl or an entity). The server's own CPU, memory and disks are kept the same way. pm3 metrics NAME --since 30d [--step 1h] and pm3 metrics --server print them.
 - A process that exits on its own is restarted with exponential back-off (100 ms doubling to 15 s). After 15 exits within a second of starting it is marked errored until pm3 restart NAME. Limits are in ~/.pm3/configs/NAME.kdl.
 - Every docs page is also available as Markdown: append .md to the page path without the trailing slash, e.g. ${SITE_URL}/docs/process-management/start.md
 `;

@@ -1,12 +1,12 @@
 ---
 title: Metrics export
 description: CPU, memory, restarts, uptime and backups of every process and database for Prometheus, VictoriaMetrics or any OpenTelemetry collector, free.
-order: 4
+order: 5
 ---
 
 # Metrics export
 
-pm3 keeps 24 hours of per-second CPU and memory of each process for `pm3 metrics` and `pm3 monit`. For dashboards and long-term storage it also gives them out, in three ways set in `~/.pm3/pm3.kdl`:
+pm3 keeps a [year of CPU and memory](/docs/monitoring/metrics-history/) of each process and of the server for `pm3 metrics` and `pm3 monit`. For dashboards and long-term storage it also gives them out, in three ways set in `~/.pm3/pm3.kdl`:
 
 ```kdl
 metrics {
@@ -38,6 +38,9 @@ Series of an entity have `name`, `project` and `kind` labels, and `instance_inde
 | `pm3_restarts_total` | Restarts since it was started. |
 | `pm3_uptime_seconds` | Time since the last start. |
 | `pm3_backup_last_success_timestamp_seconds` | The newest good backup of each database. |
+| `pm3_server_cpu_percent` | CPU of the whole server, all cores together (0 to 100). |
+| `pm3_server_memory_bytes` | Memory of the server: `kind="used"` and `kind="total"`. |
+| `pm3_server_disk_used_bytes`, `pm3_server_disk_size_bytes` | Each disk of the server, by `mount`. |
 | `pm3_notices` | Active notices by level. |
 
 ```yaml

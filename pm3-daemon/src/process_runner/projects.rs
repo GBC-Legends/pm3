@@ -313,7 +313,7 @@ impl ProcessRunner {
         let mut added = Vec::new();
         for k in current..n {
             let p = Arc::new(PmProcess::new_instance(cfg.clone(), first.id, k));
-            if let Err(e) = MetricsService::sync_new_process((p.idx, p.state_name())).await {
+            if let Err(e) = MetricsService::sync_new_process(p.metrics_entry().await).await {
                 eprintln!("[pm3] metrics registration failed: {e}");
             }
             self.processes.push(Arc::clone(&p));

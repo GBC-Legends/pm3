@@ -109,6 +109,7 @@ fn command_name(cmd: &Command) -> &'static str {
         Command::ListPrograms => "list",
         Command::Logs { .. } => "logs",
         Command::Metrics { .. } => "metrics",
+        Command::Server => "server",
         Command::Describe { .. } => "describe",
         Command::Dump => "save",
         Command::Revive => "revive",

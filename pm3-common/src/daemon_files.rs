@@ -232,6 +232,9 @@ impl Settings {
         }
         if !self.metrics.is_empty() {
             out.push_str("metrics {\n");
+            for t in self.metrics.tiers.iter().flatten() {
+                out.push_str(&format!("    {}\n", t.render()));
+            }
             if let Some(a) = &self.metrics.prometheus {
                 out.push_str(&format!("    prometheus {}\n", quote(a)));
             }

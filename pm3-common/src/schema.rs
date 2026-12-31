@@ -70,6 +70,10 @@ impl Node {
         self.since = "0.8.0";
         self
     }
+    const fn new81(mut self) -> Self {
+        self.since = "0.8.1";
+        self
+    }
     const fn kids(mut self, c: &'static [Node]) -> Self {
         self.children = c;
         self
@@ -220,6 +224,23 @@ const USES: Node = n(
 const ALERTS: Node = n("alerts", "", "Rules of its own, over the ones in pm3.kdl.")
     .kids(ALERT_RULES)
     .new8();
+const TIER: Node = n(
+    "tier",
+    "duration",
+    "A tier of the metrics history: a point (average and maximum) every this long, kept keep=. Up to 4, each step a multiple of the one before; listing any replaces the defaults (1s/24h, 1m/30d, 15m/400d).",
+)
+.props(&["keep"])
+.rep()
+.new81()
+.ex("tier \"1s\" keep=\"24h\"");
+const METRICS: Node = n(
+    "metrics",
+    "",
+    "Tiers of its metrics history of its own, over the ones in pm3.kdl.",
+)
+.kids(&[TIER])
+.new81()
+.ex("metrics { tier \"1s\" keep=\"365d\" }");
 
 const RESTART: Node = n(
     "restart",
@@ -269,6 +290,7 @@ const PROCESS: &[Node] = &[
     DEPENDS,
     USES,
     ALERTS,
+    METRICS,
     RESTART,
     MAX_RESTARTS,
     MIN_UPTIME,
@@ -292,6 +314,7 @@ const CLUSTER: &[Node] = &[
     DEPENDS,
     USES,
     ALERTS,
+    METRICS,
     RESTART,
     MAX_RESTARTS,
     MIN_UPTIME,
@@ -325,6 +348,7 @@ const JOB: &[Node] = &[
     DEPENDS,
     USES,
     ALERTS,
+    METRICS,
     n(
         "schedule",
         "cron",
@@ -507,6 +531,7 @@ const DATABASE: &[Node] = &[
     n("log-dir", "string", "Where its logs go.").def("<state>/logs"),
     DEPENDS,
     ALERTS,
+    METRICS,
 ];
 
 /// The blocks of `infra.pm3.kdl`.
@@ -563,10 +588,11 @@ pub const DAEMON: &[Node] = &[
     n(
         "metrics",
         "",
-        "Metrics for Prometheus, VictoriaMetrics or OTLP.",
+        "Tiers of the metrics history; export to Prometheus, VictoriaMetrics or OTLP.",
     )
     .new8()
     .kids(&[
+        TIER,
         n(
             "prometheus",
             "string",

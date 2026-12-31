@@ -750,6 +750,16 @@ impl PmProcess {
 
     /// The name of its files under `~/.pm3/processes` (see
     /// [`PmProcessConfig::state_name`]), for the metrics store.
+    /// What the metrics store keeps of this copy: its file and tiers.
+    pub async fn metrics_entry(&self) -> crate::metrics::metrics_service::Tracked {
+        let own = self.inner.lock().await.config.metrics.clone();
+        crate::metrics::metrics_service::Tracked {
+            id: self.idx,
+            name: self.state_name(),
+            tiers: crate::metrics::metrics_service::ring_tiers(own.as_deref()),
+        }
+    }
+
     pub fn state_name(&self) -> String {
         match self.instance {
             Some(k) if k > 0 => format!("{}/instances/{k}", self.proc_name),

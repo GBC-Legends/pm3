@@ -120,6 +120,9 @@ pub struct ProcessConfig {
     /// Alert rules of its own (`alerts { … }`), over the project's and pm3.kdl's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alerts: Option<crate::watch::AlertRules>,
+    /// Tiers of its metrics history (`metrics { tier … }`), over pm3.kdl's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<Vec<crate::watch::Tier>>,
     /// Which instance of a cluster this copy runs (k = 0..N-1). Set by the
     /// daemon at run time; never saved or sent.
     #[serde(skip)]
@@ -484,6 +487,7 @@ impl ProcessConfig {
             database: None,
             uses: Vec::new(),
             alerts: None,
+            metrics: None,
             instance: None,
         }
     }

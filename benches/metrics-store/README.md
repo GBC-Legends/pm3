@@ -1,28 +1,32 @@
-# Metrics store: ring file vs SQLite
+# Metrics store: tiered file vs SQLite
 
-pm3 keeps 24 hours of CPU/RAM samples per process, one sample a second.
-Up to 0.2 they went to SQLite; since 0.3 each process has a fixed-size
-columnar ring file (`~/.pm3/processes/NAME/metrics.pm3m`, 864 KiB: 86 400
-slots × 10 bytes, slot = `ts % 86400`). This crate measures both on the same
-workload.
+pm3 keeps the CPU/RAM samples of each process, one sample a second. Up to 0.2
+they went to SQLite; from 0.3 each process had a fixed-size ring file of 24 h
+of seconds. Since 0.8.1 that file (`~/.pm3/processes/NAME/metrics.pm3m`, 2.3 MB)
+holds tiers: seconds for 24 h (10 B a point), minutes for 30 days and 15
+minutes for 400 days (18 B a point: average, maximum and count). The slot of a
+point is `ts / step % slots` in its tier. This crate measures it against SQLite
+on the same workload.
 
 - `ring`: the daemon's own code (`pm3-daemon/src/metrics/ring.rs`, included
-  verbatim).
+  verbatim), with the default tiers.
 - `sqlite`: the store of pm3 0.2: WAL, `synchronous=NORMAL`, a `WITHOUT ROWID`
   table keyed by `(process_id, ts)`, one `INSERT OR REPLACE` transaction per
   batch, retention by `DELETE` every 30 minutes, a read-only connection per
-  read.
+  read. It keeps only the 24 h of seconds; the ring keeps a year more.
 
 Each store runs in its own child process; figures come from `/proc/self`
-(CPU, RSS, `write_bytes`) and the files on disk.
+(CPU, RSS, `write_bytes`) and the files on disk. Reads ask for one-second
+points, as SQLite has them.
 
 ```sh
 cargo run --release -- --procs 20 --hours 24      # replay: a day as fast as possible
 cargo run --release -- --procs 20 --realtime 600  # paced like the daemon, side by side
 ```
 
-Run on WSL2 (Debian, ext4, 32 CPUs), December 2026. Point it at a disk with
-`TMPDIR=...`: on tmpfs `write_bytes` stays 0.
+Run on WSL2 (Debian, ext4, 32 CPUs), 31 December 2026, while other builds ran
+(load average 8 to 18): the replay timings of both stores are noisy. Point it
+at a disk with `TMPDIR=...`: on tmpfs `write_bytes` stays 0.
 
 ## Steady state: paced like the daemon (20 processes, 600 s)
 
@@ -33,59 +37,64 @@ checkpoints and index pages.
 
 | | ring | SQLite |
 |---|---:|---:|
-| disk writes | **7.7 KB/s** | 106.6 KB/s |
-| per day | **652 MB** | 8 996 MB |
-| per sample | 396 B | 5 459 B |
-| CPU | 0.17 ms/s | 0.33 ms/s |
+| disk writes | **4.3 KB/s** | 106.5 KB/s |
+| per day | **360 MB** | 8 983 MB |
+| per sample | 218 B | 5 451 B |
+| CPU | 0.15 ms/s | 0.38 ms/s |
 
-**14× less written to disk.**
+**25× less written to disk**, with a year of history instead of a day.
 
 ## Replay: a day of samples as fast as possible
 
 | 20 processes, 24 h | ring | SQLite |
 |---|---:|---:|
-| CPU per batch (20 samples) | **11 µs** | 59 µs |
-| batch latency p50 / p99 | **11 / 19 µs** | 44 / 2 921 µs |
-| total write time | **0.96 s** | 10.9 s |
-| size on disk | **16.5 MB** (10 B/sample) | 36.6 MB (22 B/sample) |
-| read last 60 s, p50 | **1.7 µs** | 35 µs |
-| read last 1 h, p50 | **10 µs** | 297 µs |
-| read last 24 h, p50 | **0.30 ms** | 6.6 ms |
-| peak RSS | 6.8 MB | 8.0 MB |
+| CPU per batch (20 samples) | **6.8 µs** | 121 µs |
+| batch latency p50 / p99 | **4.8 / 25 µs** | 55 / 3 978 µs |
+| total write time | **0.60 s** | 22.5 s |
+| size on disk, allocated | **17.2 MB** (10 B/sample) | 36.6 MB (22 B/sample) |
+| size of the files | 44.5 MB (2.2 MB each, sparse) | 36.6 MB |
+| read last 60 s, p50 | **3.8 µs** | 48 µs |
+| read last 1 h, p50 | **36 µs** | 328 µs |
+| read last 24 h, p50 | **4.3 ms** | 6.9 ms |
+| peak RSS | 8.4 MB | 8.2 MB |
 
 | 20 processes, 48 h (retention working) | ring | SQLite |
 |---|---:|---:|
-| size on disk | **16.5 MB** (fixed) | 37.3 MB |
-| retention cost | **0** (slots are overwritten) | 457 ms of `DELETE` |
+| size on disk, allocated | **17.7 MB** (fixed) | 37.3 MB |
+| retention cost | **0** (slots are overwritten) | 875 ms of `DELETE` |
+| read last 24 h, p50 | **0.98 ms** | 12.0 ms |
 
 | 100 processes, 24 h | ring | SQLite |
 |---|---:|---:|
-| CPU per batch (100 samples) | **56 µs** | 408 µs |
-| batch latency p99 | **106 µs** | 4 542 µs |
-| total write time | **4.8 s** | 70 s |
-| size on disk | **82 MB** | 165 MB |
+| CPU per batch (100 samples) | **41 µs** | 1 150 µs |
+| batch latency p99 | **141 µs** | 20 753 µs |
+| total write time | **3.5 s** | 193 s |
+| size on disk, allocated | **86 MB** | 165 MB |
 
-The replay's `write_bytes` (16 MB vs 8 850 MB) flatters the ring: replayed
+The replay's `write_bytes` (17 MB vs 8 850 MB) flatters the ring: replayed
 that fast, each page is dirtied once before writeback. The paced run above is
 the honest disk figure.
 
 ## Why it wins
 
-The job is narrow: fixed-rate samples, three numbers each, a fixed window,
-reads of recent ranges. A ring file fits it exactly:
+The job is narrow: fixed-rate samples, three numbers each, fixed windows,
+reads of recent ranges. A file of rings fits it exactly:
 
-- **No index.** The slot is `ts % 86400`, so reads and writes are one
-  `pread`/`pwrite` per column at a known offset.
-- **No retention.** New samples overwrite day-old slots; the file never grows
-  and nothing is deleted.
-- **No journal.** A torn write loses at most one sample, which is detected by
-  its timestamp column. SQLite pays for atomic multi-row transactions this data
+- **No index.** The slot is `ts / step % slots`, so reads and writes are one
+  `pread`/`pwrite` at a known offset.
+- **No retention.** New points overwrite old slots; the file never grows and
+  nothing is deleted.
+- **Cheap tiers.** A minute or a quarter is summed in memory and written once
+  when it ends: one write a minute per coarse tier, not one a second. After a
+  restart it is rebuilt from the seconds on disk.
+- **No journal.** A torn write loses at most one point, which is detected by
+  its timestamp. SQLite pays for atomic multi-row transactions this data
   does not need.
-- **Columnar.** A CPU chart reads only the timestamp and CPU columns: 6 of 10
-  bytes per sample.
-- **No dependency.** The daemon dropped SQLite (bundled C) entirely; the
-  binary went from 2.18 to 1.41 MiB with the other 0.3 changes.
+- **Sparse.** The file is sized for a year but takes disk space as it fills:
+  17 MB for 20 processes after a day here.
+- **No dependency.** The daemon dropped SQLite (bundled C) entirely in 0.3.
 
-What it gives up: no ad-hoc queries, a fixed 24 h window and 1 s resolution
-(changing them means a new file version), and 864 KiB allocated per process
-from the first sample.
+What it gives up: no ad-hoc queries, and the tiers are fixed for a file: a
+change of tiers rewrites it (in about 30 ms for a day of seconds). Rows rather
+than the columns of 0.3–0.8.0 make a full day of seconds slower to read
+(1–4 ms here instead of 0.3 ms), the price of one layout for every tier.

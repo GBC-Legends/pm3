@@ -44,6 +44,7 @@ Restarting the service restores your [saved processes](/docs/process-management/
 | --- | --- | --- |
 | `port` | 8046, or a free port | Pins the port the CLI uses to reach the daemon. The daemon only listens on `127.0.0.1`, and `pm3` finds the port through `~/.pm3/daemon.kdl`, so you normally leave this out. The `PM3_PORT` variable of the daemon's environment wins over it. |
 | `env` | none | A block of variables, one per line: `NAME "value"`. See [App defaults](#app-defaults). |
+| `metrics` | three tiers | The tiers of the [metrics history](/docs/monitoring/metrics-history/#settings) (`tier "1s" keep="24h"` lines) and the [export](/docs/monitoring/metrics-export/). |
 
 If a port you set is already in use, the daemon refuses to start and logs the reason to the journal.
 
@@ -85,6 +86,7 @@ The daemon log says `moved ~/.pm3/pm3.env into ~/.pm3/pm3.kdl`. If both files ex
 | `processes/NAME/.env` | The process's environment, all of it. Private (mode 0600). |
 | `processes/NAME/stdout.log`, `stderr.log` | The process's [logs](/docs/monitoring/logs/), with rotated archives `stdout.1.log.gz` … `stdout.5.log.gz` next to them. |
 | `processes/NAME/instances/K/` | The logs and metrics of instance K of a [cluster](/docs/process-management/clusters/), for K from 1. |
-| `processes/NAME/metrics.pm3m` | 24 hours of per-second CPU and memory samples, in a fixed-size file of 864 KiB. |
+| `processes/NAME/metrics.pm3m` | The [metrics history](/docs/monitoring/metrics-history/) of the process: seconds for 24 hours, minutes for 30 days and 15 minutes for 400 days, in a fixed-size file of about 2.3 MB. |
+| `server/metrics.pm3m` | The same history for the server's CPU and memory. |
 
 The `.pm3` directory itself is private to its owner (mode 0700).

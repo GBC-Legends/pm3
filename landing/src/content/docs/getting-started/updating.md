@@ -18,12 +18,12 @@ pm3 update v0.7.1      # a given release
 
 ```text
 $ pm3 update
-▲ Update pm3 0.7.2 → 0.8.0? Every pm3 service on this server restarts; their processes are saved first and started again. [y/N] y
+▲ Update pm3 0.8.0 → 0.8.1? Every pm3 service on this server restarts; their processes are saved first and started again. [y/N] y
 the installer needs root: sudo may ask for your password
 Verified pm3-linux-x86_64.tar.gz (SHA-256).
 Installed pm3-ubuntu.service. Daemon and applications run as ubuntu.
 …
-√ pm3 0.8.0 installed · what changed: https://github.com/StegailoDev/pm3/releases/tag/v0.8.0
+√ pm3 0.8.1 installed · what changed: https://github.com/StegailoDev/pm3/releases/tag/v0.8.1
 ```
 
 `--dry-run` shows the installer command without running it; `--json` with `--check` prints `{"current", "latest", "newer", "tag", "url"}`. Without a terminal, `pm3 update` needs `--yes`.
