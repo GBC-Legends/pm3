@@ -660,6 +660,12 @@ impl ProcessRunner {
                 } else {
                     if w.step.is_some() {
                         p.set_config(w.config.clone()).await;
+                        // New tiers: the store rebuilds its file.
+                        if let Err(e) =
+                            MetricsService::sync_new_process(p.metrics_entry().await).await
+                        {
+                            eprintln!("[pm3] metrics registration failed: {e}");
+                        }
                     }
                     kept.push(p);
                 }
@@ -679,7 +685,7 @@ impl ProcessRunner {
             self.processes
                 .retain(|p| !removed.iter().any(|r| r.idx == p.idx));
             for p in &added {
-                if let Err(e) = MetricsService::sync_new_process((p.idx, p.state_name())).await {
+                if let Err(e) = MetricsService::sync_new_process(p.metrics_entry().await).await {
                     eprintln!("[pm3] metrics registration failed: {e}");
                 }
                 self.processes.push(Arc::clone(p));
@@ -797,11 +803,12 @@ impl ProcessRunner {
         entry.env = env_change(&env_file::read_or_empty(&config.proc_name), &env);
         // Being taken over, or a number of instances, changes nothing for
         // the copies that run.
-        let differs = entry
-            .settings
-            .iter()
-            .any(|c| !matches!(c.setting.as_str(), "infra-file" | "project" | "instances"))
-            || !entry.env.is_empty();
+        let differs = entry.settings.iter().any(|c| {
+            !matches!(
+                c.setting.as_str(),
+                "infra-file" | "project" | "instances" | "metrics"
+            )
+        }) || !entry.env.is_empty();
         let grace = Duration::from_millis(current.kill_timeout_ms);
         let mut stalled = None;
         for copy in &existing {

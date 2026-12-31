@@ -9,6 +9,9 @@
 //! notify "slack" webhook-env="SLACK_URL"
 //! notify "webhook" url-env="HOOK_URL"
 //! metrics {
+//!     tier "1s" keep="24h"
+//!     tier "1m" keep="30d"
+//!     tier "15m" keep="400d"
 //!     prometheus "127.0.0.1:9846"
 //!     otlp "https://otel.example.com:4318" headers-env="OTEL_HEADERS" interval="15s"
 //!     victoria "http://vm.example.com:8428" interval="15s"
@@ -93,8 +96,13 @@ pub struct Push {
 
 pub const DEFAULT_PUSH_INTERVAL_MS: u64 = 15_000;
 
+/// `metrics { }` of `pm3.kdl`: the tiers of the history and the export.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetricsExport {
+    /// The tiers of every entity's history and the server's, unless an
+    /// entity says otherwise; `None`: [`DEFAULT_TIERS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tiers: Option<Vec<Tier>>,
     /// `127.0.0.1:9846`: where `GET /metrics` is served.
     pub prometheus: Option<String>,
     pub otlp: Option<Push>,
@@ -103,8 +111,214 @@ pub struct MetricsExport {
 
 impl MetricsExport {
     pub fn is_empty(&self) -> bool {
-        self.prometheus.is_none() && self.otlp.is_none() && self.victoria.is_none()
+        self.tiers.is_none() && !self.exports()
     }
+
+    /// Whether metrics go anywhere.
+    pub fn exports(&self) -> bool {
+        self.prometheus.is_some() || self.otlp.is_some() || self.victoria.is_some()
+    }
+
+    pub fn tiers(&self) -> &[Tier] {
+        self.tiers.as_deref().unwrap_or(&DEFAULT_TIERS)
+    }
+}
+
+/// One tier of the metrics history: a point (average and maximum) every
+/// `step_s` seconds, kept for `keep_s` seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tier {
+    pub step_s: u32,
+    pub keep_s: u64,
+}
+
+impl Tier {
+    pub const fn slots(&self) -> u64 {
+        self.keep_s / self.step_s as u64
+    }
+
+    /// Bytes it takes in a metrics file: 10 a point at 1 s, 18 above.
+    pub const fn bytes(&self) -> u64 {
+        self.slots() * if self.step_s == 1 { 10 } else { 18 }
+    }
+
+    /// `tier "1s" keep="24h"`.
+    pub fn render(&self) -> String {
+        format!(
+            "tier \"{}\" keep=\"{}\"",
+            short_duration(self.step_s as u64 * 1000),
+            short_duration(self.keep_s * 1000)
+        )
+    }
+
+    /// `1s/24h`.
+    pub fn label(&self) -> String {
+        format!(
+            "{}/{}",
+            short_duration(self.step_s as u64 * 1000),
+            short_duration(self.keep_s * 1000)
+        )
+    }
+}
+
+/// Seconds for a day, minutes for 30 days, 15 minutes for 400 days.
+pub const DEFAULT_TIERS: [Tier; 3] = [
+    Tier {
+        step_s: 1,
+        keep_s: 86_400,
+    },
+    Tier {
+        step_s: 60,
+        keep_s: 30 * 86_400,
+    },
+    Tier {
+        step_s: 900,
+        keep_s: 400 * 86_400,
+    },
+];
+pub const MAX_TIERS: usize = 4;
+/// The largest step: a point counts its seconds in 16 bits.
+pub const MAX_TIER_STEP_S: u32 = 43_200;
+/// Points one tier keeps at most: 400 days of seconds.
+pub const MAX_TIER_POINTS: u64 = 34_560_000;
+/// A metrics file above this size per copy is worth a warning.
+pub const LARGE_METRICS_FILE: u64 = 100 << 20;
+
+/// The size of a metrics file with these tiers.
+pub fn metrics_file_bytes(tiers: &[Tier]) -> u64 {
+    64 + tiers.iter().map(Tier::bytes).sum::<u64>()
+}
+
+/// `1s/24h, 1m/30d, 15m/400d`.
+pub fn tiers_label(tiers: &[Tier]) -> String {
+    tiers.iter().map(Tier::label).collect::<Vec<_>>().join(", ")
+}
+
+/// The rules for a list of tiers.
+pub fn validate_tiers(tiers: &[Tier]) -> Result<(), String> {
+    if tiers.is_empty() || tiers.len() > MAX_TIERS {
+        return Err(format!("metrics takes 1 to {MAX_TIERS} tiers"));
+    }
+    for (i, t) in tiers.iter().enumerate() {
+        let name = t.label();
+        if t.step_s == 0 || t.step_s > MAX_TIER_STEP_S {
+            return Err(format!("tier {name}: the step must be from 1s to 12h"));
+        }
+        if t.keep_s < t.step_s as u64 || !t.keep_s.is_multiple_of(t.step_s as u64) {
+            return Err(format!(
+                "tier {name}: keep= must be a whole number of steps"
+            ));
+        }
+        if t.slots() > MAX_TIER_POINTS {
+            return Err(format!(
+                "tier {name}: at most {MAX_TIER_POINTS} points a tier (400 days of seconds); use a longer step"
+            ));
+        }
+        if let Some(prev) = i.checked_sub(1).map(|p| tiers[p]) {
+            if t.step_s <= prev.step_s || !t.step_s.is_multiple_of(prev.step_s) {
+                return Err(format!(
+                    "tier {name}: each step must be a multiple of the one before ({})",
+                    short_duration(prev.step_s as u64 * 1000)
+                ));
+            }
+            if t.keep_s <= prev.keep_s {
+                return Err(format!(
+                    "tier {name}: each tier must keep longer than the one before ({})",
+                    short_duration(prev.keep_s * 1000)
+                ));
+            }
+            if prev.keep_s < t.step_s as u64 {
+                return Err(format!(
+                    "tier {}: keep at least one step of the next tier ({})",
+                    prev.label(),
+                    short_duration(t.step_s as u64 * 1000)
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One `tier "1m" keep="30d"` line.
+fn parse_tier(ctx: &Ctx, c: &KdlNode) -> Result<Tier, Problem> {
+    let args = ctx.args(c, &["keep"])?;
+    let step = match args.as_slice() {
+        [v] => v.as_string(),
+        _ => None,
+    }
+    .ok_or_else(|| {
+        ctx.err(
+            c,
+            "tier takes a step and keep=, like tier \"1m\" keep=\"30d\"",
+        )
+    })?;
+    let step_ms = parse_duration_ms(step).map_err(|e| ctx.err(c, format!("tier: {e}")))?;
+    let keep_ms = duration_prop(ctx, c, "keep", None)?;
+    if !step_ms.is_multiple_of(1000) || !keep_ms.is_multiple_of(1000) {
+        return Err(ctx.err(c, "tier: whole seconds only"));
+    }
+    let step_s = u32::try_from(step_ms / 1000)
+        .map_err(|_| ctx.err(c, "tier: the step must be from 1s to 12h"))?;
+    Ok(Tier {
+        step_s,
+        keep_s: keep_ms / 1000,
+    })
+}
+
+/// The `tier` lines of a `metrics { }` block, checked; `None` when it has none.
+fn finish_tiers(
+    ctx: &Ctx,
+    node: &KdlNode,
+    tiers: Vec<Tier>,
+    problems: &mut Vec<Problem>,
+) -> Option<Vec<Tier>> {
+    if tiers.is_empty() {
+        return None;
+    }
+    match validate_tiers(&tiers) {
+        Ok(()) => Some(tiers),
+        Err(e) => {
+            problems.push(ctx.err(node, format!("metrics: {e}")));
+            None
+        }
+    }
+}
+
+/// An entity's `metrics { tier … }`.
+pub(crate) fn parse_entity_metrics(ctx: &Ctx, node: &KdlNode) -> Result<Vec<Tier>, Problem> {
+    if !node.entries().is_empty() {
+        return Err(ctx.err(
+            node,
+            "metrics takes a block: metrics { tier \"1s\" keep=\"24h\" }",
+        ));
+    }
+    let mut tiers = Vec::new();
+    for c in node.children().map(|c| c.nodes()).unwrap_or_default() {
+        match c.name().value() {
+            "tier" => tiers.push(parse_tier(ctx, c)?),
+            other => {
+                return Err(ctx.err(
+                    c,
+                    format!(
+                        "an entity's metrics has no '{other}'; it has: tier (the export is set in pm3.kdl)"
+                    ),
+                ));
+            }
+        }
+    }
+    let mut problems = Vec::new();
+    match finish_tiers(ctx, node, tiers, &mut problems) {
+        Some(t) => Ok(t),
+        None => Err(problems
+            .pop()
+            .unwrap_or_else(|| ctx.err(node, "metrics { } needs at least one tier"))),
+    }
+}
+
+/// `metrics { tier "1s" keep="365d"; tier "15m" keep="400d" }`, on one line.
+pub fn render_entity_metrics(tiers: &[Tier]) -> String {
+    let inner: Vec<String> = tiers.iter().map(Tier::render).collect();
+    format!("{{ {} }}", inner.join("; "))
 }
 
 /// Alert rules of the daemon, a project or one entity.
@@ -404,10 +618,12 @@ pub(crate) fn parse_metrics(
     problems: &mut Vec<Problem>,
 ) -> MetricsExport {
     let mut m = MetricsExport::default();
+    let mut tiers = Vec::new();
     for c in node.children().map(|c| c.nodes()).unwrap_or_default() {
         let key = c.name().value();
         let res: Result<(), Problem> = (|| {
             match key {
+                "tier" => tiers.push(parse_tier(ctx, c)?),
                 "prometheus" => {
                     let a = ctx.string(c)?;
                     a.parse::<std::net::SocketAddr>().map_err(|_| {
@@ -460,7 +676,9 @@ pub(crate) fn parse_metrics(
                 other => {
                     return Err(ctx.err(
                         c,
-                        format!("metrics has no '{other}'; it has: prometheus, otlp, victoria"),
+                        format!(
+                            "metrics has no '{other}'; it has: tier, prometheus, otlp, victoria"
+                        ),
                     ));
                 }
             }
@@ -470,6 +688,7 @@ pub(crate) fn parse_metrics(
             problems.push(e);
         }
     }
+    m.tiers = finish_tiers(ctx, node, tiers, problems);
     m
 }
 
@@ -486,6 +705,8 @@ logs-max-total "2G"
 notify "telegram" token-env="TG_TOKEN" chat="-100"
 notify "webhook" url-env="HOOK"
 metrics {
+    tier "1s" keep="365d"
+    tier "1h" keep="400d"
     prometheus "127.0.0.1:9846"
     otlp "https://otel.example.com:4318" headers-env="OTEL_HEADERS" interval="30s"
 }
@@ -504,6 +725,23 @@ alerts {
         assert_eq!(s.notify.len(), 2);
         assert_eq!(s.metrics.prometheus.as_deref(), Some("127.0.0.1:9846"));
         assert_eq!(s.metrics.otlp.as_ref().unwrap().interval_ms, 30_000);
+        assert_eq!(
+            s.metrics.tiers(),
+            [
+                super::Tier {
+                    step_s: 1,
+                    keep_s: 365 * 86_400
+                },
+                super::Tier {
+                    step_s: 3600,
+                    keep_s: 400 * 86_400
+                }
+            ]
+        );
+        assert_eq!(
+            super::metrics_file_bytes(s.metrics.tiers()),
+            64 + 315_360_000 + 9600 * 18
+        );
         assert_eq!(s.alerts.memory, Some((900 << 20, 300_000)));
         assert_eq!(s.alerts.restarts, Some((5, 600_000)));
         assert_eq!(s.alerts.backup_age, Some(26 * 3_600_000));
@@ -527,6 +765,26 @@ alerts {
             ),
             ("alerts { restarts 5 }", "needs in="),
             ("metrics { otlp \"otel:4318\" }", "http(s)://"),
+            ("metrics { tier \"1m\" }", "needs keep="),
+            (
+                "metrics { tier \"1m\" keep=\"90s\" }",
+                "whole number of steps",
+            ),
+            (
+                "metrics { tier \"1m\" keep=\"1d\"; tier \"90s\" keep=\"2d\" }",
+                "multiple of the one before",
+            ),
+            (
+                "metrics { tier \"1s\" keep=\"1d\"; tier \"1m\" keep=\"1d\" }",
+                "keep longer than the one before",
+            ),
+            (
+                "metrics { tier \"1s\" keep=\"500d\" }",
+                "400 days of seconds",
+            ),
+            ("metrics { tier \"1d\" keep=\"1000d\" }", "from 1s to 12h"),
+            ("metrics { tier \"500ms\" keep=\"1h\" }", "whole seconds"),
+            ("metrics { teir \"1s\" keep=\"1h\" }", "it has: tier"),
         ] {
             let e = Settings::parse(bad).unwrap_err();
             let all: Vec<String> = e.iter().map(|p| p.to_string()).collect();

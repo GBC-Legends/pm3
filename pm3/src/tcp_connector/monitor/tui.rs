@@ -1,6 +1,6 @@
 use crate::models::process::ProcessStatus;
 use crate::tcp_connector::{decode_reply_line, open_command_stream, send_command};
-use pm3_common::protocol::{BatchReply, Command, ErrorReport};
+use pm3_common::protocol::{BatchReply, Command, ErrorReport, ServerSnapshot};
 
 use crossterm::{
     event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
@@ -56,7 +56,8 @@ const NAME_COLORS: [Color; 6] = [
 
 const MAX_LOG_ENTRIES: usize = 1000;
 const LOG_BACKLOG_LINES: u64 = 200;
-const HISTORY_POINTS: usize = 30;
+/// The key of the `server` row: the server's own history.
+const SERVER_KEY: u64 = u64::MAX;
 /// Columns that continuation rows of a wrapped log line are indented by.
 const WRAP_INDENT: usize = 2;
 /// How long a flash message stays in the footer.
@@ -64,8 +65,9 @@ const FLASH_OK: Duration = Duration::from_secs(4);
 const FLASH_ERR: Duration = Duration::from_secs(8);
 
 /// Footer hints, most important first; the ones that do not fit are dropped from the end.
-const FOOTER_HINTS: [(&str, &str); 8] = [
+const FOOTER_HINTS: [(&str, &str); 9] = [
     ("?", "help"),
+    ("t", "window"),
     ("/", "filter"),
     ("e", "streams"),
     ("o", "sort"),
@@ -76,14 +78,19 @@ const FOOTER_HINTS: [(&str, &str); 8] = [
 ];
 
 /// Rows of the help overlay: a key column and what it does. An empty key starts a section.
-const HELP_ROWS: [(&str, &str); 20] = [
+const HELP_ROWS: [(&str, &str); 22] = [
     ("", "Processes"),
-    ("↑ k / ↓ j", "select the previous / next process"),
+    (
+        "↑ k / ↓ j",
+        "select the previous / next process (server is the first row)",
+    ),
     ("Enter → ←", "show / hide the instances of a cluster"),
     ("o", "sort: id → cpu → memory → name"),
     ("s", "stop the selected process (asks y/n)"),
     ("r", "restart the selected process (asks y/n)"),
     ("d", "delete the selected process (asks y/n)"),
+    ("t", "charts: live → hour → day → 30 days → year"),
+    ("1 - 5", "charts: live, hour, day, 30 days, year"),
     ("", "Logs"),
     ("/", "filter lines (Enter applies, Esc clears)"),
     ("e", "streams: both → stdout only → stderr only"),
@@ -98,6 +105,86 @@ const HELP_ROWS: [(&str, &str); 20] = [
     ("Esc", "clear the filter, or quit when none"),
     ("q  Ctrl+C", "quit"),
 ];
+
+/// The time the charts cover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Window {
+    /// The last minute, second by second.
+    #[default]
+    Live,
+    Hour,
+    Day,
+    Month,
+    Year,
+}
+
+impl Window {
+    const ALL: [Window; 5] = [
+        Window::Live,
+        Window::Hour,
+        Window::Day,
+        Window::Month,
+        Window::Year,
+    ];
+
+    fn secs(self) -> u64 {
+        match self {
+            Window::Live => 60,
+            Window::Hour => 3600,
+            Window::Day => 86_400,
+            Window::Month => 30 * 86_400,
+            Window::Year => 365 * 86_400,
+        }
+    }
+
+    /// Seconds a point: 60 to 150 points a chart. The daemon reads the
+    /// tier that has them (seconds, minutes, 15 minutes) and groups them.
+    fn step(self) -> u32 {
+        match self {
+            Window::Live => 1,
+            Window::Hour => 30,
+            Window::Day => 600,
+            Window::Month => 6 * 3600,
+            Window::Year => 3 * 86_400,
+        }
+    }
+
+    /// How often the whole window is fetched again; live takes only the
+    /// new seconds every second.
+    fn refresh(self) -> Duration {
+        Duration::from_secs(match self {
+            Window::Live => 1,
+            Window::Hour => 5,
+            Window::Day => 30,
+            Window::Month | Window::Year => 300,
+        })
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Window::Live => "live",
+            Window::Hour => "1h",
+            Window::Day => "24h",
+            Window::Month => "30d",
+            Window::Year => "1y",
+        }
+    }
+
+    fn axis(self) -> [&'static str; 3] {
+        match self {
+            Window::Live => ["-60s", "-30s", "now"],
+            Window::Hour => ["-1h", "-30m", "now"],
+            Window::Day => ["-24h", "-12h", "now"],
+            Window::Month => ["-30d", "-15d", "now"],
+            Window::Year => ["-1y", "-6mo", "now"],
+        }
+    }
+
+    fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|w| *w == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+}
 
 /// Which output streams the log panel shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -650,9 +737,12 @@ impl LogEntry {
 /// off the UI thread, so a slow or stopped daemon never freezes the screen.
 enum Update {
     Status(std::result::Result<Vec<ProcessInfo>, String>),
-    /// New samples of the copies `keys` (summed); `reset` replaces the chart's history.
+    Server(ServerSnapshot),
+    /// New points of the copies `keys` (summed) for `window`; `reset`
+    /// replaces what the charts had.
     Metrics {
         keys: Vec<u64>,
+        window: Window,
         reset: bool,
         points: Vec<MetricPoint>,
     },
@@ -665,13 +755,32 @@ enum Update {
     },
 }
 
-/// (unix seconds, CPU %, memory MiB)
-type MetricPoint = (u64, f64, f64);
+/// One point of a chart: the average and maximum of its step.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct MetricPoint {
+    ts: u64,
+    /// Percent.
+    cpu: f64,
+    cpu_max: f64,
+    /// MiB.
+    mem: f64,
+    mem_max: f64,
+}
 
-/// The copies whose metrics the poller fetches (all of a cluster's, summed),
-/// and a counter that changes with every selection so the poller knows to
-/// fetch the full history again.
-type Selection = Arc<Mutex<(Vec<u64>, u64)>>;
+/// One value of a point: its average or its peak.
+type Measure = fn(&MetricPoint) -> f64;
+
+/// What the poller fetches metrics for.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Sel {
+    /// The copies (all of a cluster's, summed), or [`SERVER_KEY`].
+    keys: Vec<u64>,
+    window: Window,
+    /// Changes with every selection, so the poller fetches the whole window again.
+    generation: u64,
+}
+
+type Selection = Arc<Mutex<Sel>>;
 
 struct Poller {
     selection: Selection,
@@ -682,7 +791,7 @@ struct Poller {
 
 impl Poller {
     fn spawn() -> Self {
-        let selection: Selection = Arc::new(Mutex::new((Vec::new(), 0)));
+        let selection: Selection = Arc::new(Mutex::new(Sel::default()));
         let (wake, wake_rx) = mpsc::channel();
         let (tx, updates) = mpsc::channel();
         let (sel, out) = (Arc::clone(&selection), tx.clone());
@@ -695,11 +804,15 @@ impl Poller {
         }
     }
 
-    fn select(&self, keys: Vec<u64>) {
+    fn select(&self, keys: Vec<u64>, window: Window) {
         if let Ok(mut sel) = self.selection.lock()
-            && sel.0 != keys
+            && (sel.keys != keys || sel.window != window)
         {
-            *sel = (keys, sel.1.wrapping_add(1));
+            *sel = Sel {
+                keys,
+                window,
+                generation: sel.generation.wrapping_add(1),
+            };
         }
         let _ = self.wake.send(());
     }
@@ -732,37 +845,44 @@ impl Poller {
     }
 }
 
-/// Once a second (or when woken): the process list, then only the metric
-/// samples newer than the last one received. Ends when the UI goes away.
+/// Once a second (or when woken): the process list, the server, then the
+/// points of the selected row: live, only the seconds newer than the last
+/// one received; a longer window, all of it again every [`Window::refresh`].
+/// Ends when the UI goes away.
 fn poll_loop(selection: Selection, wake: Receiver<()>, tx: Sender<Update>) {
-    // (copies, selection counter) the history was last fetched for.
-    let mut fetched_for: Option<(Vec<u64>, u64)> = None;
+    // The selection the points were last fetched for, and when.
+    let mut fetched_for: Option<Sel> = None;
+    let mut fetched_at = Instant::now();
     let mut last_ts = 0u64;
     loop {
         let status = fetch_status_snapshot().map_err(|e| e.to_string());
-        let (keys, generation) = selection
-            .lock()
-            .map(|s| s.clone())
-            .unwrap_or((Vec::new(), 0));
-        let running = status.as_ref().is_ok_and(|ps| {
-            ps.iter()
-                .any(|p| keys.contains(&p.key()) && p.status == ProcessStatus::Running)
-        });
         if tx.send(Update::Status(status)).is_err() {
             return;
         }
-
-        if running {
-            let current = Some((keys.clone(), generation));
-            let reset = fetched_for != current;
-            let since = if reset { current_since() } else { last_ts + 1 };
-            if let Ok(points) = fetch_summed_points(&keys, since) {
-                last_ts = points.last().map_or(since.saturating_sub(1), |p| p.0);
-                fetched_for = current;
+        if let Ok(server) = fetch_server()
+            && tx.send(Update::Server(server)).is_err()
+        {
+            return;
+        }
+        let sel = selection.lock().map(|s| s.clone()).unwrap_or_default();
+        let fresh = fetched_for.as_ref() != Some(&sel);
+        if !sel.keys.is_empty() && (fresh || fetched_at.elapsed() >= sel.window.refresh()) {
+            let now = now_secs();
+            let reset = fresh || sel.window != Window::Live;
+            let since = if reset {
+                now.saturating_sub(sel.window.secs())
+            } else {
+                last_ts + 1
+            };
+            if let Ok(points) = fetch_summed_points(&sel.keys, since, sel.window.step()) {
+                last_ts = points.last().map_or(since.saturating_sub(1), |p| p.ts);
+                fetched_at = Instant::now();
+                fetched_for = Some(sel.clone());
                 if (reset || !points.is_empty())
                     && tx
                         .send(Update::Metrics {
-                            keys,
+                            keys: sel.keys,
+                            window: sel.window,
                             reset,
                             points,
                         })
@@ -771,8 +891,6 @@ fn poll_loop(selection: Selection, wake: Receiver<()>, tx: Sender<Update>) {
                     return;
                 }
             }
-        } else {
-            fetched_for = None;
         }
 
         match wake.recv_timeout(Duration::from_secs(1)) {
@@ -815,9 +933,13 @@ struct App {
     connected: bool,
     status_error: Option<String>,
     flash: Option<(String, bool, Instant)>,
-    cpu_history: Vec<(f64, f64)>,
-    mem_history: Vec<(f64, f64)>,
-    tick: f64,
+    /// The points of the selected row in `window`, oldest first.
+    series: Vec<MetricPoint>,
+    window: Window,
+    /// The server as the daemon sees it.
+    server: Option<ServerSnapshot>,
+    /// The list has been shown once: the first process is selected then.
+    placed: bool,
     mode: Mode,
     sort: SortKey,
     stream_view: StreamView,
@@ -847,9 +969,10 @@ impl App {
             connected: false,
             status_error: None,
             flash: None,
-            cpu_history: Vec::new(),
-            mem_history: Vec::new(),
-            tick: 0.0,
+            series: Vec::new(),
+            window: Window::Live,
+            server: None,
+            placed: false,
         }
     }
 
@@ -875,6 +998,9 @@ impl App {
         let Some(key) = self.selected_key() else {
             return Vec::new();
         };
+        if key.id == SERVER_KEY {
+            return vec![SERVER_KEY];
+        }
         match key.instance {
             Some(k) => vec![instance_key(key.id, k)],
             None => self
@@ -937,6 +1063,18 @@ impl App {
     fn rebuild(&mut self) {
         let keep = self.selected_key();
         self.rows = tree_rows(&self.processes, self.sort, &self.expanded);
+        if self.connected {
+            self.rows.insert(0, server_row(self.server.as_ref()));
+        }
+        // At first the first process is selected, not the server.
+        if !self.placed && self.rows.len() > 1 {
+            self.placed = true;
+            if keep.is_none_or(|k| k.id == SERVER_KEY) {
+                self.selected = 1;
+                self.clamp_selection();
+                return;
+            }
+        }
         if let Some(key) = keep {
             let find = |k: RowKey| {
                 self.rows
@@ -1014,17 +1152,19 @@ impl App {
 
     /// The selected process as the target of `kind`, for the y/n prompt.
     fn pending_action(&self, kind: ActionKind) -> Option<PendingAction> {
-        self.selected_row().map(|(key, p, _)| PendingAction {
-            kind,
-            target: key.target(),
-            subject: format!("{} ({})", p.name, key.target()),
-        })
+        self.selected_row()
+            .filter(|(key, _, _)| key.id != SERVER_KEY)
+            .map(|(key, p, _)| PendingAction {
+                kind,
+                target: key.target(),
+                subject: format!("{} ({})", p.name, key.target()),
+            })
     }
 
     fn push_log(&mut self, entry: LogEntry) {
         if self.log_scroll > 0 && self.log_visible(&entry) {
             // Keep the lines the user is reading in place while new output arrives below.
-            let prefix = if self.show_all_logs {
+            let prefix = if self.all_logs() {
                 self.name_column_width() + 1
             } else {
                 0
@@ -1060,9 +1200,27 @@ impl App {
     }
 
     fn clear_metrics(&mut self) {
-        self.cpu_history.clear();
-        self.mem_history.clear();
-        self.tick = 0.0;
+        self.series.clear();
+    }
+
+    /// Shows another time span in the charts.
+    fn set_window(&mut self, window: Window) -> bool {
+        if self.window == window {
+            return false;
+        }
+        self.window = window;
+        self.series.clear();
+        true
+    }
+
+    /// Takes a new look at the server; its row follows.
+    fn apply_server(&mut self, server: ServerSnapshot) {
+        if let Some(Row::Item { key, info, .. }) = self.rows.first_mut()
+            && key.id == SERVER_KEY
+        {
+            **info = server_info(Some(&server));
+        }
+        self.server = Some(server);
     }
 
     fn stop_stream(&mut self) {
@@ -1072,17 +1230,24 @@ impl App {
         self.log_rx = None;
     }
 
+    /// Logs of every process: `a`, or the server row.
+    fn all_logs(&self) -> bool {
+        self.show_all_logs || self.selected_key().is_some_and(|k| k.id == SERVER_KEY)
+    }
+
     fn start_stream_for_current_selection(&mut self) {
         self.stop_stream();
         self.log_scroll = 0;
 
-        let target = if self.show_all_logs {
+        // The server row shows the logs of every process.
+        let all = self.all_logs();
+        let target = if all {
             None
         } else {
             self.selected_key().map(|k| k.target())
         };
 
-        if !self.show_all_logs && target.is_none() {
+        if !all && target.is_none() {
             return;
         }
 
@@ -1106,19 +1271,6 @@ impl App {
             self.push_log(entry);
         }
         any
-    }
-
-    fn push_sample(&mut self, cpu: f64, mem: f64) {
-        self.tick += 1.0;
-        self.cpu_history.push((self.tick, cpu));
-        self.mem_history.push((self.tick, mem));
-
-        if self.cpu_history.len() > HISTORY_POINTS {
-            self.cpu_history.remove(0);
-        }
-        if self.mem_history.len() > HISTORY_POINTS {
-            self.mem_history.remove(0);
-        }
     }
 
     /// Takes a new process list. Returns whether the selected process changed.
@@ -1145,44 +1297,28 @@ impl App {
         if changed {
             self.clear_metrics();
         }
-
-        // A process that is not running gets flat zero samples.
-        if self
-            .selected_process()
-            .is_some_and(|p| !matches!(p.status, ProcessStatus::Running))
-        {
-            if self.cpu_history.is_empty() {
-                self.cpu_history = (0..HISTORY_POINTS).map(|i| (i as f64, 0.0)).collect();
-                self.mem_history = self.cpu_history.clone();
-                self.tick = HISTORY_POINTS as f64;
-            } else {
-                self.push_sample(0.0, 0.0);
-            }
-        }
         changed
     }
 
-    fn apply_metrics(&mut self, keys: Vec<u64>, reset: bool, points: Vec<MetricPoint>) {
-        if self.selected_copies() != keys {
+    fn apply_metrics(
+        &mut self,
+        keys: Vec<u64>,
+        window: Window,
+        reset: bool,
+        points: Vec<MetricPoint>,
+    ) {
+        if self.selected_copies() != keys || self.window != window {
             return;
         }
-        if reset || self.cpu_history.is_empty() {
-            self.cpu_history = points
-                .iter()
-                .enumerate()
-                .map(|(i, p)| (i as f64, p.1))
-                .collect();
-            self.mem_history = points
-                .iter()
-                .enumerate()
-                .map(|(i, p)| (i as f64, p.2))
-                .collect();
-            self.tick = self.cpu_history.len() as f64;
+        if reset {
+            self.series = points;
         } else {
-            for (_, cpu, mem) in points {
-                self.push_sample(cpu, mem);
-            }
+            let last = self.series.last().map_or(0, |p| p.ts);
+            self.series
+                .extend(points.into_iter().filter(|p| p.ts > last));
         }
+        let oldest = now_secs().saturating_sub(window.secs());
+        self.series.retain(|p| p.ts >= oldest);
     }
 }
 
@@ -1227,18 +1363,20 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>) -> Result
             match update {
                 Update::Status(result) => {
                     if app.apply_status(result) {
-                        poller.select(app.selected_copies());
+                        poller.select(app.selected_copies(), app.window);
                         if !app.show_all_logs {
                             app.clear_logs();
                             app.start_stream_for_current_selection();
                         }
                     }
                 }
+                Update::Server(server) => app.apply_server(server),
                 Update::Metrics {
                     keys,
+                    window,
                     reset,
                     points,
-                } => app.apply_metrics(keys, reset, points),
+                } => app.apply_metrics(keys, window, reset, points),
                 Update::Action { text, ok, report } => {
                     app.set_flash(text, ok);
                     if let Some((headline, report)) = report {
@@ -1325,6 +1463,15 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>) -> Result
                 app.mode = Mode::Filter(current.unwrap_or_default());
             }
             KeyCode::Char('e') => app.cycle_stream_view(),
+            KeyCode::Char('t') => {
+                app.set_window(app.window.next());
+                poller.select(app.selected_copies(), app.window);
+            }
+            KeyCode::Char(c @ '1'..='5') => {
+                if app.set_window(Window::ALL[c as usize - '1' as usize]) {
+                    poller.select(app.selected_copies(), app.window);
+                }
+            }
             KeyCode::Char('o') => app.cycle_sort(),
             KeyCode::Up | KeyCode::Char('k') | KeyCode::Down | KeyCode::Char('j') => {
                 let delta = if matches!(key.code, KeyCode::Up | KeyCode::Char('k')) {
@@ -1334,7 +1481,7 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>) -> Result
                 };
                 if app.move_selection(delta) {
                     app.clear_metrics();
-                    poller.select(app.selected_copies());
+                    poller.select(app.selected_copies(), app.window);
                     if !app.show_all_logs {
                         last_selection_change = Instant::now();
                         pending_restart = true;
@@ -1349,7 +1496,7 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>) -> Result
                 };
                 if app.expand(open) {
                     app.clear_metrics();
-                    poller.select(app.selected_copies());
+                    poller.select(app.selected_copies(), app.window);
                     if !app.show_all_logs {
                         last_selection_change = Instant::now();
                         pending_restart = true;
@@ -1379,6 +1526,8 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>) -> Result
                 if let Some(action) = app.pending_action(kind) {
                     app.flash = None;
                     app.mode = Mode::Confirm(action);
+                } else if app.selected_key().is_some_and(|k| k.id == SERVER_KEY) {
+                    app.set_flash("the server row is for watching; select a process", false);
                 }
             }
             _ => {}
@@ -1547,7 +1696,13 @@ fn draw_header(f: &mut ratatui::Frame<'_>, area: Rect, app: &App) {
             .filter(|p| matches!(p.status, ProcessStatus::Running))
             .count();
         let total = app.processes.len();
-        Line::from(vec![
+        let mut spans = server_summary(app.server.as_ref());
+        // Only what fits beside the title.
+        let room = (area.width as usize).saturating_sub(12 + 40);
+        if spans.iter().map(Span::width).sum::<usize>() > room {
+            spans.clear();
+        }
+        spans.extend([
             Span::styled("• ", Style::new().fg(GREEN)),
             Span::styled("daemon connected", Style::new().fg(DIM)),
             Span::styled("   ", Style::new()),
@@ -1556,7 +1711,8 @@ fn draw_header(f: &mut ratatui::Frame<'_>, area: Rect, app: &App) {
                 Style::new().fg(TEXT).add_modifier(Modifier::BOLD),
             ),
             Span::styled(" running ", Style::new().fg(DIM)),
-        ])
+        ]);
+        Line::from(spans)
     }
     .right_aligned();
 
@@ -1713,11 +1869,151 @@ fn draw_process_list(f: &mut ratatui::Frame<'_>, area: Rect, app: &mut App) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
+/// Colour of a disk by the levels of the disk guard.
+fn disk_color(pct: u8, limits: &pm3_common::watch::DiskLimits) -> Color {
+    if pct >= limits.free {
+        RED
+    } else if pct >= limits.warn {
+        AMBER
+    } else {
+        GREEN
+    }
+}
+
+fn load_color(pct: f64) -> Color {
+    if pct >= 90.0 {
+        RED
+    } else if pct >= 70.0 {
+        AMBER
+    } else {
+        GREEN
+    }
+}
+
+/// `cpu 23% · mem 5.1/15.6 GiB · disk 41%  ` for the header.
+fn server_summary(server: Option<&ServerSnapshot>) -> Vec<Span<'static>> {
+    let Some(s) = server else {
+        return Vec::new();
+    };
+    let dim = Style::new().fg(DIM);
+    let cpu = s.cpu_percent as f64;
+    let mem_pct = s.mem_used as f64 * 100.0 / s.mem_total.max(1) as f64;
+    let mut spans = vec![
+        Span::styled("cpu ", dim),
+        Span::styled(format!("{cpu:.0}%"), Style::new().fg(load_color(cpu))),
+        Span::styled(" · mem ", dim),
+        Span::styled(
+            format!(
+                "{}/{}",
+                fmt_mib_short(s.mem_used as f64 / 1048576.0),
+                fmt_mib(s.mem_total as f64 / 1048576.0)
+            ),
+            Style::new().fg(load_color(mem_pct)),
+        ),
+    ];
+    if let Some(d) = s.disks.iter().find(|d| d.home) {
+        spans.push(Span::styled(" · disk ", dim));
+        spans.push(Span::styled(
+            format!("{}%", d.pct),
+            Style::new().fg(disk_color(d.pct, &s.limits)),
+        ));
+    }
+    spans.push(Span::raw("   "));
+    spans
+}
+
+/// `5.1` of `5.1 GiB`, the unit left to the total after it.
+fn fmt_mib_short(mib: f64) -> String {
+    let full = fmt_mib(mib);
+    match full.split_once(' ') {
+        Some((n, "GiB")) => n.to_string(),
+        _ => full,
+    }
+}
+
+/// The server's details: host, CPU, load, memory, swap, uptime, disks.
+fn draw_server_details(f: &mut ratatui::Frame<'_>, area: Rect, app: &App) {
+    let block = panel(title("Server"));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let Some(s) = &app.server else {
+        f.render_widget(
+            Paragraph::new(Span::styled(
+                " waiting for the daemon...",
+                Style::new().fg(DIM),
+            )),
+            inner,
+        );
+        return;
+    };
+    let plain = Style::new().fg(TEXT);
+    let gib = |b: u64| fmt_mib(b as f64 / 1048576.0);
+    let cpu = s.cpu_percent as f64;
+    let mem_pct = s.mem_used as f64 * 100.0 / s.mem_total.max(1) as f64;
+    let mut fields = vec![
+        ("host", s.host.clone(), plain),
+        (
+            "cpu",
+            format!("{cpu:.1}% of {} cores", s.cores),
+            Style::new().fg(load_color(cpu)),
+        ),
+        (
+            "load",
+            format!("{:.2} {:.2} {:.2}", s.load[0], s.load[1], s.load[2]),
+            plain,
+        ),
+        (
+            "memory",
+            format!(
+                "{} of {} ({mem_pct:.0}%)",
+                gib(s.mem_used),
+                gib(s.mem_total)
+            ),
+            Style::new().fg(load_color(mem_pct)),
+        ),
+    ];
+    if s.swap_total > 0 {
+        fields.push((
+            "swap",
+            format!("{} of {}", gib(s.swap_used), gib(s.swap_total)),
+            plain,
+        ));
+    }
+    fields.push(("uptime", fmt_uptime(Some(s.uptime_s)), plain));
+    let rows = inner.height as usize;
+    for d in &s.disks {
+        if fields.len() >= rows {
+            break;
+        }
+        let mark = if d.home { " ~/.pm3" } else { "" };
+        fields.push((
+            "disk",
+            format!("{} {}% of {}{mark}", d.mount, d.pct, gib(d.total)),
+            Style::new().fg(disk_color(d.pct, &s.limits)),
+        ));
+    }
+    let value_width = (inner.width as usize).saturating_sub(10);
+    let lines: Vec<Line> = fields
+        .into_iter()
+        .map(|(name, value, style)| {
+            Line::from(vec![
+                Span::styled(format!(" {name:<9}"), Style::new().fg(DIM)),
+                Span::styled(pad_to(&value, value_width), style),
+            ])
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
 fn draw_details_panel(f: &mut ratatui::Frame<'_>, area: Rect, app: &App) {
     let Some((key, p, copies)) = app.selected_row() else {
         f.render_widget(panel(title("Details")), area);
         return;
     };
+    if key.id == SERVER_KEY {
+        draw_server_details(f, area, app);
+        return;
+    }
 
     let heading = Line::from(vec![
         Span::styled(
@@ -1802,7 +2098,7 @@ fn draw_details_panel(f: &mut ratatui::Frame<'_>, area: Rect, app: &App) {
 }
 
 fn draw_logs_panel(f: &mut ratatui::Frame<'_>, area: Rect, app: &mut App) {
-    let source = if app.show_all_logs {
+    let source = if app.all_logs() {
         "all processes".to_string()
     } else {
         app.selected_process()
@@ -1818,7 +2114,7 @@ fn draw_logs_panel(f: &mut ratatui::Frame<'_>, area: Rect, app: &mut App) {
     app.log_text_width = text_width;
 
     let name_width = app.name_column_width();
-    let prefix_width = if app.show_all_logs { name_width + 1 } else { 0 };
+    let prefix_width = if app.all_logs() { name_width + 1 } else { 0 };
     let body_width = text_width.saturating_sub(prefix_width).max(1);
 
     let mut rows: Vec<Line<'static>> = Vec::new();
@@ -1852,7 +2148,7 @@ fn draw_logs_panel(f: &mut ratatui::Frame<'_>, area: Rect, app: &mut App) {
             }),
         );
 
-        let prefix = if app.show_all_logs {
+        let prefix = if app.all_logs() {
             let id = entry.id.unwrap_or(0);
             let name = entry
                 .id
@@ -1965,7 +2261,7 @@ fn draw_logs_panel(f: &mut ratatui::Frame<'_>, area: Rect, app: &mut App) {
             )
         } else if total > 0 && app.stream_view != StreamView::Both {
             "  Nothing on this stream yet.  e switches streams.".to_string()
-        } else if app.show_all_logs || app.selected_process().is_some() {
+        } else if app.all_logs() || app.selected_process().is_some() {
             "  Waiting for output...".to_string()
         } else {
             "  Nothing selected.".to_string()
@@ -2214,8 +2510,52 @@ fn sanitize_log_text(text: &str) -> String {
     out.trim_end().to_string()
 }
 
-fn chart_block(name: &str, current: String, color: Color) -> Block<'static> {
-    panel(Line::from(vec![
+fn x_axis(window: Window, now: f64) -> Axis<'static> {
+    Axis::default()
+        .bounds([now - window.secs() as f64, now])
+        .style(Style::new().fg(FAINT))
+        .labels(window.axis().map(|l| Span::styled(l, Style::new().fg(DIM))))
+}
+
+/// Runs of points without a gap (a point missing for more than two steps),
+/// as (x, y) for a line each.
+fn runs(
+    points: &[MetricPoint],
+    step: u32,
+    y: impl Fn(&MetricPoint) -> f64,
+) -> Vec<Vec<(f64, f64)>> {
+    let mut out: Vec<Vec<(f64, f64)>> = Vec::new();
+    let mut last: Option<u64> = None;
+    for p in points {
+        if last.is_none_or(|l| p.ts > l + 2 * step.max(1) as u64) {
+            out.push(Vec::new());
+        }
+        if let Some(run) = out.last_mut() {
+            run.push((p.ts as f64, y(p)));
+        }
+        last = Some(p.ts);
+    }
+    out
+}
+
+/// The title of a chart: the value now, and over a longer window its
+/// average and peak.
+fn chart_title(
+    name: &str,
+    app: &App,
+    color: Color,
+    value: impl Fn(&MetricPoint) -> f64,
+    peak: impl Fn(&MetricPoint) -> f64,
+    fmt: impl Fn(f64) -> String,
+) -> Block<'static> {
+    let now = now_secs();
+    let current = app
+        .series
+        .last()
+        .filter(|p| p.ts + 2 * app.window.step() as u64 + 1 >= now)
+        .map(|p| fmt(value(p)))
+        .unwrap_or_default();
+    let mut spans = vec![
         Span::styled(
             format!(" {name} "),
             Style::new().fg(TEXT).add_modifier(Modifier::BOLD),
@@ -2224,108 +2564,142 @@ fn chart_block(name: &str, current: String, color: Color) -> Block<'static> {
             format!("{current} "),
             Style::new().fg(color).add_modifier(Modifier::BOLD),
         ),
-    ]))
+    ];
+    if app.window != Window::Live && !app.series.is_empty() {
+        let avg = app.series.iter().map(&value).sum::<f64>() / app.series.len() as f64;
+        let top = app.series.iter().map(&peak).fold(0.0, f64::max);
+        spans.push(Span::styled(
+            format!("avg {} · max {} ", fmt(avg), fmt(top)),
+            Style::new().fg(DIM),
+        ));
+    }
+    spans.push(Span::styled(
+        format!("{} ", app.window.label()),
+        Style::new().fg(FAINT),
+    ));
+    panel(Line::from(spans))
 }
 
-fn x_axis(min_x: f64, max_x: f64) -> Axis<'static> {
-    Axis::default()
-        .bounds([min_x, max_x])
-        .style(Style::new().fg(FAINT))
-        .labels(
-            [
-                format!("-{HISTORY_POINTS}s"),
-                format!("-{}s", HISTORY_POINTS / 2),
-                "now".to_string(),
-            ]
-            .map(|l| Span::styled(l, Style::new().fg(DIM))),
-        )
+/// A chart of the average (bright) and, over a longer window, the peak of
+/// each point (faint).
+fn draw_series_chart(
+    f: &mut ratatui::Frame<'_>,
+    area: Rect,
+    app: &App,
+    block: Block<'static>,
+    color: Color,
+    (avg, peak): (Measure, Measure),
+    (top, labels): (f64, [String; 3]),
+) {
+    let step = app.window.step();
+    let averages = runs(&app.series, step, avg);
+    let peaks = if app.window == Window::Live {
+        Vec::new()
+    } else {
+        runs(&app.series, step, peak)
+    };
+    let mut sets: Vec<Dataset> = peaks
+        .iter()
+        .map(|run| {
+            Dataset::default()
+                .marker(Marker::Braille)
+                .graph_type(GraphType::Line)
+                .style(Style::new().fg(FAINT))
+                .data(run)
+        })
+        .collect();
+    sets.extend(averages.iter().map(|run| {
+        Dataset::default()
+            .marker(Marker::HalfBlock)
+            .graph_type(GraphType::Line)
+            .style(Style::new().fg(color))
+            .data(run)
+    }));
+    let chart = Chart::new(sets)
+        .block(block)
+        .x_axis(x_axis(app.window, now_secs() as f64))
+        .y_axis(
+            Axis::default()
+                .bounds([0.0, top])
+                .style(Style::new().fg(FAINT))
+                .labels(labels.map(|l| Span::styled(l, Style::new().fg(DIM)))),
+        );
+    f.render_widget(chart, area);
 }
 
-fn x_bounds(data: &[(f64, f64)]) -> (f64, f64) {
-    let max_x = data
-        .last()
-        .map(|(x, _)| *x)
-        .unwrap_or(HISTORY_POINTS as f64);
-    let min_x = (max_x - HISTORY_POINTS as f64).max(0.0);
-    (min_x, max_x)
+fn is_server(app: &App) -> bool {
+    app.selected_key().is_some_and(|k| k.id == SERVER_KEY)
 }
 
 fn draw_cpu_chart(f: &mut ratatui::Frame<'_>, area: Rect, app: &App) {
-    let data = if app.cpu_history.is_empty() {
-        vec![(0.0, 0.0)]
-    } else {
-        app.cpu_history.clone()
+    let shown = |p: &MetricPoint| {
+        if app.window == Window::Live {
+            p.cpu
+        } else {
+            p.cpu_max
+        }
     };
-    let current = app.cpu_history.last().map(|(_, v)| *v);
-
-    let (min_x, max_x) = x_bounds(&data);
-    let max_cpu = data.iter().map(|(_, y)| *y).fold(5.0, f64::max);
-    let cpu_top = round_axis_top(max_cpu * 1.2);
-
-    let chart = Chart::new(vec![
-        Dataset::default()
-            .marker(Marker::HalfBlock)
-            .graph_type(GraphType::Line)
-            .style(Style::new().fg(BRAND))
-            .data(&data),
-    ])
-    .block(chart_block(
-        "CPU",
-        current.map(|v| format!("{v:.1}%")).unwrap_or_default(),
+    let high = app.series.iter().map(shown).fold(5.0, f64::max);
+    // The server's CPU is of all cores together: at most 100%.
+    let top = if is_server(app) {
+        100.0
+    } else {
+        round_axis_top(high * 1.2)
+    };
+    let name = if is_server(app) {
+        "CPU all cores"
+    } else {
+        "CPU"
+    };
+    let block = chart_title(
+        name,
+        app,
         BRAND,
-    ))
-    .x_axis(x_axis(min_x, max_x))
-    .y_axis(
-        Axis::default()
-            .bounds([0.0, cpu_top])
-            .style(Style::new().fg(FAINT))
-            .labels([
-                Span::styled("0%", Style::new().fg(DIM)),
-                Span::styled(format!("{:.0}%", cpu_top / 2.0), Style::new().fg(DIM)),
-                Span::styled(format!("{cpu_top:.0}%"), Style::new().fg(DIM)),
-            ]),
+        |p| p.cpu,
+        |p| p.cpu_max,
+        |v| format!("{v:.1}%"),
     );
-
-    f.render_widget(chart, area);
+    let labels = [
+        "0%".to_string(),
+        format!("{:.0}%", top / 2.0),
+        format!("{top:.0}%"),
+    ];
+    draw_series_chart(
+        f,
+        area,
+        app,
+        block,
+        BRAND,
+        (|p| p.cpu, |p| p.cpu_max),
+        (top, labels),
+    );
 }
 
 fn draw_mem_chart(f: &mut ratatui::Frame<'_>, area: Rect, app: &App) {
-    let data = if app.mem_history.is_empty() {
-        vec![(0.0, 0.0)]
-    } else {
-        app.mem_history.clone()
+    let shown = |p: &MetricPoint| {
+        if app.window == Window::Live {
+            p.mem
+        } else {
+            p.mem_max
+        }
     };
-    let current = app.mem_history.last().map(|(_, v)| *v);
-
-    let (min_x, max_x) = x_bounds(&data);
-    let max_mem = data.iter().map(|(_, y)| *y).fold(50.0, f64::max);
-    let mem_top = round_mem_axis(max_mem * 1.1);
-
-    let chart = Chart::new(vec![
-        Dataset::default()
-            .marker(Marker::HalfBlock)
-            .graph_type(GraphType::Line)
-            .style(Style::new().fg(CYAN))
-            .data(&data),
-    ])
-    .block(chart_block(
-        "RAM",
-        current.map(fmt_mib).unwrap_or_default(),
+    let high = app.series.iter().map(shown).fold(50.0, f64::max);
+    // The server's memory against all of it.
+    let top = match (&app.server, is_server(app)) {
+        (Some(s), true) if s.mem_total > 0 => s.mem_total as f64 / 1048576.0,
+        _ => round_mem_axis(high * 1.1),
+    };
+    let block = chart_title("RAM", app, CYAN, |p| p.mem, |p| p.mem_max, fmt_mib);
+    let labels = ["0".to_string(), fmt_mib(top / 2.0), fmt_mib(top)];
+    draw_series_chart(
+        f,
+        area,
+        app,
+        block,
         CYAN,
-    ))
-    .x_axis(x_axis(min_x, max_x))
-    .y_axis(
-        Axis::default()
-            .bounds([0.0, mem_top])
-            .style(Style::new().fg(FAINT))
-            .labels([
-                Span::styled("0", Style::new().fg(DIM)),
-                Span::styled(fmt_mib(mem_top / 2.0), Style::new().fg(DIM)),
-                Span::styled(fmt_mib(mem_top), Style::new().fg(DIM)),
-            ]),
+        (|p| p.mem, |p| p.mem_max),
+        (top, labels),
     );
-
-    f.render_widget(chart, area);
 }
 
 fn round_axis_top(value: f64) -> f64 {
@@ -2488,57 +2862,97 @@ fn fetch_status_snapshot() -> std::result::Result<Vec<ProcessInfo>, ErrorReport>
 }
 
 fn fetch_metric_points(
-    process_id: u64,
+    key: u64,
     since: u64,
+    step: u32,
 ) -> std::result::Result<Vec<MetricPoint>, ErrorReport> {
     send_command(Command::Metrics {
-        id: process_id,
+        id: (key != SERVER_KEY).then_some(key),
         since: since as i64,
+        until: None,
+        step,
     })
     .map(|reply| parse_metrics(&reply))
 }
 
-/// The samples of every copy in `keys` since `since`, added up per second.
+/// The points of every copy in `keys` since `since`, added up per point.
 fn fetch_summed_points(
     keys: &[u64],
     since: u64,
+    step: u32,
 ) -> std::result::Result<Vec<MetricPoint>, ErrorReport> {
     if let [key] = keys {
-        return fetch_metric_points(*key, since);
+        return fetch_metric_points(*key, since, step);
     }
-    let mut sums: BTreeMap<u64, (f64, f64)> = BTreeMap::new();
+    let mut sums: BTreeMap<u64, MetricPoint> = BTreeMap::new();
     for key in keys {
-        for (ts, cpu, mem) in fetch_metric_points(*key, since)? {
-            let e = sums.entry(ts).or_default();
-            e.0 += cpu;
-            e.1 += mem;
+        for p in fetch_metric_points(*key, since, step)? {
+            let e = sums.entry(p.ts).or_insert(MetricPoint {
+                ts: p.ts,
+                ..MetricPoint::default()
+            });
+            e.cpu += p.cpu;
+            e.cpu_max += p.cpu_max;
+            e.mem += p.mem;
+            e.mem_max += p.mem_max;
         }
     }
-    Ok(sums.into_iter().map(|(ts, (c, m))| (ts, c, m)).collect())
+    Ok(sums.into_values().collect())
 }
 
-/// Parses the daemon's `metrics` reply: a count line, then `<ts> <cpu_x10> <mem_kib>`.
+fn fetch_server() -> std::result::Result<ServerSnapshot, ErrorReport> {
+    let reply = send_command(Command::Server)?;
+    serde_json::from_str(&reply)
+        .map_err(|e| ErrorReport::new("unexpected reply from the daemon").detail("cause", e))
+}
+
+/// The daemon's `metrics` reply as chart points.
 fn parse_metrics(text: &str) -> Vec<MetricPoint> {
-    text.lines()
-        .skip(1)
-        .filter_map(|line| {
-            let mut parts = line.split_ascii_whitespace();
-            let ts = parts.next()?.parse::<u64>().ok()?;
-            let cpu = parts.next()?.parse::<f64>().ok()?;
-            let mem = parts.next()?.parse::<f64>().ok()?;
-            Some((ts, cpu / 10.0, mem / 1024.0))
+    pm3_common::protocol::parse_metrics(text)
+        .1
+        .into_iter()
+        .map(|r| MetricPoint {
+            ts: r.ts.max(0) as u64,
+            cpu: r.cpu_avg,
+            cpu_max: r.cpu_max,
+            mem: r.mem_avg as f64 / 1048576.0,
+            mem_max: r.mem_max as f64 / 1048576.0,
         })
         .collect()
 }
 
-fn current_since() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
+fn now_secs() -> u64 {
+    pm3_common::protocol::now_unix_secs()
+}
 
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-        .saturating_sub(HISTORY_POINTS as u64)
+/// The `server` row's process: CPU and memory of the whole machine.
+fn server_info(server: Option<&ServerSnapshot>) -> ProcessInfo {
+    ProcessInfo {
+        id: SERVER_KEY,
+        name: server
+            .map(|s| format!("server {}", s.host))
+            .unwrap_or_else(|| "server".into())
+            .trim()
+            .to_string(),
+        status: ProcessStatus::Running,
+        uptime: server.map(|s| s.uptime_s),
+        cpu: server.map(|s| s.cpu_percent),
+        mem: server.map(|s| s.mem_used),
+        kind: "server".into(),
+        ..ProcessInfo::default()
+    }
+}
+
+fn server_row(server: Option<&ServerSnapshot>) -> Row {
+    Row::Item {
+        key: RowKey {
+            id: SERVER_KEY,
+            instance: None,
+        },
+        branch: String::new(),
+        info: Box::new(server_info(server)),
+        copies: None,
+    }
 }
 
 /// Parses one `LOG <id> <stream>[@<ms>] <text>` message from the daemon. The text
@@ -2825,9 +3239,62 @@ mod tests {
 
     #[test]
     fn parses_tcp_metrics_reply() {
-        let points = parse_metrics("OK 2\n100 125 2048\n101 7 1024\nbad line\n");
-        assert_eq!(points, vec![(100, 12.5, 2.0), (101, 0.7, 1.0)]);
-        assert!(parse_metrics("OK 0").is_empty());
+        let points =
+            parse_metrics("2 60\n120 125 2048 300 4096 60\n180 7 1024 7 1024 1\nbad line\n");
+        assert_eq!(
+            points,
+            vec![
+                MetricPoint {
+                    ts: 120,
+                    cpu: 12.5,
+                    cpu_max: 30.0,
+                    mem: 2.0,
+                    mem_max: 4.0
+                },
+                MetricPoint {
+                    ts: 180,
+                    cpu: 0.7,
+                    cpu_max: 0.7,
+                    mem: 1.0,
+                    mem_max: 1.0
+                }
+            ]
+        );
+        assert!(parse_metrics("0 1").is_empty());
+    }
+
+    #[test]
+    fn windows_cycle_with_their_steps() {
+        let mut w = Window::Live;
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            seen.push((w.label(), w.secs() / w.step() as u64));
+            w = w.next();
+        }
+        assert_eq!(w, Window::Live);
+        assert_eq!(
+            seen,
+            [
+                ("live", 60),
+                ("1h", 120),
+                ("24h", 144),
+                ("30d", 120),
+                ("1y", 121)
+            ]
+        );
+    }
+
+    #[test]
+    fn gaps_split_the_lines() {
+        let p = |ts| MetricPoint {
+            ts,
+            cpu: ts as f64,
+            ..MetricPoint::default()
+        };
+        let all = [p(100), p(130), p(160), p(400), p(430)];
+        let lines = runs(&all, 30, |p| p.cpu);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[1], [(400.0, 400.0), (430.0, 430.0)]);
     }
 
     #[test]
@@ -2970,10 +3437,17 @@ mod tests {
         // Folded, but the stopped instance shows.
         assert_eq!(
             labels(&app),
-            vec!["# shop 3/4", "├─ api", "└─ web", "   └─ web:1", "scratch"]
+            vec![
+                "server",
+                "# shop 3/4",
+                "├─ api",
+                "└─ web",
+                "   └─ web:1",
+                "scratch"
+            ]
         );
-        // The selection skips the headings.
-        assert_eq!(app.selected, 1);
+        // The server row is first; the first process is selected, past the heading.
+        assert_eq!(app.selected, 2);
         assert!(app.move_selection(1));
         let (key, web, copies) = app.selected_row().unwrap();
         assert_eq!(
@@ -2993,7 +3467,7 @@ mod tests {
         assert!(matches!(action.command(), Command::Restart { targets } if targets == ["2"]));
 
         assert!(!app.expand(Some(true)));
-        assert_eq!(app.rows.len(), 7);
+        assert_eq!(app.rows.len(), 8);
         assert!(app.move_selection(2));
         assert_eq!(
             app.selected_key(),
@@ -3018,7 +3492,7 @@ mod tests {
                 instance: None
             })
         );
-        assert_eq!(app.rows.len(), 5);
+        assert_eq!(app.rows.len(), 6);
         // Past the last entity the selection stays put.
         assert!(app.move_selection(5));
         assert_eq!(
@@ -3032,6 +3506,42 @@ mod tests {
     }
 
     #[test]
+    fn the_server_row_watches_and_acts_on_nothing() {
+        let mut app = App::new();
+        app.apply_status(Ok(vec![process(1, "api", true, 1.0, 10)]));
+        assert_eq!(app.selected_key().map(|k| k.id), Some(1));
+        assert!(app.move_selection(-1));
+        assert_eq!(app.selected_copies(), vec![SERVER_KEY]);
+        assert!(app.pending_action(ActionKind::Restart).is_none());
+        assert!(app.all_logs());
+        app.apply_server(ServerSnapshot {
+            host: "eternal".into(),
+            cores: 8,
+            cpu_percent: 12.5,
+            load: [0.5, 0.4, 0.3],
+            mem_total: 16 << 30,
+            mem_used: 5 << 30,
+            swap_total: 0,
+            swap_used: 0,
+            uptime_s: 3600,
+            disks: Vec::new(),
+            limits: pm3_common::watch::DiskLimits::default(),
+        });
+        let (_, info, _) = app.selected_row().unwrap();
+        assert_eq!(info.name, "server eternal");
+        assert_eq!(info.cpu, Some(12.5));
+        let summary: String = server_summary(app.server.as_ref())
+            .iter()
+            .map(|s| s.content.to_string())
+            .collect();
+        assert_eq!(summary.trim_end(), "cpu 12% · mem 5.0/16 GiB");
+        // A process selected again keeps it: the server stays first.
+        assert!(app.move_selection(1));
+        app.apply_status(Ok(vec![process(1, "api", true, 1.0, 10)]));
+        assert_eq!(app.selected_key().map(|k| k.id), Some(1));
+    }
+
+    #[test]
     fn a_one_entity_project_is_a_plain_row() {
         let mut app = App::new();
         let mut bot = process(4, "bot", true, 1.0, 10);
@@ -3041,7 +3551,7 @@ mod tests {
         app.apply_status(Ok(vec![process(9, "scratch", true, 0.0, 10), bot, bus]));
         let mut got = labels(&app);
         got.sort();
-        assert_eq!(got, vec!["bus_times", "scratch", "solo/bot"]);
+        assert_eq!(got, vec!["bus_times", "scratch", "server", "solo/bot"]);
     }
 
     #[test]
@@ -3117,14 +3627,14 @@ mod tests {
             app.rows
                 .iter()
                 .filter_map(|r| match r {
-                    Row::Item { info, .. } => Some(info.id),
-                    Row::Heading { .. } => None,
+                    Row::Item { info, .. } if info.id != SERVER_KEY => Some(info.id),
+                    _ => None,
                 })
                 .collect::<Vec<_>>()
         };
         assert_eq!(ids(&app), vec![1, 2, 3, 4]);
 
-        app.selected = 2; // web (3)
+        app.selected = 3; // web (3), after the server row
         app.cycle_sort();
         assert_eq!(app.sort, SortKey::Cpu);
         // Busiest first; the stopped process sinks to the bottom despite its stale cpu.

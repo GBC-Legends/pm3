@@ -74,6 +74,7 @@ pub(crate) const COMMON: &[&str] = &[
     "depends-on",
     "uses",
     "alerts",
+    "metrics",
 ];
 /// Restarts: processes and clusters.
 const RESTARTS: &[&str] = &[
@@ -385,6 +386,7 @@ impl Ctx<'_> {
                 }
                 cfg.alerts = Some(rules);
             }
+            "metrics" => cfg.metrics = Some(crate::watch::parse_entity_metrics(self, child)?),
             "on" if self.one(child)?.is_null() => job(cfg).on_up = false,
             "on" => match self.string(child)?.as_str() {
                 "up" => job(cfg).on_up = true,
@@ -804,6 +806,7 @@ const DATABASE_COMMON: &[&str] = &[
     "log-dir",
     "depends-on",
     "alerts",
+    "metrics",
 ];
 /// The children of a `health` block.
 pub(crate) const HEALTH_KEYS: [&str; 12] = [
@@ -1574,6 +1577,7 @@ fn lines_in(cfg: &ProcessConfig, full: bool) -> Vec<(&'static str, String)> {
         out.push(("log-dir", opt(&cfg.log_dir, |p| path_str(p))));
         out.push(("depends-on", list_or_null(&cfg.depends_on)));
         push_alerts(&mut out, cfg);
+        push_metrics(&mut out, cfg);
         out.push(("project", opt(&cfg.project, |p| quote(p))));
         out.push(("infra-file", opt(&cfg.infra_file, |p| path_str(p))));
         return out;
@@ -1611,9 +1615,17 @@ fn lines_in(cfg: &ProcessConfig, full: bool) -> Vec<(&'static str, String)> {
         },
     ));
     push_alerts(&mut out, cfg);
+    push_metrics(&mut out, cfg);
     out.push(("project", opt(&cfg.project, |p| quote(p))));
     out.push(("infra-file", opt(&cfg.infra_file, |p| path_str(p))));
     out
+}
+
+/// `metrics { tier "1s" keep="365d" }`, on one line.
+fn push_metrics(out: &mut Vec<(&'static str, String)>, cfg: &ProcessConfig) {
+    if let Some(t) = &cfg.metrics {
+        out.push(("metrics", crate::watch::render_entity_metrics(t)));
+    }
 }
 
 /// `alerts { memory "900M" for="5m"; restarts 5 in="10m" }`, on one line.

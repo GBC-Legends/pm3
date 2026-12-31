@@ -86,6 +86,7 @@ pub async fn start_application() -> anyhow::Result<()> {
     alerts::start();
     disk::start();
     export::start();
+    metrics::server::start();
     let restore_result = if std::env::var("PM3_RESTORE").as_deref() == Ok("1") {
         pm3_runner.restore().await
     } else {
@@ -146,6 +147,7 @@ pub async fn start_application() -> anyhow::Result<()> {
     };
     metrics_task.abort();
     let _ = metrics_task.await;
+    MetricsService::shutdown().await;
 
     // Report failures only after every cleanup stage has been attempted.
     let mut failure = None;

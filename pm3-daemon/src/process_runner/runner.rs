@@ -170,7 +170,7 @@ fn sub_id() -> String {
 impl ProcessRunner {
     pub fn init(
         subs_sender: mpsc::Sender<LoggingSubscriptionAction>,
-    ) -> (Self, Vec<(u64, String)>) {
+    ) -> (Self, Vec<crate::metrics::metrics_service::Tracked>) {
         let slf = ProcessRunner {
             subs_sender,
             processes: Vec::new(),
@@ -448,7 +448,7 @@ impl ProcessRunner {
         for (cfg, id) in configs.into_iter().zip(ids) {
             let hold = cfg.project.as_ref().is_some_and(|p| broken.contains(p));
             for process in PmProcess::copies(cfg, id) {
-                metrics.push((process.idx, process.state_name()));
+                metrics.push(process.metrics_entry().await);
                 let process = Arc::new(process);
                 if hold {
                     held.push(Arc::clone(&process));
@@ -684,7 +684,7 @@ impl ProcessRunner {
                 }
                 for process in copies {
                     if let Err(e) =
-                        MetricsService::sync_new_process((process.idx, process.state_name())).await
+                        MetricsService::sync_new_process(process.metrics_entry().await).await
                     {
                         eprintln!("[pm3] metrics registration failed: {e}");
                     }
@@ -1165,7 +1165,7 @@ impl ProcessRunner {
         let mut metrics_processes = Vec::new();
         for (cfg, id) in configs.into_iter().zip(ids) {
             for process in PmProcess::copies(cfg, id) {
-                metrics_processes.push((process.idx, process.state_name()));
+                metrics_processes.push(process.metrics_entry().await);
                 self.processes.push(Arc::new(process));
             }
         }

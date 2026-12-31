@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const PROTOCOL_VERSION: u8 = 5;
+pub const PROTOCOL_VERSION: u8 = 6;
 pub const AAD_REQUEST: &[u8] = b"pm3:v4:c2s";
 pub const AAD_REPLY: &[u8] = b"pm3:v4:s2c";
 /// Requests of older CLIs (0.4-0.6, 0.2/0.3 and 0.1), recognised only to tell them to update.
@@ -85,10 +85,20 @@ pub enum Command {
         #[serde(default = "yes")]
         follow: bool,
     },
+    /// Points of one copy's history (`id`), or of the server's (`None`), in
+    /// `[since, until]` (until: now) at about `step` seconds each:
+    /// `<count> <step>`, then `<ts> <cpu_avg> <mem_avg> <cpu_max> <mem_max> <n>`
+    /// a line (CPU percent x 10, memory KiB, n one-second samples).
     Metrics {
-        id: u64,
+        id: Option<u64>,
         since: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<i64>,
+        #[serde(default)]
+        step: u32,
     },
+    /// The server now: `OK <ServerSnapshot>`.
+    Server,
     /// One process in detail: `OK <json>` (see the daemon's `describe`).
     Describe {
         target: String,
@@ -411,6 +421,93 @@ pub fn now_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// The server's CPU, memory and disks, as `pm3 monit` shows them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ServerSnapshot {
+    pub host: String,
+    pub cores: u32,
+    /// Of the whole machine: all cores make 100.
+    pub cpu_percent: f32,
+    /// 1, 5 and 15 minutes.
+    pub load: [f64; 3],
+    pub mem_total: u64,
+    pub mem_used: u64,
+    pub swap_total: u64,
+    pub swap_used: u64,
+    pub uptime_s: u64,
+    /// The disk of `~/.pm3` first.
+    pub disks: Vec<ServerDisk>,
+    /// The levels the disk guard acts at.
+    pub limits: crate::watch::DiskLimits,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ServerDisk {
+    pub mount: String,
+    pub fs: String,
+    pub total: u64,
+    pub used: u64,
+    pub pct: u8,
+    /// `~/.pm3` is on it.
+    pub home: bool,
+}
+
+/// One point of a `metrics` reply.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MetricsRow {
+    pub ts: i64,
+    /// Percent.
+    pub cpu_avg: f64,
+    pub cpu_max: f64,
+    /// Bytes.
+    pub mem_avg: u64,
+    pub mem_max: u64,
+    /// One-second samples in it.
+    pub n: u32,
+}
+
+/// Writes a `metrics` reply.
+pub fn render_metrics(step: u32, rows: impl ExactSizeIterator<Item = [i64; 6]>) -> String {
+    let mut out = format!("{} {step}", rows.len());
+    for r in rows {
+        out.push_str(&format!(
+            "\n{} {} {} {} {} {}",
+            r[0], r[1], r[2], r[3], r[4], r[5]
+        ));
+    }
+    out
+}
+
+/// Reads a `metrics` reply: the step, and the points.
+pub fn parse_metrics(text: &str) -> (u32, Vec<MetricsRow>) {
+    let mut lines = text.lines();
+    let step = lines
+        .next()
+        .and_then(|l| l.split_ascii_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    let rows = lines
+        .filter_map(|line| {
+            let v: Vec<i64> = line
+                .split_ascii_whitespace()
+                .map(|p| p.parse().ok())
+                .collect::<Option<_>>()?;
+            let [ts, cpu, mem, cpu_max, mem_max, n] = v[..] else {
+                return None;
+            };
+            Some(MetricsRow {
+                ts,
+                cpu_avg: cpu as f64 / 10.0,
+                cpu_max: cpu_max as f64 / 10.0,
+                mem_avg: mem.max(0) as u64 * 1024,
+                mem_max: mem_max.max(0) as u64 * 1024,
+                n: n.max(0) as u32,
+            })
+        })
+        .collect();
+    (step, rows)
 }
 
 impl Request {
