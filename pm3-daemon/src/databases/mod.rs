@@ -176,7 +176,7 @@ pub fn base_dir() -> PathBuf {
     if !running_as_root() {
         return home;
     }
-    let base = PathBuf::from("/var/lib/pm3");
+    let base = PathBuf::from(ROOT_BASE);
     if home == Path::new("/root/.pm3") {
         base
     } else {
@@ -436,6 +436,43 @@ fn owner(project: &str, name: &str, home: &Path) -> anyhow::Result<Owner> {
     }
 }
 
+/// pm3's own directories of the root daemon: builds, data and state.
+pub const ROOT_BASE: &str = "/var/lib/pm3";
+
+/// Lets a database's own user pass through pm3's directories on the way to
+/// `to` (its build, its data): each directory from `to` up to
+/// [`ROOT_BASE`] gets `o+x`, never `o+r`. The root daemon runs with
+/// `UMask=0077`, so the directories it makes are 0700 until this opens
+/// them (0711); it runs before every start, which also mends installations
+/// made before it. A path outside [`ROOT_BASE`] is the user's to arrange.
+pub fn open_passage(to: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let base = Path::new(ROOT_BASE);
+        if !running_as_root() || !to.starts_with(base) {
+            return Ok(());
+        }
+        for dir in to.ancestors() {
+            if !dir.starts_with(base) {
+                break;
+            }
+            let meta = std::fs::symlink_metadata(dir)
+                .with_context(|| format!("cannot read {}", dir.display()))?;
+            if !meta.is_dir() {
+                continue;
+            }
+            let mode = meta.permissions().mode() & 0o7777;
+            if mode & 0o011 != 0o011 {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode | 0o011))
+                    .with_context(|| format!("cannot open {} to pass through", dir.display()))?;
+            }
+        }
+    }
+    let _ = to;
+    Ok(())
+}
+
 /// A directory only `owner` reads and writes.
 pub fn private_dir(path: &Path, owner: &Owner) -> anyhow::Result<()> {
     std::fs::create_dir_all(path).with_context(|| format!("cannot create {}", path.display()))?;
@@ -624,6 +661,21 @@ pub async fn prepare(cfg: &ProcessConfig) -> anyhow::Result<Arc<Runtime>> {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| cfg.exec_dir.clone()),
     };
+    // Its own user reaches its build, its data and its state through pm3's
+    // directories (0711), whatever the daemon's umask made them.
+    if rt.owner.switch {
+        if let Some(b) = &rt.build {
+            open_passage(&b.dir)?;
+        }
+        if let Some(parent) = rt.data.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("cannot create {}", parent.display()))?;
+            open_passage(parent)?;
+        }
+        if let Some(parent) = state_dir.parent() {
+            open_passage(parent)?;
+        }
+    }
     // The password applications use.
     let mut secrets = Secrets::read(&state_dir);
     if db.auth {

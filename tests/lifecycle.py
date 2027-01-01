@@ -1751,6 +1751,60 @@ else:
         self.assertEqual(info['listen'][0], '127.0.0.1')
         self.assertEqual(info['backups'][0]['last']['ok'], True)
 
+    @needs_root
+    def test_a_database_user_passes_the_directories_of_a_umask_0077_daemon(self):
+        import hashlib
+        self.db_cleanup('lcum', 'db')
+        base = Path('/var/lib/pm3')
+        instance = base/'instances'/hashlib.sha256(str(self.home/'.pm3').encode()).hexdigest()[:12]
+        # An installation made under the unit's UMask=0077: every directory 0700.
+        closed = [base, base/'instances', base/'engines', base/'engines/postgres']
+        for d in closed:
+            d.mkdir(parents=True, exist_ok=True)
+            os.chmod(d, 0o700)
+        self.stop_daemon()
+        old = os.umask(0o077)
+        try:
+            self.start_daemon()
+        finally:
+            os.umask(old)
+        project = self.project('um')
+        self.write_infra(project, 'project "lcum"\n',
+                         'database "db" {\n    engine "postgres 18"\n}\n',
+                         self.block('api', uses='"db"'))
+        reply = self.apply_json(project)
+        self.assertTrue(reply['ok'], json.dumps(reply))
+        self.wait_runs(project, 'api', 1)
+        self.wait_for(lambda: self.proc('db')['health'] == 'healthy', timeout=60)
+        for d in closed + [instance, instance/'data', instance/'data/lcum', instance/'databases']:
+            self.assertEqual(d.stat().st_mode & 0o011, 0o011, d)
+        # Passing through, never listing.
+        self.assertEqual(instance.stat().st_mode & 0o004, 0, instance)
+
+    def test_up_starts_what_an_earlier_up_left_out_after_a_dependency_failed(self):
+        project = self.project()
+        self.write_infra(project, 'project "shop"\n',
+                         self.job(project, 'migrate', 'sh -c "test -f ready"', schedule='"@daily"'),
+                         self.block('api', depends_on='"migrate"'),
+                         self.block('sim', depends_on='"api"'))
+        reply = self.apply_json(project)
+        self.assertFalse(reply['ok'])
+        self.assertIn('which it depends on, failed', json.dumps(reply))
+        self.assertEqual(self.worker_runs(project, 'api'), [])
+        # The cause is gone; the file is the same. What it describes is brought about.
+        (project/'ready').write_text('')
+        reply = self.apply_json(project)
+        self.assertTrue(reply['ok'], json.dumps(reply))
+        notes = {e['name']: e.get('note') or '' for e in reply['plan']}
+        self.assertIn('will be started', notes['api'])
+        self.assertIn('will be started', notes['sim'])
+        self.wait_runs(project, 'api', 1)
+        self.wait_runs(project, 'sim', 1)
+        self.wait_for(lambda: self.proc('sim')['status'] == 'running')
+        # Once running, nothing more to do.
+        self.assertEqual(set(self.changes(self.apply_json(project)).values()), {'unchanged'})
+        self.assertEqual(len(self.worker_runs(project, 'sim')), 1)
+
     def test_alerts_reach_a_webhook_and_metrics_are_served(self):
         import http.server, threading, urllib.request
         got = []
