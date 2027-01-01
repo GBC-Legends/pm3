@@ -17,7 +17,6 @@ export const ROADMAP_STATUS: Record<RoadmapStatus, { label: string; note: string
 
 /** What each planned release is about. */
 export const RELEASES: { version: string; theme: string }[] = [
-	{ version: '0.8.2', theme: 'MongoDB' },
 	{ version: '0.8.3', theme: 'Windows' },
 	{ version: '0.8.x', theme: 'Databases, further' },
 	{ version: 'Platforms', theme: 'Beyond Linux with systemd' },
@@ -387,12 +386,13 @@ export const ROADMAP: RoadmapItem[] = [
 		body: 'CPU, memory, load and disks of the machine as the first row of monit, with their own year of history, charts over 1 hour to 1 year, and pm3 metrics --server.',
 		tags: ['metrics', 'monit', '0.8.1']
 	},
+
+	// 0.8.2
 	{
-		status: 'planned',
-		release: '0.8.2',
+		status: 'shipped',
 		title: 'MongoDB',
-		body: 'MongoDB as a database engine, with its backups, updates and upgrades.',
-		tags: ['databases']
+		body: 'engine "mongodb 8": the build from MongoDB Inc., run as a replica set of one on loopback, the app user made for you, MONGODB_URI, mongodump backups, minor updates and pm3 db upgrade between series.',
+		tags: ['databases', '0.8.2']
 	},
 	{
 		status: 'planned',

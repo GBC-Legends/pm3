@@ -299,7 +299,7 @@ const SCHEMA: { infra: SchemaNode[]; daemon: SchemaNode[] } = {
 			doc: 'A database pm3 installs, runs, backs up and updates.',
 			example: 'database "db" {\n    engine "postgres 18"\n    backup "0 3 * * *"\n}',
 			children: [
-				{ name: 'engine', type: 'string', doc: 'postgres, mysql, mariadb, valkey or sqlite, with a version: "postgres 18".' },
+				{ name: 'engine', type: 'string', doc: 'postgres, mysql, mariadb, valkey, mongodb or sqlite, with a version: "postgres 18".' },
 				{ name: 'memory', type: 'size', def: '128M or 256M', doc: 'The memory the engine is tuned for.' },
 				{ name: 'extensions', type: 'strings', doc: 'Postgres extensions from PGDG packages: "vector" "postgis".' },
 				{
@@ -1272,7 +1272,7 @@ export class Pm3Sim {
 		}
 		const rest = all.slice(i);
 
-		if (rest[0] === '--version' || rest[0] === '-V') return [line('pm3 0.8.1')];
+		if (rest[0] === '--version' || rest[0] === '-V') return [line('pm3 0.8.2')];
 		if (rest.length === 0 || rest[0] === '--help' || rest[0] === '-h' || rest[0] === 'help') {
 			const sub = rest[0] === 'help' ? rest[1] : undefined;
 			const spec = sub ? findCommand(sub) : undefined;
@@ -3629,18 +3629,18 @@ export class Pm3Sim {
 			const [major, minor, patch] = m ? [+m[1], +m[2], +(m[3] ?? 0)] : [-1, -1, -1];
 			if (major === 0 && minor < 7) {
 				return this.error(
-					report(`pm3 ${major}.${minor}.${patch} cannot read the files pm3 0.8.1 wrote`, [], [
+					report(`pm3 ${major}.${minor}.${patch} cannot read the files pm3 0.8.2 wrote`, [], [
 						'go back to 0.6 only from a backup of ~/.pm3 taken before the update'
 					])
 				);
 			}
-			if (!((major === 0 && minor === 7 && patch <= 2) || (major === 0 && minor === 8 && patch <= 1))) {
+			if (!((major === 0 && minor === 7 && patch <= 2) || (major === 0 && minor === 8 && patch <= 2))) {
 				return this.error(report(`there is no release ${tag}`, [], ['the releases: https://github.com/StegailoDev/pm3/releases']));
 			}
 		}
-		const url = 'https://github.com/StegailoDev/pm3/releases/tag/v0.8.1';
+		const url = 'https://github.com/StegailoDev/pm3/releases/tag/v0.8.2';
 		if (this.json) {
-			return [line(JSON.stringify({ current: '0.8.1', latest: '0.8.1', newer: false, tag: 'v0.8.1', url }))];
+			return [line(JSON.stringify({ current: '0.8.2', latest: '0.8.2', newer: false, tag: 'v0.8.2', url }))];
 		}
 		if (tag !== undefined && !opts['--check']) {
 			return [
@@ -3648,7 +3648,7 @@ export class Pm3Sim {
 				line(t('the demo has no server to install on. See ', 'dim'), t('/docs/getting-started/updating/', 'brand'))
 			];
 		}
-		return [line(t('√', 'ok'), ' pm3 0.8.1 is up to date (the latest release is v0.8.1)')];
+		return [line(t('√', 'ok'), ' pm3 0.8.2 is up to date (the latest release is v0.8.2)')];
 	}
 
 	private completions(args: string[]): Line[] {

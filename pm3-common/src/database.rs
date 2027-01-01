@@ -175,15 +175,22 @@ impl Engine {
                 "tls-cert-file",
                 "tls-key-file",
             ],
+            // A key here also forbids the keys under it (`net.tls.mode`).
             Engine::Mongodb => &[
                 "net.bindIp",
-                "net.port",
                 "net.bindIpAll",
+                "net.port",
+                "net.ipv6",
+                "net.unixDomainSocket",
+                "net.tls",
                 "security.authorization",
-                "net.tls.mode",
+                "security.keyFile",
+                "security.clusterAuthMode",
+                "security.transitionToAuth",
                 "storage.dbPath",
-                "systemLog.path",
-                "systemLog.destination",
+                "systemLog",
+                "processManagement",
+                "replication.replSetName",
             ],
             Engine::Sqlite => &[],
         }
@@ -244,6 +251,11 @@ impl VersionReq {
             return Err(format!("'{text}' is not a version of {engine}"));
         }
         let major = engine.major_parts();
+        // `mongodb 8`: the 8.0 series; 8.2 and 8.3 are its minor releases,
+        // each moved to by `pm3 db upgrade`.
+        if engine == Engine::Mongodb && parts.len() == 1 {
+            return Ok(VersionReq::Major(format!("{text}.0")));
+        }
         if parts.len() < major {
             let examples = match engine {
                 Engine::Mysql => "8.0 or 8.4",
@@ -636,8 +648,8 @@ impl Backup {
             return c;
         }
         let format = self.format_of(engine);
-        // Already compressed: valkey's rdb, mongodb's archive is compressed by
-        // mongodump; postgres custom/directory by pg_dump itself.
+        // Already compressed: valkey's rdb. Postgres custom compresses
+        // itself with this; mongodump's archive is compressed by pm3.
         match (engine, format.as_str()) {
             (Engine::Valkey, "rdb") => Compress::None,
             _ => Compress::Zstd { level: 3 },
@@ -839,8 +851,13 @@ impl DbSettings {
         }
         let forbidden = e.forbidden_settings();
         for (key, _) in &self.settings {
-            if forbidden.iter().any(|f| f.eq_ignore_ascii_case(key)) {
-                let why = match key.as_str() {
+            let lower = key.to_ascii_lowercase();
+            let under = |f: &&str| {
+                let f = f.to_ascii_lowercase();
+                lower == f || lower.starts_with(&format!("{f}."))
+            };
+            if forbidden.iter().any(under) {
+                let why = match lower.as_str() {
                     k if k.contains("bind")
                         || k.contains("listen")
                         || k == "port"
@@ -1042,6 +1059,11 @@ impl DbSettings {
     /// Mild warnings: shown by `check` and the plan, never an error.
     pub fn warnings(&self) -> Vec<String> {
         let mut out = Vec::new();
+        if self.engine == Engine::Mongodb && !self.auth && !self.listens_outside() {
+            out.push(
+                "auth #false: mongod runs without access control; every local user and process may read and change every database".into(),
+            );
+        }
         if self.listens_outside() {
             let addr = self.listen.join(", ");
             if self.tls.is_none() {
@@ -1386,8 +1408,14 @@ impl Connection {
                 };
                 format!("redis://{auth}{}:{port}/0", self.host)
             }
+            // One member of its own replica set: drivers talk to it
+            // directly, from here or from outside.
+            Some(Engine::Mongodb) if auth.is_empty() => format!(
+                "mongodb://{}:{port}/{}?directConnection=true",
+                self.host, self.database
+            ),
             Some(Engine::Mongodb) => format!(
-                "mongodb://{auth}{}:{port}/{}?authSource={}",
+                "mongodb://{auth}{}:{port}/{}?authSource={}&directConnection=true",
                 self.host, self.database, self.database
             ),
             Some(Engine::Sqlite) => format!(
@@ -1502,6 +1530,13 @@ mod tests {
         assert!(compare_versions("19", "19beta2").is_gt());
         assert!(compare_versions("9.0.1", "9.0.1").is_eq());
         assert!(is_prerelease("19rc1") && !is_prerelease("18.1"));
+        assert_eq!(p(Engine::Mongodb, Some("8")), Ok(Major("8.0".into())));
+        assert_eq!(p(Engine::Mongodb, Some("8.2")), Ok(Major("8.2".into())));
+        assert_eq!(
+            p(Engine::Mongodb, Some("8.0.40")),
+            Ok(Exact("8.0.40".into()))
+        );
+        assert_eq!(major_of(Engine::Mongodb, "9.0.9"), "9.0");
     }
 
     #[test]
@@ -1541,6 +1576,25 @@ mod tests {
             p.contains("no filter by address") && p.contains("only postgres"),
             "{p}"
         );
+        let mut m = DbSettings::new(Engine::Mongodb);
+        m.allow = vec!["10.0.0.0/8".into()];
+        m.listen = vec!["0.0.0.0".into()];
+        m.settings = vec![
+            ("net.tls.mode".into(), "\"requireTLS\"".into()),
+            ("replication.replSetName".into(), "\"x\"".into()),
+            ("net.maxIncomingConnections".into(), "100".into()),
+        ];
+        let p = m.problems("docs").join("\n");
+        assert!(p.contains("mongodb has no filter by address"), "{p}");
+        assert!(
+            p.contains("'net.tls.mode'") && p.contains("'replication.replSetName'"),
+            "{p}"
+        );
+        assert!(!p.contains("maxIncomingConnections"), "{p}");
+        let mut m = DbSettings::new(Engine::Mongodb);
+        m.auth = false;
+        assert!(m.problems("docs").is_empty());
+        assert!(m.warnings()[0].contains("without access control"));
         let mut s = DbSettings::new(Engine::Sqlite);
         s.port = Some(1);
         let p = s.problems("local").join("\n");
@@ -1581,6 +1635,19 @@ mod tests {
         assert_eq!(vars[0].0, "ANALYTICS_URL");
         assert!(vars.iter().any(|(k, v)| k == "PGPASSWORD" && v == "p@ss/w"));
         assert_eq!(var_names(Engine::Valkey, None), ["REDIS_URL", "VALKEY_URL"]);
+        let m = Connection {
+            engine: Some(Engine::Mongodb),
+            port: Some(27017),
+            ..c.clone()
+        };
+        assert_eq!(
+            m.url(false),
+            "mongodb://shop:****@127.0.0.1:27017/shop?authSource=shop&directConnection=true"
+        );
+        assert_eq!(
+            var_names(Engine::Mongodb, None),
+            ["MONGODB_URI", "DATABASE_URL"]
+        );
         assert_eq!(identifier_of("web-shop"), "web_shop");
         assert_eq!(identifier_of("1x"), "d1x");
         assert!(Compress::parse("zstd:6").is_ok() && Compress::parse("zstd:20").is_err());

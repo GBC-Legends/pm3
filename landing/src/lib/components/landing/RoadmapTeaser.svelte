@@ -16,7 +16,7 @@
 <section class="border-y border-ink-600 bg-ink-800/40 py-24">
 	<div class="container-custom">
 		<SectionHeading eyebrow="roadmap" title="Shipped and planned.">
-			0.8.1 keeps a year of CPU and memory for every process and for the server, each point with its average and peak. 0.8.0 brought databases in the project file with their backups, free alerts to Telegram, Slack and webhooks, and metrics for Prometheus and OpenTelemetry. Next comes MongoDB.
+			0.8.2 adds MongoDB next to Postgres, MySQL, MariaDB, Valkey and SQLite. 0.8.1 keeps a year of CPU and memory for every process and for the server, each point with its average and peak. 0.8.0 brought databases in the project file with their backups, free alerts to Telegram, Slack and webhooks, and metrics for Prometheus and OpenTelemetry. Next comes Windows 11.
 		</SectionHeading>
 		<div class="grid grid-cols-1 gap-4 {cols.length === 3 ? 'md:grid-cols-3' : cols.length === 2 ? 'md:grid-cols-2' : ''}">
 			{#each cols as col, i (col.status)}

@@ -12,11 +12,20 @@ The full list of shipped work is on the [roadmap page](/roadmap/). Follow the [G
 
 In release order, without dates.
 
-- **0.8.2, MongoDB** as a database engine.
 - **0.8.3, Windows 11**: a release zip with `install.ps1` and a Windows service, then databases and backups there.
 - **0.8.x**: backups restored aside on a schedule to verify them (`verify`), and engines built from source where the vendor has no build.
 - **Platforms**: `pm3 run` in containers, macOS (launchd), OpenRC.
 - **Later**: `pm3-web`, a panel for many servers.
+
+## 0.8.2
+
+MongoDB, and three fixes. See [MongoDB](/docs/databases/databases/#mongodb).
+
+- **MongoDB**: `database "db" { engine "mongodb 8" }`. pm3 downloads MongoDB Community Server, the Database Tools and `mongosh` from MongoDB Inc.'s own hosts, checks them against MongoDB's SHA-256 index, and runs `mongod` as a replica set of one on loopback, so apps have transactions. It makes its own user and the app's, gives `MONGODB_URI` and `DATABASE_URL`, backs up with `mongodump` (`archive` or `bson`), restores, imports from `mongodb://` URLs and dump files, installs minor releases and moves the data to the next series with `pm3 db upgrade`, then raises `featureCompatibilityVersion`. `auth #false` is allowed with a warning; `allow` is an error, since MongoDB has no filter by address.
+- **Metrics of 0.8.0**: a `metrics.pm3m` file of 0.8.0 is carried over with every point its new tiers keep, not only the last 24 hours before the daemon started; a process stopped for days keeps its history.
+- **A root daemon with `UMask=0077`**: the directories from `/var/lib/pm3` to a database's build and data are opened for passage (0711), so the database's OS user reaches them; existing installations are mended at the next start.
+- **`pm3 up` again** starts the entities an earlier `up` left out because something they depend on failed, after their dependencies.
+- `pm3 check` shows the warnings of databases: listening outside without TLS or a password, MongoDB without access control.
 
 ## 0.8.1
 

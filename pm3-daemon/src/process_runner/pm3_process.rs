@@ -1404,7 +1404,10 @@ impl PmProcess {
         }
         match guard.process_status {
             PmProcessStatus::Errored(_) => Some("gave up after repeated crashes"),
-            PmProcessStatus::InitializingFailed
+            // NotStarted: an earlier `up` left it out, because something it
+            // depends on failed.
+            PmProcessStatus::NotStarted
+            | PmProcessStatus::InitializingFailed
             | PmProcessStatus::Stopped
             | PmProcessStatus::Disabled => Some("not running"),
             _ => None,

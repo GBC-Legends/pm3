@@ -68,8 +68,21 @@ pub fn run(files: Vec<PathBuf>, effective: bool) -> Result<()> {
                         .map(|c| c.proc_name.as_str())
                         .collect();
                     let older = infra.rewrite.is_some();
+                    // What is allowed but worth knowing: a database open to
+                    // the network without TLS, or without access control.
+                    let warnings: Vec<String> = infra
+                        .processes
+                        .iter()
+                        .filter_map(|c| c.database.as_ref().map(|d| (c, d)))
+                        .flat_map(|(c, d)| {
+                            d.warnings()
+                                .into_iter()
+                                .map(move |w| format!("{}: {w}", c.proc_name))
+                        })
+                        .collect();
                     results.push(serde_json::json!({
                         "file": path, "ok": true, "project": infra.project, "entities": names, "older": older,
+                        "warnings": warnings,
                     }));
                     if !ui::json() {
                         let mut note = format!("project {} · {}", infra.project, names.join(", "));
@@ -81,6 +94,9 @@ pub fn run(files: Vec<PathBuf>, effective: bool) -> Result<()> {
                             ui::paint(ui::ok_mark(), Color::Green),
                             ui::dim(note)
                         );
+                        for w in &warnings {
+                            println!("    {}", ui::paint(format!("! {w}"), Color::Yellow));
+                        }
                     }
                 }
                 Err(e) => {

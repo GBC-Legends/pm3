@@ -310,8 +310,14 @@ impl Store {
                 r.version
             );
         }
-        // A build unpacks to a few hundred MB, with its download beside it.
-        crate::disk::ensure_room(&root, 1 << 30, &format!("{} {}", r.engine, r.version))?;
+        // A build unpacks to a few hundred MB, with its download beside it;
+        // MongoDB's three archives to more than a GB before they are pruned.
+        let room = if r.engine == Engine::Mongodb {
+            2 << 30
+        } else {
+            1 << 30
+        };
+        crate::disk::ensure_room(&root, room, &format!("{} {}", r.engine, r.version))?;
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
@@ -382,49 +388,39 @@ impl Store {
                 }
             }
             Artifact::Tarball { url, sha256, md5 } => {
-                let file = pm3_common::net::download_async(url, &dl, sha256.as_deref())
-                    .await
-                    .map_err(|e| anyhow!("{url}: {e}"))?;
-                if let Some(want) = md5 {
-                    let f2 = file.clone();
-                    let got = tokio::task::spawn_blocking(move || md5_file(&f2)).await??;
-                    if !got.eq_ignore_ascii_case(want) {
-                        bail!(
-                            "{url} does not match the MD5 its vendor publishes (expected {want}, got {got}); nothing was installed"
-                        );
-                    }
-                }
-                let sum = match sha256 {
-                    Some(s) => s.clone(),
-                    None => pm3_common::net::sha256_file(&file)?,
-                };
-                downloads.push(format!(
-                    "{} {} {sum}",
-                    pm3_common::net::file_name(url).unwrap_or(url),
-                    r.version
-                ));
-                let x = tmp.join("x");
-                tokio::fs::create_dir_all(&x).await?;
-                let x2 = x.clone();
-                let xz = url.ends_with(".tar.xz");
-                tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-                    if xz {
-                        unpack_tar_xz(&file, &x2)
-                    } else {
-                        Ok(pm3_common::archive::unpack_tar_gz(&file, &x2)?)
-                    }
-                })
-                .await??;
-                // One top directory: its contents are the build.
-                let mut top: Vec<PathBuf> =
-                    std::fs::read_dir(&x)?.flatten().map(|e| e.path()).collect();
-                let from = if top.len() == 1 && top[0].is_dir() {
-                    top.remove(0)
-                } else {
-                    x.clone()
-                };
+                let (from, line) = fetch_archive(
+                    url,
+                    sha256.as_deref(),
+                    md5.as_deref(),
+                    &dl,
+                    &tmp.join("x"),
+                    &r.version,
+                )
+                .await?;
+                downloads.push(line);
                 tokio::fs::remove_dir_all(&tree).await?;
                 tokio::fs::rename(&from, &tree).await?;
+                prune(r.engine, &tree)?;
+            }
+            Artifact::Bundle(parts) => {
+                for (i, (url, sha256)) in parts.iter().enumerate() {
+                    let (from, line) = fetch_archive(
+                        url,
+                        Some(sha256),
+                        None,
+                        &dl,
+                        &tmp.join(format!("x{i}")),
+                        &r.version,
+                    )
+                    .await?;
+                    downloads.push(line);
+                    if i == 0 {
+                        tokio::fs::remove_dir_all(&tree).await?;
+                        tokio::fs::rename(&from, &tree).await?;
+                    } else {
+                        add_part(&from, &tree)?;
+                    }
+                }
                 prune(r.engine, &tree)?;
             }
         }
@@ -643,6 +639,86 @@ fn keeper(engine: Engine, major: &str, triplet: &str) -> Keep {
     })
 }
 
+/// Downloads one archive, checks it by the vendor's SHA-256 (or MD5) and
+/// unpacks it into `x`. Its tree (the one top directory, or `x`), and the
+/// line the build's record keeps of it.
+async fn fetch_archive(
+    url: &str,
+    sha256: Option<&str>,
+    md5: Option<&str>,
+    dl: &Path,
+    x: &Path,
+    version: &str,
+) -> anyhow::Result<(PathBuf, String)> {
+    let file = pm3_common::net::download_async(url, dl, sha256)
+        .await
+        .map_err(|e| anyhow!("{url}: {e}"))?;
+    if let Some(want) = md5 {
+        let f2 = file.clone();
+        let got = tokio::task::spawn_blocking(move || md5_file(&f2)).await??;
+        if !got.eq_ignore_ascii_case(want) {
+            bail!(
+                "{url} does not match the MD5 its vendor publishes (expected {want}, got {got}); nothing was installed"
+            );
+        }
+    }
+    let sum = match sha256 {
+        Some(s) => s.to_string(),
+        None => pm3_common::net::sha256_file(&file)?,
+    };
+    let line = format!(
+        "{} {version} {sum}",
+        pm3_common::net::file_name(url).unwrap_or(url)
+    );
+    tokio::fs::create_dir_all(x).await?;
+    let x2 = x.to_path_buf();
+    let xz = url.ends_with(".tar.xz");
+    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        if xz {
+            unpack_tar_xz(&file, &x2)
+        } else {
+            Ok(pm3_common::archive::unpack_tar_gz(&file, &x2)?)
+        }
+    })
+    .await??;
+    // One top directory: its contents are the build.
+    let mut top: Vec<PathBuf> = std::fs::read_dir(x)?.flatten().map(|e| e.path()).collect();
+    let from = if top.len() == 1 && top[0].is_dir() {
+        top.remove(0)
+    } else {
+        x.to_path_buf()
+    };
+    Ok((from, line))
+}
+
+/// Another archive of a bundle: its programs into the build's `bin/`, its
+/// license files into `licenses/<its name>/`.
+fn add_part(from: &Path, tree: &Path) -> anyhow::Result<()> {
+    let bin = tree.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    if let Ok(rd) = std::fs::read_dir(from.join("bin")) {
+        for e in rd.flatten() {
+            let dest = bin.join(e.file_name());
+            if e.path().is_file() && !dest.exists() {
+                std::fs::rename(e.path(), &dest)?;
+            }
+        }
+    }
+    let name = from
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let licenses = tree.join("licenses").join(&name);
+    for e in std::fs::read_dir(from)?.flatten() {
+        let file = e.file_name().to_string_lossy().to_ascii_uppercase();
+        if e.path().is_file() && (file.starts_with("LICENSE") || file.starts_with("THIRD")) {
+            std::fs::create_dir_all(&licenses)?;
+            std::fs::rename(e.path(), licenses.join(e.file_name()))?;
+        }
+    }
+    Ok(())
+}
+
 /// Removes from an unpacked archive what a database does not run.
 fn prune(engine: Engine, tree: &Path) -> anyhow::Result<()> {
     let keep: &[&str] = match engine {
@@ -664,6 +740,9 @@ fn prune(engine: Engine, tree: &Path) -> anyhow::Result<()> {
             "resolveip",
             "mbstream",
         ],
+        // mongos, the other tools and mongosh's encryption library (under
+        // MongoDB's customer agreement, not needed) go.
+        Engine::Mongodb => &["mongod", "mongosh", "mongodump", "mongorestore"],
         _ => return Ok(()),
     };
     if matches!(engine, Engine::Mysql | Engine::Mariadb) {

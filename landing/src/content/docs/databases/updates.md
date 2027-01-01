@@ -58,6 +58,7 @@ pm3 db upgrade db --finish    # later: drop the copy of the data from before
 | mysql | The new server opens the data in place. |
 | mariadb | The same, then `mariadb-upgrade`. |
 | valkey | A restart: the new server reads the old data. |
+| mongodb | The new server opens the data in place, then pm3 sets `featureCompatibilityVersion` to the new series. MongoDB takes one series at a time, from the one before: 7.0 → 8.0 → 9.0. |
 
 The data from before stays next to it, `…/db.old-17`, until `--finish`. When the new version does not come up, pm3 puts that data back, starts the old version again, and keeps what the new one left at `…/db.failed-18` for a look. Each step goes to `upgrade.log`.
 

@@ -8,8 +8,9 @@
 //!
 //! - postgres: `pg_upgrade` into a new cluster next to the data, which then
 //!   takes the data's place;
-//! - mysql, mariadb, valkey: a copy of the data, then the new server opens
-//!   the data in place (mariadb then runs `mariadb-upgrade`).
+//! - mysql, mariadb, valkey, mongodb: a copy of the data, then the new
+//!   server opens the data in place (mariadb then runs `mariadb-upgrade`,
+//!   mongodb takes the new `featureCompatibilityVersion`).
 //!
 //! Either way the data from before stays next to it (`<data>.old-17`) until
 //! `--finish`. When the new version does not come up, pm3 puts that data
@@ -329,6 +330,12 @@ pub async fn run(rt: &Runtime, to: &str, yes: bool) -> anyhow::Result<String> {
     if engine == Engine::Sqlite {
         bail!("one sqlite build reads every 3.x file: there is nothing to upgrade");
     }
+    // `--to 9` of mongodb is its series 9.0, as `engine "mongodb 9"` is.
+    let to = match engine {
+        Engine::Mongodb if !to.contains('.') => format!("{to}.0"),
+        _ => to.to_string(),
+    };
+    let to = to.as_str();
     if let Some(kept) = State::read(&rt.state).old_data {
         bail!(
             "the data from before the last upgrade is still kept at {}; first: pm3 db upgrade {name} --finish",
@@ -449,6 +456,22 @@ async fn after(rt: &Runtime) {
                 ),
                 Err(e) => log(&rt.state, &format!("mariadb-upgrade: {e}")),
             }
+        }
+        Engine::Mongodb => {
+            // The data takes on the new series: only then may it not go back.
+            let series = rt
+                .build
+                .as_ref()
+                .map(|b| major_of(rt.engine, &b.version))
+                .unwrap_or_default();
+            let r = super::mongodb::set_feature_version(rt, &series).await;
+            log(
+                &rt.state,
+                &match r {
+                    Ok(()) => format!("featureCompatibilityVersion {series}"),
+                    Err(e) => format!("featureCompatibilityVersion {series}: {e:#}"),
+                },
+            );
         }
         Engine::Postgres => {
             // Planner statistics, in the background.

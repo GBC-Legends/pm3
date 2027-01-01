@@ -48,7 +48,7 @@ A file holds four kinds of block:
 | `process` | A program that keeps running and is restarted when it exits. |
 | `cluster` | Several copies of one program, each on its own port. See [Clusters](/docs/process-management/clusters/). |
 | `job` | A command that runs to its end on a schedule, with a history of its runs. See [Jobs](/docs/process-management/jobs/). |
-| `database` | Postgres, MySQL, MariaDB, Valkey or SQLite that pm3 installs, runs and backs up; `uses "db"` gives an app its address. See [Running databases](/docs/databases/databases/). |
+| `database` | Postgres, MySQL, MariaDB, Valkey, MongoDB or SQLite that pm3 installs, runs and backs up; `uses "db"` gives an app its address. See [Running databases](/docs/databases/databases/). |
 
 Only `run` is required, `schedule` in a job and `engine` in a database. Every other setting has a default, so you write only what differs. The [infra.pm3.kdl reference](/docs/process-management/infra-file/) lists every setting with its default.
 
