@@ -399,8 +399,10 @@ impl TieredFile {
     /// Writes the file of `path` anew with `tiers`, keeping every point the
     /// new tiers can hold: each new tier takes the points of the old tiers
     /// regrouped to its step, the finest old tier first; a point of a coarser
-    /// old tier stays one point. Points older than a new tier keeps are
-    /// dropped. The new file replaces the old one only once it is complete.
+    /// old tier stays one point. Each old point counts by its own time, not
+    /// by `now`: a process stopped a week ago keeps its last day in the
+    /// coarser tiers. Points older than a new tier keeps are dropped. The
+    /// new file replaces the old one only once it is complete.
     /// Returns the points written.
     pub fn rebuild(path: &Path, tiers: &[Tier], now: i64) -> io::Result<u64> {
         let tmp = temp_path(path);
@@ -428,7 +430,6 @@ impl TieredFile {
                 // A coarser old point only fills a gap; a finer one regrouped
                 // wins over another made of fewer samples.
                 let coarser = old.tiers[k].step > t.step;
-                let mut acc: Option<Acc> = None;
                 let mut emit = |a: Acc| -> io::Result<()> {
                     let Some(b) = a.bucket() else {
                         return Ok(());
@@ -448,22 +449,18 @@ impl TieredFile {
                     }
                     Ok(())
                 };
-                old.for_each(k, lo, now, |b| {
+                // Every point the old tier holds, by its own time: also one
+                // older than a lap of the old tier before `now` (a process
+                // stopped days ago), as long as the new tier keeps it.
+                let mut accs: std::collections::BTreeMap<i64, Acc> = Default::default();
+                old.for_each_stored(k, |b| {
                     let start = b.ts.div_euclid(step) * step;
-                    match &mut acc {
-                        Some(a) if a.start == start => a.add(&b),
-                        _ => {
-                            if let Some(a) = acc.take() {
-                                emit(a)?;
-                            }
-                            let mut a = Acc::at(start);
-                            a.add(&b);
-                            acc = Some(a);
-                        }
+                    if start >= lo && start <= hi && b.ts <= now {
+                        accs.entry(start).or_insert_with(|| Acc::at(start)).add(&b);
                     }
                     Ok(())
                 })?;
-                if let Some(a) = acc {
+                for a in accs.into_values() {
                     emit(a)?;
                 }
             }
@@ -607,6 +604,31 @@ impl TieredFile {
                 }
             }
             done += n;
+        }
+        Ok(())
+    }
+
+    /// Every point tier `i` holds, in slot order, whatever lap of the ring
+    /// it is from: a slot holds a point when its time belongs to that slot.
+    fn for_each_stored(
+        &self,
+        i: usize,
+        mut f: impl FnMut(Bucket) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let t = self.tiers[i];
+        let (step, slots) = (t.step as i64, t.slots as u64);
+        let mut first = 0u64;
+        while first < slots {
+            let n = (slots - first).min(CHUNK);
+            for (k, b) in self.read_slots(i, first, n)?.into_iter().enumerate() {
+                let ours = b.ts > 0
+                    && b.ts % step == 0
+                    && (b.ts / step) as u64 % slots == first + k as u64;
+                if ours && b.n > 0 {
+                    f(b)?;
+                }
+            }
+            first += n;
         }
         Ok(())
     }
@@ -1018,6 +1040,52 @@ mod tests {
         assert_eq!(quarters.len(), 96);
         assert!(quarters.iter().all(|q| q.n == 900));
         assert_eq!(quarters[0].cpu_max, 899);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn a_v1_file_of_a_process_stopped_days_ago_keeps_its_history() {
+        let path = temp_file();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // Day 0 from its second hour, and the first hour of the day before,
+        // whose slots day 0 did not overwrite (the process did not run then).
+        let mut v1 = vec![0u8; V1_LEN as usize];
+        v1[..4].copy_from_slice(MAGIC);
+        v1[4] = 1;
+        v1[8..12].copy_from_slice(&86_400u32.to_le_bytes());
+        v1[12..16].copy_from_slice(&1u32.to_le_bytes());
+        let day0 = (DAY0 + 3600)..DAY0 + 86_400;
+        let before = (DAY0 - 86_400)..(DAY0 - 86_400 + 3600);
+        for ts in day0.clone().chain(before.clone()) {
+            let slot = (ts as u64 % V1_SLOTS) as usize;
+            v1[16 + slot * 4..20 + slot * 4].copy_from_slice(&(ts as u32).to_le_bytes());
+            let at = 16 + 86_400 * 4 + slot * 2;
+            v1[at..at + 2].copy_from_slice(&7u16.to_le_bytes());
+            let at = 16 + 86_400 * 6 + slot * 4;
+            v1[at..at + 4].copy_from_slice(&200u32.to_le_bytes());
+        }
+        std::fs::write(&path, &v1).unwrap();
+        // The daemon starts three days after the process stopped.
+        let now = DAY0 + 3 * 86_400;
+        let f = TieredFile::open(&path, &T, now).unwrap();
+        assert_eq!(inspect(&path).unwrap(), Found::V2(T.to_vec()));
+        // Seconds keep 24 hours: nothing of that is left.
+        assert!(f.read_tier(0, DAY0 - 2 * 86_400, now).unwrap().is_empty());
+        let minutes = f.read_tier(1, DAY0 - 2 * 86_400, now).unwrap();
+        assert_eq!(minutes.len(), 1380 + 60);
+        assert!(minutes.iter().all(|m| m.n == 60 && m.cpu_avg == 7 && m.mem_max == 200));
+        assert_eq!(minutes[0].ts, DAY0 - 86_400);
+        let quarters = f.read_tier(2, DAY0 - 2 * 86_400, now).unwrap();
+        assert_eq!(quarters.len(), 92 + 4);
+        assert!(quarters.iter().all(|q| q.n == 900));
+        drop(f);
+        // A year later the minutes are gone too; the quarters stay for 400 days.
+        TieredFile::rebuild(&path, &T, now).unwrap();
+        let later = now + 365 * 86_400;
+        TieredFile::rebuild(&path, &T, later).unwrap();
+        let f = TieredFile::open_existing(&path, &T).unwrap().unwrap();
+        assert!(f.read_tier(1, DAY0 - 2 * 86_400, later).unwrap().is_empty());
+        assert_eq!(f.read_tier(2, DAY0 - 2 * 86_400, later).unwrap().len(), 96);
         cleanup(&path);
     }
 
