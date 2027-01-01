@@ -26,6 +26,7 @@ pub mod backup;
 pub mod commands;
 #[cfg(feature = "backups")]
 mod import;
+mod mongodb;
 mod mysql;
 mod postgres;
 #[cfg(feature = "backups")]
@@ -700,8 +701,8 @@ pub async fn prepare(cfg: &ProcessConfig) -> anyhow::Result<Arc<Runtime>> {
         Engine::Postgres => postgres::prepare(&mut rt, &mut secrets).await?,
         Engine::Valkey => valkey::prepare(&mut rt, &mut secrets).await?,
         Engine::Mysql | Engine::Mariadb => mysql::prepare(&mut rt, &mut secrets).await?,
+        Engine::Mongodb => mongodb::prepare(&mut rt, &mut secrets).await?,
         Engine::Sqlite => prepare_sqlite(&mut rt).await?,
-        other => bail!("this pm3 does not run {other} yet"),
     }
     write_connection(&rt)?;
     let rt = Arc::new(rt);
@@ -750,8 +751,8 @@ pub async fn ready(name: &str) -> Result<(), String> {
         Engine::Postgres => postgres::ready(&rt).await,
         Engine::Valkey => valkey::ready(&rt).await,
         Engine::Mysql | Engine::Mariadb => mysql::ready(&rt).await,
+        Engine::Mongodb => mongodb::ready(&rt).await,
         Engine::Sqlite => Ok(()),
-        _ => Err("unknown engine".into()),
     };
     // It answers, but its role or databases could not be made: that does
     // not pass by waiting, so `pm3 ls` (and alerts) say it.

@@ -1805,6 +1805,139 @@ else:
         self.assertEqual(set(self.changes(self.apply_json(project)).values()), {'unchanged'})
         self.assertEqual(len(self.worker_runs(project, 'sim')), 1)
 
+    # --- 0.8.2: mongodb ----------------------------------------------------
+
+    def up_slow(self, project):
+        """`up` that may download an engine build first."""
+        result = subprocess.run([CLI, 'up', str(project/'infra.pm3.kdl'), '--json'], env=self.env, cwd=self.home,
+                                text=True, capture_output=True, timeout=900)
+        reply = json.loads(result.stdout)
+        self.assertTrue(reply['ok'], result.stdout+result.stderr+self.daemon_log())
+        return reply
+
+    def mongo(self, url, js, name='db'):
+        """mongosh of the build the database runs on, connected with `url`."""
+        build = Path('/var/lib/pm3/engines')/json.loads(self.cli('describe', name, '--json'))['database']['build']
+        out = subprocess.run([str(build/'bin/mongosh'), '--nodb', '--quiet', '--norc', '--eval',
+                              f'db = connect(process.env.U); {js}'],
+                             capture_output=True, text=True, timeout=60,
+                             env={'U': url, 'DO_NOT_TRACK': '1', 'HOME': str(self.home), 'PATH': '/usr/bin:/bin'})
+        return out.returncode, (out.stdout + out.stderr).strip()
+
+    def mongo_ok(self, url, js, name='db'):
+        code, out = self.mongo(url, js, name)
+        self.assertEqual(code, 0, out)
+        return out.splitlines()[-1] if out else ''
+
+    def mongo_healthy(self, name='db', timeout=180):
+        self.wait_for(lambda: self.proc(name)['health'] == 'healthy', timeout=timeout)
+
+    @needs_root
+    def test_mongodb_is_given_to_its_users_backed_up_imported_and_rotated(self):
+        self.db_cleanup('lcmg', 'db')
+        project = self.project('mg')
+        self.write_infra(project, 'project "lcmg"\n',
+                         'database "db" {\n    engine "mongodb 8"\n    databases "shop" "stats"\n'
+                         '    backup "0 3 * * *"\n}\n',
+                         self.block('api', uses='"db"'))
+        self.up_slow(project)
+        api = self.wait_runs(project, 'api', 1)
+        url = api['env']['MONGODB_URI']
+        self.assertEqual(api['env']['DATABASE_URL'], url)
+        self.assertRegex(url, r'^mongodb://lcmg:[^@]+@127\.0\.0\.1:\d+/shop\?authSource=shop&directConnection=true$')
+        self.mongo_healthy()
+        # A replica set of one: transactions work.
+        self.mongo_ok(url, 'db.t.insertMany([...Array(500).keys()].map(i => ({v: i}))); '
+                           's = db.getMongo().startSession(); s.startTransaction(); '
+                           's.getDatabase("shop").t.insertOne({v: -1}); s.abortTransaction(); print(db.t.countDocuments())')
+        self.assertEqual(self.mongo_ok(url, 'print(db.t.countDocuments())'), '500')
+        # Its own data only: the server's databases are closed to it.
+        code, out = self.mongo(url, 'db.getSiblingDB("admin").system.users.find().toArray()')
+        self.assertNotEqual(code, 0, out)
+        # Only pm3 may sign in on the socket: the server is not reachable from outside.
+        info = json.loads(self.cli('describe', 'db', '--json'))['database']
+        self.assertEqual(info['listen'][0], '127.0.0.1')
+        # Backup, loss, restore.
+        self.cli('db', 'backup', 'db')
+        self.mongo_ok(url, 'db.t.deleteMany({})')
+        self.cli('db', 'restore', 'db', '--yes')
+        self.assertEqual(self.mongo_ok(url, 'print(db.t.countDocuments())'), '500')
+        row = self.ls_entity('db')['backups'][0]
+        self.assertEqual(row['last_run']['result'], 'ok')
+        # An import from another server: here, its own first database into the second.
+        out = self.cli('db', 'import', 'db', '--from', url, '--database', 'stats', '--yes')
+        self.assertNotIn(url.split(':')[2].split('@')[0], out)
+        self.assertEqual(self.mongo_ok(url, 'print(db.getSiblingDB("stats").t.countDocuments())'), '500')
+        # A file: the backup's archive of the first database, into the second again.
+        import hashlib
+        base = Path('/var/lib/pm3/instances')/hashlib.sha256(str(self.home/'.pm3').encode()).hexdigest()[:12]
+        archive = next(base.rglob('*-shop.archive.zst'))
+        self.mongo_ok(url, 'db.getSiblingDB("stats").t.drop()')
+        self.cli('db', 'import', 'db', '--from-file', str(archive), '--database', 'stats', '--yes')
+        self.assertEqual(self.mongo_ok(url, 'print(db.getSiblingDB("stats").t.countDocuments())'), '500')
+        # A new password: the old one no longer signs in, the new one does.
+        self.cli('db', 'rotate', 'db')
+        new = json.loads(self.cli('--json', 'db', 'url', 'db', '--reveal'))['url']
+        self.assertNotEqual(new, url)
+        self.assertNotEqual(self.mongo(url, 'db.t.findOne()')[0], 0)
+        self.assertEqual(self.mongo_ok(new, 'print(db.t.countDocuments())'), '500')
+        self.assertEqual(self.mongo_ok(new, 'print(db.getSiblingDB("stats").t.countDocuments())'), '500')
+
+    def test_check_says_what_mongodb_cannot_do(self):
+        project = self.project('mgc')
+        self.write_infra(project, 'project "lcmgc"\n',
+                         'database "db" {\n    engine "mongodb 8"\n    allow "10.0.0.0/8"\n}\n')
+        out = subprocess.run([CLI, 'check', str(project/'infra.pm3.kdl')], env=self.env, cwd=project, text=True, capture_output=True, timeout=30)
+        self.assertNotEqual(out.returncode, 0, out.stdout)
+        self.assertIn('allow', out.stdout + out.stderr)
+        self.write_infra(project, 'project "lcmgc"\n',
+                         'database "db" {\n    engine "mongodb 8"\n    auth #false\n}\n')
+        out = subprocess.run([CLI, 'check', str(project/'infra.pm3.kdl')], env=self.env, cwd=project, text=True, capture_output=True, timeout=30)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn('without access control', out.stdout + out.stderr)
+
+    @needs_root
+    def test_mongodb_takes_a_minor_update_and_a_major_upgrade_with_its_data(self):
+        self.db_cleanup('lcmu', 'db')
+        project = self.project('mu')
+        infra = project/'infra.pm3.kdl'
+        self.write_infra(project, 'project "lcmu"\n',
+                         'database "db" {\n    engine "mongodb 8.0.38"\n}\n',
+                         self.block('api', uses='"db"'))
+        self.up_slow(project)
+        url = self.wait_runs(project, 'api', 1)['env']['MONGODB_URI']
+        self.mongo_healthy()
+        self.mongo_ok(url, 'db.t.insertOne({v: "kept"})')
+        # The major version alone: updates are followed.
+        infra.write_text(infra.read_text().replace('mongodb 8.0.38', 'mongodb 8'))
+        self.up_slow(project)
+        self.mongo_healthy()
+        said = self.cli('db', 'update', 'db')
+        self.assertRegex(said, r'8\.0\.38 → 8\.0\.\d+')
+        done = subprocess.run([CLI, 'db', 'update', 'db', '--now'], env=self.env, cwd=self.home,
+                              text=True, capture_output=True, timeout=900)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.mongo_healthy()
+        self.assertEqual(self.mongo_ok(url, 'print(db.t.findOne().v)'), 'kept')
+        self.assertNotIn('8.0.38', json.loads(self.cli('describe', 'db', '--json'))['database']['build'])
+        # Another series: it takes the data along and its features.
+        infra.write_text(infra.read_text().replace('mongodb 8"', 'mongodb 9"'))
+        self.up_slow(project)
+        self.mongo_healthy()
+        self.assertIn('pm3 db upgrade db --to 9', self.cli('ls'))
+        up = subprocess.run([CLI, 'db', 'upgrade', 'db', '--to', '9', '--yes'], env=self.env, cwd=self.home,
+                            text=True, capture_output=True, timeout=900)
+        self.assertEqual(up.returncode, 0, up.stdout + up.stderr)
+        self.assertRegex(up.stdout, r'mongodb 8\.0\.[\d]+ → 9\.')
+        self.mongo_healthy()
+        self.assertEqual(self.mongo_ok(url, 'print(db.t.findOne().v)'), 'kept')
+        # The data took on the new series' features.
+        import hashlib
+        base = Path('/var/lib/pm3/instances')/hashlib.sha256(str(self.home/'.pm3').encode()).hexdigest()[:12]
+        log = next(base.rglob('upgrade.log')).read_text()
+        self.assertIn('featureCompatibilityVersion 9.0\n', log)
+        self.assertIn('removed', self.cli('db', 'upgrade', 'db', '--finish'))
+
     def test_alerts_reach_a_webhook_and_metrics_are_served(self):
         import http.server, threading, urllib.request
         got = []

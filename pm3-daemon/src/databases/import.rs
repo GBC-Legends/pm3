@@ -8,11 +8,14 @@
 //! - mysql, mariadb: `mysql://user:pass@host:port/db` with pm3's dump tool;
 //!   files: SQL;
 //! - sqlite: a database file or SQL; valkey: an `.rdb` file (the caller
-//!   stops the server around it).
+//!   stops the server around it);
+//! - mongodb: `mongodb://…/db` with pm3's `mongodump`; files: an archive of
+//!   mongodump, or a tar of its directory; the collections go into the
+//!   target database whatever database they came from.
 //!
 //! `.gz` and `.zst` files are unpacked first.
 
-use super::{Runtime, app_databases, app_role, mysql};
+use super::{Runtime, app_databases, app_role, mongodb, mysql};
 use anyhow::{Context, anyhow, bail};
 use pm3_common::database::Engine;
 use std::io::Read;
@@ -36,15 +39,19 @@ fn plain(file: &Path, dir: &Path) -> anyhow::Result<(PathBuf, bool)> {
     Ok((dest, true))
 }
 
-/// What kind of file: `sql`, `pgdump` (custom or tar), `sqlite`, `rdb`.
+/// What kind of file: `sql`, `pgdump` (custom), `tar`, `sqlite`, `rdb`,
+/// `mongoarchive`.
 fn sniff(file: &Path) -> anyhow::Result<&'static str> {
     let mut head = [0u8; 512];
     let n = std::fs::File::open(file)?.read(&mut head)?;
     let h = &head[..n];
-    // A pg_dump custom file, or its tar format.
     let tar = h.len() >= 262 && &h[257..262] == b"ustar";
-    Ok(if h.starts_with(b"PGDMP") || tar {
+    Ok(if h.starts_with(b"PGDMP") {
         "pgdump"
+    } else if tar {
+        "tar"
+    } else if h.starts_with(&[0x6d, 0xe2, 0x99, 0x81]) {
+        "mongoarchive"
     } else if h.starts_with(b"SQLite format 3\0") {
         "sqlite"
     } else if h.starts_with(b"REDIS") {
@@ -122,7 +129,8 @@ async fn from_file(
 ) -> anyhow::Result<&'static str> {
     let kind = sniff(path)?;
     match (rt.engine, kind) {
-        (Engine::Postgres, "pgdump") => {
+        // A pg_dump custom file, or its tar format.
+        (Engine::Postgres, "pgdump" | "tar") => {
             let mut c = rt.tool("pg_restore")?;
             c.args(["--clean", "--if-exists", "--no-owner", "--no-acl", "--role"])
                 .arg(app_role(&rt.project))
@@ -185,10 +193,43 @@ async fn from_file(
                 std::os::unix::fs::chown(&dest, Some(rt.owner.uid), Some(rt.owner.gid))?;
             }
         }
+        (Engine::Mongodb, "mongoarchive") => {
+            let mut c = mongorestore_into(rt, db)?;
+            c.arg("--archive").stdin(std::fs::File::open(path)?);
+            run(c, "mongorestore").await?;
+        }
+        (Engine::Mongodb, "tar") => {
+            let d = work.join(format!(".import-{}.dir", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            let (p2, d2) = (path.to_path_buf(), d.clone());
+            let unpacked = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                tar::Archive::new(std::fs::File::open(&p2)?).unpack(&d2)?;
+                Ok(())
+            })
+            .await?;
+            let r = async {
+                unpacked?;
+                #[cfg(unix)]
+                if rt.owner.switch {
+                    // mongorestore runs as the database's account.
+                    chown_all(&d, rt.owner.uid, rt.owner.gid)?;
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(work, std::fs::Permissions::from_mode(0o711))?;
+                }
+                let mut c = mongorestore_into(rt, db)?;
+                c.arg(format!("--dir={}", d.display()));
+                run(c, "mongorestore").await
+            }
+            .await;
+            let _ = std::fs::remove_dir_all(&d);
+            r?;
+        }
         (e, k) => bail!(
             "{e} cannot import this file (it looks like {})",
             match k {
                 "pgdump" => "a postgres dump",
+                "tar" => "a tar archive",
+                "mongoarchive" => "a mongodump archive",
                 "sqlite" => "a sqlite database",
                 "rdb" => "a valkey/redis rdb",
                 _ => "SQL",
@@ -269,12 +310,77 @@ async fn from_url(rt: &Runtime, url: &str, db: &str, work: &Path) -> anyhow::Res
             let _ = std::fs::remove_file(&dump);
             r?;
         }
+        Engine::Mongodb if url.starts_with("mongodb://") || url.starts_with("mongodb+srv://") => {
+            let source_db = parse_url(url)?
+                .db
+                .ok_or_else(|| anyhow!("{shown} names no database: mongodb://…/DB"))?;
+            let id = std::process::id();
+            let conf = work.join(format!(".import-{id}.yaml"));
+            let dump = work.join(format!(".import-{id}.archive"));
+            // The address (and its password) in a file of the daemon's, not
+            // in the process list; the daemon's account runs the dump.
+            crate::engines::lock::write_private(
+                &conf,
+                format!("uri: {}\n", serde_json::to_string(url).unwrap_or_default()).as_bytes(),
+            )?;
+            let build = rt
+                .build
+                .as_ref()
+                .ok_or_else(|| anyhow!("no engine build"))?;
+            let mut c = tokio::process::Command::new(build.tool("mongodump"));
+            c.arg(format!("--config={}", conf.display()))
+                .arg(format!("--db={source_db}"))
+                .arg(format!("--archive={}", dump.display()))
+                .arg("--quiet")
+                .env_clear()
+                .envs(&rt.env)
+                .stdin(std::process::Stdio::null())
+                .kill_on_drop(true);
+            let r = match run(c, &format!("mongodump {shown}")).await {
+                Ok(()) => from_file(rt, &dump, db, work).await.map(|_| ()),
+                Err(e) => Err(e),
+            };
+            let _ = std::fs::remove_file(&conf);
+            let _ = std::fs::remove_file(&dump);
+            r?;
+        }
         e => bail!(
             "{e} cannot import from {shown}; give a file instead: pm3 db import {} --from-file FILE",
             rt.name
         ),
     }
     Ok(format!("imported {shown} into {db}"))
+}
+
+/// `mongorestore` as pm3, every collection of the dump into database `db`
+/// (replaced where it is there), the server's own databases left out.
+fn mongorestore_into(rt: &Runtime, db: &str) -> anyhow::Result<tokio::process::Command> {
+    let mut c = rt.tool("mongorestore")?;
+    c.arg(format!("--config={}", mongodb::tools_file(rt).display()))
+        .args([
+            "--drop",
+            "--quiet",
+            "--nsExclude=admin.*",
+            "--nsExclude=config.*",
+            "--nsExclude=local.*",
+            "--nsFrom=$db$.$collection$",
+        ])
+        .arg(format!("--nsTo={db}.$collection$"));
+    Ok(c)
+}
+
+#[cfg(unix)]
+fn chown_all(dir: &Path, uid: u32, gid: u32) -> anyhow::Result<()> {
+    std::os::unix::fs::chown(dir, Some(uid), Some(gid))?;
+    for e in std::fs::read_dir(dir)? {
+        let p = e?.path();
+        if p.is_dir() {
+            chown_all(&p, uid, gid)?;
+        } else {
+            std::os::unix::fs::chown(&p, Some(uid), Some(gid))?;
+        }
+    }
+    Ok(())
 }
 
 /// SQL that gives the relations and schemas the current user owns (outside

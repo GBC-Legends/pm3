@@ -462,7 +462,9 @@ const DATABASE: &[Node] = &[
         "string",
         "The engine and version: \"postgres 18\" follows 18.x, \"postgres 18.1\" stays.",
     )
-    .vals(&["postgres", "mysql", "mariadb", "valkey", "sqlite"])
+    .vals(&[
+        "postgres", "mysql", "mariadb", "valkey", "mongodb", "sqlite",
+    ])
     .ex("engine \"postgres 18\""),
     n("file", "string", "sqlite: the database file."),
     n(

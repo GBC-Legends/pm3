@@ -1841,7 +1841,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "pm3"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "base64",
  "clap",
@@ -1859,7 +1859,7 @@ dependencies = [
 
 [[package]]
 name = "pm3-common"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "base64",
  "chacha20poly1305",
@@ -1877,7 +1877,7 @@ dependencies = [
 
 [[package]]
 name = "pm3-daemon"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "axum",

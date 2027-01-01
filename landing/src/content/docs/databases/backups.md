@@ -55,7 +55,7 @@ A database may have several blocks; a block other than the first has a name (`ba
 | --- | --- | --- |
 | `schedule` | required | Cron fields or `@daily`, as for [jobs](/docs/process-management/jobs/#schedules). |
 | `timezone` | the server's | The time zone of the schedule. |
-| `format` | the engine's first | postgres `custom`, `sql`, `tar`, `directory`; mysql and mariadb `sql`; valkey `rdb`; sqlite `db`, `sql`. |
+| `format` | the engine's first | postgres `custom`, `sql`, `tar`, `directory`; mysql and mariadb `sql`; valkey `rdb`; mongodb `archive` (a `mongodump --archive` per database), `bson` (its directory of `.bson` files, as a tar); sqlite `db`, `sql`. |
 | `compress` | `"zstd"` | `"zstd"`, `"zstd:19"`, `"gzip"`, `"gzip:9"` or `"none"`. |
 | `keep` | `7` | How many to keep, or a block of `daily`, `weekly`, `monthly`. |
 | `to` | none | Where copies go; may be given more than once. See [Where copies go](#where-copies-go). |
@@ -138,7 +138,7 @@ pm3 db import db --from "postgres://user@old-server/shop"
 pm3 db import db --from-file shop.sql.gz
 ```
 
-`--from` reads a live postgres, MySQL or MariaDB with the engine's own dump tool; the password in the URL is not shown or logged. `--from-file` takes a `pg_dump` file, SQL, an RDB file or an SQLite database, plain, gzip or zstd. The tables become the app's role's, so the app can change them. Import works like restore: the apps stop, a safety backup is made, the data comes in, the apps start.
+`--from` reads a live postgres, MySQL, MariaDB or MongoDB (`mongodb://user:pass@host/db`) with the engine's own dump tool; the password in the URL is not shown or logged. `--from-file` takes a `pg_dump` file, SQL, an RDB file, an SQLite database, a `mongodump` archive or a tar of a `mongodump` directory, plain, gzip or zstd. MongoDB collections go into the target database (the first one, or `--database`), whatever database they came from. The tables become the app's role's, so the app can change them. Import works like restore: the apps stop, a safety backup is made, the data comes in, the apps start.
 
 ## Space
 

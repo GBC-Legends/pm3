@@ -1073,7 +1073,11 @@ mod tests {
         assert!(f.read_tier(0, DAY0 - 2 * 86_400, now).unwrap().is_empty());
         let minutes = f.read_tier(1, DAY0 - 2 * 86_400, now).unwrap();
         assert_eq!(minutes.len(), 1380 + 60);
-        assert!(minutes.iter().all(|m| m.n == 60 && m.cpu_avg == 7 && m.mem_max == 200));
+        assert!(
+            minutes
+                .iter()
+                .all(|m| m.n == 60 && m.cpu_avg == 7 && m.mem_max == 200)
+        );
         assert_eq!(minutes[0].ts, DAY0 - 86_400);
         let quarters = f.read_tier(2, DAY0 - 2 * 86_400, now).unwrap();
         assert_eq!(quarters.len(), 92 + 4);

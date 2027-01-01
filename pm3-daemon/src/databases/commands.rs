@@ -1,7 +1,8 @@
 //! `pm3 db`: the address, a shell, a new password, trusting a changed build.
 
 use super::{
-    Runtime, Secrets, app_role, connection, mysql, new_password, postgres, project_of, valkey,
+    Runtime, Secrets, app_role, connection, mongodb, mysql, new_password, postgres, project_of,
+    valkey,
 };
 use anyhow::{anyhow, bail};
 use pm3_common::config::ProcessConfig;
@@ -188,6 +189,21 @@ fn shell(cfg: &ProcessConfig, project: &str, name: &str) -> anyhow::Result<serde
                 ],
             )
         }
+        Engine::Mongodb => {
+            // The password stays out of the command line: mongosh reads the
+            // address from its environment.
+            env.push(("PM3_MONGODB_URI".into(), c.url(true)));
+            (
+                "mongosh",
+                vec![
+                    "--nodb".into(),
+                    "--quiet".into(),
+                    "--shell".into(),
+                    "--eval".into(),
+                    "db = connect(process.env.PM3_MONGODB_URI)".into(),
+                ],
+            )
+        }
         Engine::Sqlite => (
             "sqlite3",
             vec![
@@ -197,7 +213,6 @@ fn shell(cfg: &ProcessConfig, project: &str, name: &str) -> anyhow::Result<serde
                     .unwrap_or_default(),
             ],
         ),
-        e => bail!("pm3 db shell does not know {e} yet"),
     };
     let program = build.tool(tool);
     if !program.exists() {
@@ -246,8 +261,11 @@ async fn rotate(rt: &Runtime) -> anyhow::Result<String> {
             mysql::set_password(rt, &password).await?;
             secrets.set(&rt.state, "password", &password)?;
         }
+        Engine::Mongodb => {
+            mongodb::set_password(rt, &password).await?;
+            secrets.set(&rt.state, "password", &password)?;
+        }
         Engine::Sqlite => bail!("sqlite has no password"),
-        e => bail!("pm3 db rotate does not know {e} yet"),
     }
     Ok("new password set".into())
 }

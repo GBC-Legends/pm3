@@ -8,7 +8,7 @@
 //! gets the files through dsync, and `keep`/`keep=`/`keep-local` remove
 //! the old ones, by the names pm3 gave them.
 
-use super::{Runtime, app_databases, mysql, valkey};
+use super::{Runtime, app_databases, mongodb, mysql, valkey};
 use anyhow::{Context, anyhow, bail};
 use pm3_common::database::{Backup, Compress, Engine, Keep, Target};
 use serde::{Deserialize, Serialize};
@@ -815,7 +815,54 @@ async fn make(
                 files.push(r?);
             }
         }
-        (e, _) => bail!("backups of {e} come in a later pm3"),
+        (Engine::Mongodb, "archive") => {
+            // One archive per database, as mongodump streams it; pm3
+            // compresses it.
+            for db in app_databases(&rt.settings, &rt.project) {
+                let mut cmd = rt.tool("mongodump")?;
+                cmd.arg(format!("--config={}", mongodb::tools_file(rt).display()))
+                    .arg(format!("--db={db}"))
+                    .args(["--archive", "--quiet"]);
+                let name = format!("{base}-{db}.archive{}", compress.suffix());
+                files.push(capture(cmd, &out.join(&name), compress).await?);
+            }
+        }
+        (Engine::Mongodb, "bson") => {
+            // mongodump's directory of .bson files, kept as one tar.
+            for db in app_databases(&rt.settings, &rt.project) {
+                let hand = handoff_dir(rt, out, &format!("{id}-{db}"))?;
+                let dump_dir = hand.join("dump");
+                let mut cmd = rt.tool("mongodump")?;
+                cmd.arg(format!("--config={}", mongodb::tools_file(rt).display()))
+                    .arg(format!("--db={db}"))
+                    .arg(format!("--out={}", dump_dir.display()))
+                    .arg("--quiet")
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::piped());
+                let o = cmd.output().await.context("mongodump")?;
+                let made = if o.status.success() {
+                    let name = format!("{base}-{db}.bson.tar{}", compress.suffix());
+                    let tar_part = hand.join("dump.tar");
+                    let (d2, t2) = (dump_dir.clone(), tar_part.clone());
+                    let packed = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                        let mut b = tar::Builder::new(std::fs::File::create(&t2)?);
+                        b.append_dir_all(".", &d2)?;
+                        b.into_inner()?.sync_all()?;
+                        Ok(())
+                    })
+                    .await?;
+                    match packed {
+                        Ok(()) => copy_in(&tar_part, &out.join(&name), compress).await,
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    Err(anyhow!("{}", String::from_utf8_lossy(&o.stderr).trim()))
+                };
+                let _ = std::fs::remove_dir_all(&hand);
+                files.push(made?);
+            }
+        }
+        (e, f) => bail!("{e} has no backup format {f}"),
     }
     Ok(files)
 }
@@ -1408,7 +1455,46 @@ async fn restore_files(
                 }
             }
         }
-        e => bail!("restoring {e} comes in a later pm3"),
+        Engine::Mongodb => {
+            // Each database as it was: its collections dropped and made
+            // anew from the dump. Users are not in a dump: the
+            // application's password stays the one in use.
+            for (name, plain) in &files {
+                let db = database_of(name, rt).ok_or_else(|| anyhow!("{name}: which database?"))?;
+                let mut cmd = rt.tool("mongorestore")?;
+                cmd.arg(format!("--config={}", mongodb::tools_file(rt).display()))
+                    .arg(format!("--nsInclude={db}.*"))
+                    .args(["--drop", "--quiet"]);
+                if r.format == "bson" {
+                    let d = out.join(format!(".{name}.dir"));
+                    let _ = std::fs::remove_dir_all(&d);
+                    temp.push(d.clone());
+                    let (p2, d2) = (plain.clone(), d.clone());
+                    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                        tar::Archive::new(std::fs::File::open(&p2)?).unpack(&d2)?;
+                        Ok(())
+                    })
+                    .await??;
+                    #[cfg(unix)]
+                    if rt.owner.switch {
+                        // mongorestore runs as the database's account.
+                        chown_tree(&d, rt.owner.uid, rt.owner.gid)?;
+                        use std::os::unix::fs::PermissionsExt;
+                        std::fs::set_permissions(out, std::fs::Permissions::from_mode(0o711))?;
+                    }
+                    cmd.arg(format!("--dir={}", d.display()))
+                        .stdin(std::process::Stdio::null());
+                } else {
+                    cmd.arg("--archive").stdin(std::fs::File::open(plain)?);
+                }
+                cmd.stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::piped());
+                let o = cmd.output().await?;
+                if !o.status.success() {
+                    bail!("{name}: {}", String::from_utf8_lossy(&o.stderr).trim());
+                }
+            }
+        }
     }
     Ok(())
 }
