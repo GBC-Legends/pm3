@@ -35,7 +35,7 @@ pm3 describe db        # build, data, who uses it, backups, updates
 
 No Docker: the engine is an official build of the vendor, unpacked into a store that every database of the server shares. The database listens on `127.0.0.1` and `::1` only. Under a root daemon it runs as an OS user of its own, `pm3-shop-db`; under the daemon of another user it runs as that user.
 
-Databases run on Linux; Windows gets them after its own release (0.8.3).
+Databases run on Linux; Windows gets them after its own release (0.8.4).
 
 ## Engines
 

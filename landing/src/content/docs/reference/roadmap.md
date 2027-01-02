@@ -12,10 +12,16 @@ The full list of shipped work is on the [roadmap page](/roadmap/). Follow the [G
 
 In release order, without dates.
 
-- **0.8.3, Windows 11**: a release zip with `install.ps1` and a Windows service, then databases and backups there.
+- **0.8.4, Windows 11**: a release zip with `install.ps1` and a Windows service, then databases and backups there.
 - **0.8.x**: backups restored aside on a schedule to verify them (`verify`), and engines built from source where the vendor has no build.
 - **Platforms**: `pm3 run` in containers, macOS (launchd), OpenRC.
 - **Later**: `pm3-web`, a panel for many servers.
+
+## 0.8.3
+
+A fix for the memory of process trees.
+
+- **Memory of a tree counts shared pages once**: a tree of several processes shows the sum of their PSS, so the shared buffers of a database or the memory of forked workers count once, not once per process. A postgres database that `pm3 ls` showed at 424 MB now shows the 72 MB it takes. A single process keeps its RSS, as `ps` and `top` show it. `max-memory` sees the same figure.
 
 ## 0.8.2
 
@@ -51,7 +57,7 @@ Databases next to your processes, alerts and metrics export. See [Databases](/do
 - **`pm3 schema`, `pm3 explain PATH`** and problems with their fix in `pm3 check --json`, for editors and AI tools.
 - **`pm3 init`** finds the databases a project uses and offers `database` blocks for them; `pm3 describe` shows a database with its users.
 - **`pm3 update`** downloads with resumable transfers, checks `SHA256SUMS` and rolls back if the new daemon cannot read `~/.pm3`.
-- **Windows**: the code builds for Windows without databases and backups, a step towards 0.8.3; there is no Windows release yet.
+- **Windows**: the code builds for Windows without databases and backups, a step towards Windows; there is no Windows release yet.
 - `import compose` is not planned: pm3 does not run Docker images.
 
 ## 0.7.2

@@ -36,7 +36,7 @@
 			Where PM3 is, and where it is going.
 		</h1>
 		<p class="mt-4 max-w-2xl text-lg text-ink-200">
-			No dates, just order. 0.8.1 is out: a year of metrics for every process and for the server, after 0.8.0 brought databases with their backups, alerts and metrics export. Next is 0.8.2, MongoDB.
+			No dates, just order. 0.8.3 is out: memory of process trees that counts shared pages once, after 0.8.2 added MongoDB and 0.8.1 a year of metrics. Next is 0.8.4, Windows 11.
 		</p>
 		<div class="mt-8 max-w-2xl">
 			<div class="flex h-2 overflow-hidden rounded-full bg-ink-700">

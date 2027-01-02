@@ -17,7 +17,7 @@ export const ROADMAP_STATUS: Record<RoadmapStatus, { label: string; note: string
 
 /** What each planned release is about. */
 export const RELEASES: { version: string; theme: string }[] = [
-	{ version: '0.8.3', theme: 'Windows' },
+	{ version: '0.8.4', theme: 'Windows' },
 	{ version: '0.8.x', theme: 'Databases, further' },
 	{ version: 'Platforms', theme: 'Beyond Linux with systemd' },
 	{ version: 'Later', theme: 'Many servers' }
@@ -394,9 +394,17 @@ export const ROADMAP: RoadmapItem[] = [
 		body: 'engine "mongodb 8": the build from MongoDB Inc., run as a replica set of one on loopback, the app user made for you, MONGODB_URI, mongodump backups, minor updates and pm3 db upgrade between series.',
 		tags: ['databases', '0.8.2']
 	},
+
+	// 0.8.3
+	{
+		status: 'shipped',
+		title: 'Memory that counts shared pages once',
+		body: 'A tree of several processes shows the sum of their PSS, so the shared buffers of a database and the memory forked workers share count once. A postgres that showed 424 MB shows the 72 MB it takes; max-memory sees the same figure.',
+		tags: ['metrics', '0.8.3']
+	},
 	{
 		status: 'planned',
-		release: '0.8.3',
+		release: '0.8.4',
 		title: 'Windows 11',
 		body: 'A release zip with install.ps1 and a Windows service for the daemon, processes, jobs and clusters, then databases and backups.',
 		tags: ['platform', 'databases']

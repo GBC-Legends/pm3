@@ -9,8 +9,12 @@
 //! On Linux one pass over `/proc/*/stat` per second gives the whole table;
 //! CPU is the change of user and system time since the previous pass, summed
 //! over the tree (a child that lived less than a second is not counted).
-//! Memory is the sum of RSS, which counts pages shared between forked workers
-//! more than once. Elsewhere only the first PID is measured.
+//! Memory of a tree of one process is its RSS, as `ps` and `top` show it. A
+//! tree of several processes is the sum of their PSS (`/proc/PID/smaps_rollup`),
+//! which splits each shared page among the processes that map it: forked
+//! workers, or the backends of a database that all map its shared buffers,
+//! count their shared memory once instead of once per process. A process whose
+//! PSS cannot be read counts its RSS. Elsewhere only the first PID is measured.
 
 #[cfg(target_os = "linux")]
 use std::collections::HashMap;
@@ -22,7 +26,7 @@ use std::time::Instant;
 pub struct TreeStats {
     /// Percent of one CPU core, summed over the tree.
     pub cpu: f32,
-    /// Resident memory in bytes, summed over the tree.
+    /// Memory in bytes: RSS of a single process, the sum of PSS of a tree.
     pub mem: u64,
     /// Processes in the tree, the first one included.
     pub procs: u32,
@@ -65,7 +69,16 @@ struct Linux {
     page_size: u64,
     clock_ticks: f64,
     buf: String,
+    /// PSS of processes in trees of several, by PID: (start, read at, bytes).
+    /// Reading it walks the page tables of the process, a few hundred
+    /// microseconds for a database backend, so it is read again only after
+    /// [`PSS_EVERY`]; memory moves slowly next to CPU.
+    pss: HashMap<u32, (u64, Instant, u64)>,
 }
+
+/// How long a PSS reading of one process is used.
+#[cfg(target_os = "linux")]
+const PSS_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl Default for Sampler {
     fn default() -> Self {
@@ -95,6 +108,7 @@ impl Sampler {
                     page_size: if page > 0 { page as u64 } else { 4096 },
                     clock_ticks: if tck > 0 { tck as f64 } else { 100.0 },
                     buf: String::with_capacity(512),
+                    pss: HashMap::new(),
                 },
             }
         }
@@ -245,9 +259,12 @@ impl Linux {
         }
         self.prev = prev;
         self.prev_at = Some(now);
+        let prev = &self.prev;
+        self.pss
+            .retain(|pid, (start, _, _)| prev.get(pid).is_some_and(|(s, _)| s == start));
     }
 
-    fn tree(&self, root: u32) -> Option<TreeStats> {
+    fn tree(&mut self, root: u32) -> Option<TreeStats> {
         let &first = self.by_pid.get(&root)?;
         let mut members = vec![first];
         let mut seen = std::collections::HashSet::from([first]);
@@ -273,18 +290,61 @@ impl Linux {
                 members.push(j);
             }
         }
-        let mut stats = TreeStats {
-            root_cpu: self.cpu[first],
-            root_mem: self.entries[first].rss_pages * self.page_size,
-            ..TreeStats::default()
-        };
+        let several = members.len() > 1;
+        let mut stats = TreeStats::default();
         for &m in &members {
+            let rss = self.entries[m].rss_pages * self.page_size;
+            let mem = if several {
+                self.pss_of(self.entries[m]).unwrap_or(rss)
+            } else {
+                rss
+            };
+            if m == first {
+                stats.root_cpu = self.cpu[m];
+                stats.root_mem = mem;
+            }
             stats.cpu += self.cpu[m];
-            stats.mem += self.entries[m].rss_pages * self.page_size;
+            stats.mem += mem;
             stats.procs += 1;
         }
         Some(stats)
     }
+
+    /// PSS of a process, read again once the last reading is [`PSS_EVERY`] old.
+    fn pss_of(&mut self, e: Entry) -> Option<u64> {
+        let now = Instant::now();
+        if let Some(&(start, at, bytes)) = self.pss.get(&e.pid)
+            && start == e.start
+            && now.duration_since(at) < PSS_EVERY
+        {
+            return Some(bytes);
+        }
+        let bytes = self.read_pss(e.pid)?;
+        self.pss.insert(e.pid, (e.start, now, bytes));
+        Some(bytes)
+    }
+
+    /// Proportional set size of `pid` in bytes, from `/proc/PID/smaps_rollup`
+    /// (Linux 4.14 and later); `None` when it cannot be read.
+    fn read_pss(&mut self, pid: u32) -> Option<u64> {
+        use std::io::Read;
+        self.buf.clear();
+        let mut file = std::fs::File::open(format!("/proc/{pid}/smaps_rollup")).ok()?;
+        file.read_to_string(&mut self.buf).ok()?;
+        parse_pss(&self.buf)
+    }
+}
+
+/// The `Pss:` line of `smaps_rollup`, in bytes.
+#[cfg(target_os = "linux")]
+fn parse_pss(text: &str) -> Option<u64> {
+    let line = text.lines().find(|l| l.starts_with("Pss:"))?;
+    let kb = line["Pss:".len()..]
+        .split_ascii_whitespace()
+        .next()?
+        .parse::<u64>()
+        .ok()?;
+    Some(kb * 1024)
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -324,5 +384,92 @@ mod tests {
         assert!(s.tree(u32::MAX).is_none());
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn the_pss_line_is_read_in_bytes() {
+        let text = "55d0c0de0000-7ffd1234000 ---p 00000000 00:00 0  [rollup]\n\
+                    Rss:               12345 kB\n\
+                    Pss:                4321 kB\n\
+                    Pss_Anon:           1000 kB\n";
+        assert_eq!(parse_pss(text), Some(4321 * 1024));
+        assert_eq!(parse_pss("Rss: 1 kB\n"), None);
+    }
+
+    /// Four processes that all touch one shared 32 MiB mapping, like the
+    /// backends of a database over its shared buffers: their RSS adds up to
+    /// 128 MiB, but the tree takes about 32.
+    #[test]
+    fn shared_memory_of_a_tree_counts_once() {
+        const SIZE: usize = 32 << 20;
+        // SAFETY: a fresh anonymous mapping, checked for failure.
+        let map = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                SIZE,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(map, libc::MAP_FAILED);
+        let touch = |p: *mut libc::c_void| {
+            for off in (0..SIZE).step_by(4096) {
+                // SAFETY: inside the mapping made above.
+                unsafe { std::ptr::write_volatile((p as *mut u8).add(off), 1) };
+            }
+        };
+        // SAFETY: after fork the child only touches memory and calls
+        // async-signal-safe libc functions until it is killed.
+        let leader = unsafe { libc::fork() };
+        assert!(leader >= 0);
+        if leader == 0 {
+            unsafe {
+                libc::setpgid(0, 0);
+                for _ in 0..3 {
+                    if libc::fork() == 0 {
+                        break;
+                    }
+                }
+                touch(map);
+                loop {
+                    libc::pause();
+                }
+            }
+        }
+        let leader = leader as u32;
+        let mut s = Sampler::new();
+        let mut rss_sum = 0;
+        let mut tree = None;
+        for _ in 0..300 {
+            s.refresh();
+            let members: Vec<&Entry> = s
+                .linux
+                .entries
+                .iter()
+                .filter(|e| e.pgrp == leader)
+                .collect();
+            rss_sum = members
+                .iter()
+                .map(|e| e.rss_pages * s.linux.page_size)
+                .sum::<u64>();
+            if members.len() == 4 && rss_sum >= 4 * SIZE as u64 {
+                tree = s.tree(leader);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // SAFETY: the group made by the leader above.
+        unsafe {
+            libc::kill(-(leader as i32), libc::SIGKILL);
+            libc::waitpid(leader as i32, std::ptr::null_mut(), 0);
+            libc::munmap(map, SIZE);
+        }
+        let tree = tree.unwrap_or_else(|| panic!("the tree never filled; rss {rss_sum}"));
+        assert_eq!(tree.procs, 4, "{tree:?}");
+        assert!(tree.mem >= SIZE as u64, "{tree:?}");
+        assert!(tree.mem < 2 * SIZE as u64, "{tree:?}, rss {rss_sum}");
+        assert!(tree.root_mem < SIZE as u64, "{tree:?}");
     }
 }

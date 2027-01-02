@@ -122,7 +122,7 @@ The same numbers are in [`pm3 metrics`](/docs/reference/cli/#metrics) and [`pm3 
 └────────┴───────────────────────────────────────────────┘
 ```
 
-Memory is the sum of the resident memory (RSS) of each process. Workers forked from one parent share some of their memory, and that part is counted once per worker, so the total can be higher than what the tree really takes.
+Memory of a single process is its resident memory (RSS), the figure `ps` and `top` show. For a tree of several processes it is the sum of their proportional set size (PSS): a page that several processes share is split among them, so the shared buffers of a database or the memory forked workers share count once, not once per process. A process whose PSS cannot be read counts its RSS.
 
 ## Statuses
 

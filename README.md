@@ -364,8 +364,8 @@ turns restarts off; the process then shows `○ exited (code)`.
   done; the process is not restarted and shows as stopped.
 - `--max-memory 500M`: when the memory of the whole process tree is above the
   limit for 3 samples in a row (one per second), the process is restarted the
-  usual way: SIGTERM, `kill-timeout-ms`, SIGKILL. Memory is a sum of RSS, so
-  forked workers that share pages are counted more than once.
+  usual way: SIGTERM, `kill-timeout-ms`, SIGKILL. Memory of a tree is a sum of
+  PSS, so pages that forked workers or database backends share count once.
 - `--cron "0 3 * * *"`: restarts on a schedule, run by the daemon in the
   server's local time. Five fields with lists, ranges, steps and names, or
   `@hourly`, `@daily`, `@weekly`, `@monthly`, `@yearly`. Only running processes
